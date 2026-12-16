@@ -648,7 +648,7 @@ def test_usage_credits_stop_the_task_when_plan_only(rig):
     rig.controller.submit("やって")
     done = rig.finished()
     # No reset time came with the report: Hayate holds off for the length of a plan window.
-    until = S.CREDITS_UNTIL_GUESS.format(time=session_module.clock_text(rig.controller._credits_until))
+    until = S.CREDITS_UNTIL_GUESS.format(time=session_module.clock_text(rig.controller._holds[""].until))
     assert (done.outcome, done.summary) == ("limit", S.OVERAGE_STOPPED.format(until=until))
     assert rig.hub.clients[0].interrupts == 1
     assert rig.log.of(UsageChanged)[0].using_overage is True

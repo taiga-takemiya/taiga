@@ -110,6 +110,19 @@ CREDITS_HOLD = (
 CREDITS_STOPPED_FOR_PLAN_ONLY = "「プラン内のみで使う」をオンにしたため、使用量クレジット（課金）で動いていた依頼を停止しました。{until}"
 CREDITS_UNTIL_RESET = "{time} にプランの利用枠がリセットされるまで、実行しません。"
 CREDITS_UNTIL_GUESS = "リセットの時刻が分からないため、{time} 頃まで実行しません。"
+# The same when only one model is paid from credits; {model} is a name from MODEL_NAMES.
+OVERAGE_STOPPED_MODEL = (
+    "{model} がプランの利用枠ではなく、使用量クレジット（課金）での利用に切り替わったため停止しました。"
+    "直前の1回分のやり取りは、クレジットで支払われた可能性があります。{until}"
+    "設定の「モデル」で別のモデルを選ぶと、プランの利用枠で続けられる場合があります。"
+)
+CREDITS_HOLD_MODEL = (
+    "今は {model} が使用量クレジット（課金）での利用になるため、この依頼は実行しませんでした。{until}"
+    "設定の「モデル」で別のモデルを選ぶと、プランの利用枠で続けられる場合があります。"
+)
+CREDITS_MODEL_UNTIL_RESET = "{time} に {model} の利用枠がリセットされるまで、{model} では実行しません。"
+CREDITS_MODEL_UNTIL_GUESS = "リセットの時刻が分からないため、{time} 頃まで {model} では実行しません。"
+MODEL_NAMES = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus"}
 CREDITS_IN_USE = "プランの利用枠ではなく、使用量クレジット（課金）で続けています。課金を止めるには、設定で「プラン内のみで使う」をオンにしてください。"
 STOPPED_FOR_PLAN_ONLY = (
     "「プラン内のみで使う」をオンにしたため、プランのサインインか確認できない認証で動いていた依頼を停止しました。"

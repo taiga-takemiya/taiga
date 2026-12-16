@@ -26,11 +26,13 @@ import base64
 import collections
 import concurrent.futures
 import datetime as _dt
+import json
 import logging
 import os
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -103,8 +105,14 @@ LOGIN_POLL_TIMEOUT = 600.0
 EXPIRY_WARNING_DAYS = 3.0
 SIGN_IN_RECHECK_INTERVAL = 3 * 3600.0  # s between sign-in checks while one session stays open (expiry warning)
 CREDITS_HOLD_GUESS = 5 * 3600.0  # how long to hold off when Claude Code gave no reset time
+CREDITS_HOLD_MODEL_GUESS = 7 * 86400.0  # the same for a model that credits pay for although the plan is not used up
 CREDITS_HOLD_LONGEST = 8 * 86400.0  # a reset time further away than this is not believed
+CREDITS_HOLD_FILE = "credits_hold.json"  # in the work folder: a hold outlasts a restart
+CLOCK_JUMP = 60.0  # s the PC's clock may move against _awake() before it counts as moved
 PROFILE_DIR_NAME = "anthropic_profiles"  # in the work folder: kept empty while "plan only" is on
+
+#: Rate-limit windows that belong to one model, with that model's alias.
+_MODEL_WINDOWS = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
 
 #: Environment for the Claude Code process: nothing but the conversation and our tools.
 SESSION_ENV = {
@@ -176,6 +184,51 @@ def _found(source: str) -> str:
     """What authenticates, in words for NOT_PLAN_LOGIN / NOT_PLAN_WARNING (nothing when it has no name)."""
     name = S.AUTH_SOURCES.get(source)
     return S.AUTH_FOUND.format(name=name) if name else ""
+
+
+def _model_name(alias: str) -> str:
+    return S.MODEL_NAMES.get(alias, alias)
+
+
+def _plan_windows_open(raw: dict[str, Any]) -> bool:
+    """A rate-limit report shows the plan's 5-hour and weekly windows, and neither is used up."""
+    windows = raw.get("unifiedWindows")
+    if not isinstance(windows, dict):
+        return False
+    for name in ("five_hour", "seven_day"):
+        window = windows.get(name)
+        used = window.get("utilization") if isinstance(window, dict) else None
+        if isinstance(used, bool) or not isinstance(used, (int, float)) or not 0 <= used < 1:
+            return False
+    return True
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _awake_clock() -> Callable[[], float]:
+    """Seconds on a clock that runs on while the PC sleeps and does not move with the PC's clock.
+
+    Not ``time.monotonic()``: it stops while Linux is suspended (and on Windows it depends on
+    the Python version), and a hold would then outlast its reset by as long as the PC slept.
+    """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ticks = ctypes.windll.kernel32.GetTickCount64  # counts sleep and hibernation
+            ticks.restype, ticks.argtypes = ctypes.c_uint64, []
+            return lambda: ticks() / 1000.0
+        except (AttributeError, OSError):
+            return time.monotonic
+    boot = getattr(time, "CLOCK_BOOTTIME", None)  # Linux: counts suspend
+    if boot is not None:
+        return lambda: time.clock_gettime(boot)
+    return time.monotonic
+
+
+_awake = _awake_clock()
 
 
 async def _user_message(text: str, jpeg: bytes) -> AsyncIterator[dict[str, Any]]:
@@ -267,6 +320,43 @@ class _Turn:
     forced: tuple[Outcome, str] | None = None  # outcome decided by a safety check
     result: Any = None
     finished: bool = False
+
+
+@dataclass
+class _Hold:
+    """Usage credits would pay for requests: with "plan only", none is handed to Claude Code before it ends.
+
+    For every model (``model`` ""), or for one model when only that one is paid from credits.
+    It ends once ``_awake()`` has reached ``deadline`` and the PC's clock ``until``
+    (the same moment as a time of day, for the texts and for keeping the hold over a
+    restart): moving the PC's clock does not end it early (see ``_note_clock_jump``).
+    """
+
+    until: float  # unix time
+    deadline: float  # _awake() at that moment
+    reset_known: bool  # ``until`` is Claude Code's reset time, not a guess
+    model: str = ""
+    usage: dict[str, Any] = field(default_factory=dict)  # the UsageChanged the panel shows meanwhile
+
+    def kept(self) -> dict[str, Any]:
+        return {"until": self.until, "reset_known": self.reset_known, "model": self.model, "usage": self.usage}
+
+    @classmethod
+    def restored(cls, entry: Any, now: float, clock: float) -> _Hold | None:
+        """A hold as kept in the work folder; None when it is over, not believable or broken."""
+        if not isinstance(entry, dict):
+            return None
+        until, model, usage = _number(entry.get("until")), entry.get("model"), entry.get("usage")
+        if until is None or not now < until <= now + CREDITS_HOLD_LONGEST or not isinstance(model, str) or not isinstance(usage, dict):
+            return None
+        if usage.get("status") not in ("allowed", "allowed_warning", "rejected"):
+            return None
+        shown: dict[str, Any] = {"status": usage["status"], "limit_type": str(usage.get("limit_type") or "")}
+        if _number(usage.get("utilization")) is not None:
+            shown["utilization"] = _number(usage.get("utilization"))
+        if _number(usage.get("resets_at")) is not None:
+            shown["resets_at"] = int(usage["resets_at"])
+        return cls(until, clock + until - now, bool(entry.get("reset_known")), model, shown)
 
 
 class _GaveUp(Exception):
@@ -382,11 +472,10 @@ class AgentController:
         self._last_sign_in_check = 0.0
         self._expiry_check: asyncio.Task | None = None
         self._expiry_warned: tuple[float, str] | None = None  # (expiry, kind) of the last warning
-        # Claude Code reported usage credits: with "plan only", nothing is handed to it before
-        # this time (a fresh process would only find out from its first billed response).
-        self._credits_until = 0.0  # unix time; 0: no such report
-        self._credits_reset_known = False  # the time is Claude Code's reset time, not a guess
-        self._credits_limit = ""  # the plan's window that ran out (rate_limit_type)
+        # Claude Code reported usage credits: with "plan only", nothing is handed to it until
+        # the hold ends (a fresh process would only find out from its first billed response).
+        self._holds: dict[str, _Hold] = {}  # by model alias; "" for every model
+        self._clock_offset: float | None = None  # time.time() - _awake() when last looked at
 
         self._turn_task: asyncio.Task | None = None
         self._turn: _Turn | None = None
@@ -627,6 +716,7 @@ class AgentController:
         # every connect first starts Claude Code once more just to print its version.
         os.environ.setdefault("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
         settings = self.store.get()
+        self._load_credits_holds()
         self._follow_plan_only(settings.plan_only)  # before anything starts Claude Code
         hide_child_consoles()
         try:
@@ -656,13 +746,15 @@ class AgentController:
             if removed:
                 log.warning("removed from the environment: %s", ", ".join(removed))
                 self._emit(Notice("warn", S.API_KEY_REMOVED.format(names="、".join(removed))))
-            if self._credits_active():
-                self._show_credits_hold()  # reported while "plan only" was off
+            hold = self._credits_hold()
+            if hold is not None:
+                self._show_credits_hold(hold)  # reported while "plan only" was off, or before a restart
             return
         restored = restore_environment(self._kept_env)
         if restored:
             log.info("given back to the environment: %s", ", ".join(restored))
-        self._end_credits_hold()  # credits may pay from now on
+        # The holds stay: not heeded while the mode is off, they still are if it is switched
+        # on again before the plan has reset (the user changed their mind about paying).
 
     def _create_desktop(self, settings: Settings) -> None:
         """Runs on the desktop worker thread, which owns the backend from here on."""
@@ -923,9 +1015,12 @@ class AgentController:
             self._model_alias = settings.model
             self._model_id = ""
             self._emit(SessionReady(settings.model, self._plan_login, self._cli_version, self._plan_name))
+            hold = self._credits_hold() if settings.plan_only else None
+            if hold is not None and hold.model:
+                self._show_credits_hold(hold)  # switched to the one model credits would pay for
 
     async def _housekeeping(self) -> None:
-        self._credits_active()  # ends a hold whose time has come
+        self._expire_credits_holds()
         if self._turn_task is not None or self._queued is not None or self._client is None:
             return
         if self._conversation_stale():
@@ -1446,22 +1541,22 @@ class AgentController:
         utilization = info.utilization
         if isinstance(utilization, (int, float)) and utilization > 1.5:
             utilization = utilization / 100.0  # reported as a percentage
-        if overage:
-            self._begin_credits_hold(info)
-        elif info.status != "rejected":
-            self._end_credits_hold()  # the plan carries the requests again
+        hold = self._begin_credits_hold(info, utilization) if overage else None
+        if not overage and info.status != "rejected":
+            self._plan_serves(self._model_alias)
         self._emit(UsageChanged(
             status=info.status, limit_type=info.rate_limit_type or "", utilization=utilization,
             resets_at=info.resets_at, using_overage=overage,
         ))
-        if overage:
+        if hold is not None:
             if self.store.get().plan_only:
                 log.warning("usage credits in use; stopping (plan only)")
                 if turn.forced is None or turn.forced[0] != "error":  # what was paid matters more than why it stopped
-                    turn.forced = ("limit", S.OVERAGE_STOPPED.format(until=self._until_text()))
+                    template = S.OVERAGE_STOPPED_MODEL if hold.model else S.OVERAGE_STOPPED
+                    turn.forced = ("limit", template.format(until=self._until_text(hold), model=_model_name(hold.model)))
                 self._stop_turn(turn)
                 self._refuse_for_credits()  # one that waits to replace it would pay too
-                self._show_credits_hold()
+                self._show_credits_hold(hold)
             elif "credits" not in self._warned:
                 self._warned.add("credits")
                 self._emit(Notice("warn", S.CREDITS_IN_USE))
@@ -1481,61 +1576,189 @@ class AgentController:
     # -------------------------------------------------------------- credits
     # Claude Code learns that usage credits pay only from the response to a request already
     # made, and reports it again only when the state changes. So the report is remembered
-    # here: with "plan only", nothing more is handed to Claude Code until the plan's limit
-    # resets (any process would pay for its first request again).
-    def _begin_credits_hold(self, info: Any) -> None:
-        now = time.time()
-        reset = info.resets_at
-        if isinstance(reset, (int, float)) and not isinstance(reset, bool) and now < reset < now + CREDITS_HOLD_LONGEST:
-            self._credits_until, self._credits_reset_known = float(reset), True
+    # here (and in the work folder, over a restart): with "plan only", nothing more is handed
+    # to Claude Code until the plan's limit resets (any process would pay for its first
+    # request again). When credits pay for one model only, the other models go on.
+    def _credits_scope(self, info: Any) -> str:
+        """The model a credits report concerns alone; "" when it may concern every model."""
+        raw = getattr(info, "raw", None)
+        model = self._model_alias
+        if not isinstance(raw, dict) or not model:
+            return ""
+        if raw.get("overageInUse") is True and raw.get("isUsingOverage") is not True and info.status != "rejected":
+            # Billed to credits although the limiting window is open: a model the plan covers
+            # only up to a point (Claude Code says so for one model family at a time).
+            return model
+        if _MODEL_WINDOWS.get(info.rate_limit_type) == model and _plan_windows_open(raw):
+            # This model's own weekly limit. Claude Code names the used-up window that resets
+            # last, which can hide a used-up 5-hour window: the plan's own windows must be
+            # shown open as well, or the hold is for every model.
+            return model
+        return ""
+
+    def _begin_credits_hold(self, info: Any, utilization: Any) -> _Hold:
+        self._note_clock_jump()  # for the holds already there; this one is reckoned on the clocks as they are now
+        now, clock = time.time(), _awake()
+        scope = self._credits_scope(info)
+        reset = _number(info.resets_at)
+        plan_open = bool(scope) and info.status != "rejected"  # the report's reset is the plan's, not the model's
+        if not plan_open and reset is not None and now < reset < now + CREDITS_HOLD_LONGEST:
+            until, known = reset, True
         else:
-            self._credits_until, self._credits_reset_known = now + CREDITS_HOLD_GUESS, False
-        if info.rate_limit_type and info.rate_limit_type != "overage":
-            self._credits_limit = info.rate_limit_type
-        log.info("usage credits reported; holding off with \"plan only\" until %s", clock_text(self._credits_until))
+            until, known = now + (CREDITS_HOLD_MODEL_GUESS if scope else CREDITS_HOLD_GUESS), False
+        if plan_open:
+            # The panel goes on showing the plan's own figures: its limit is not reached.
+            usage: dict[str, Any] = {
+                "status": info.status, "limit_type": info.rate_limit_type or "", "utilization": _number(utilization),
+                "resets_at": int(reset) if reset is not None else None,
+            }
+        else:
+            limit = info.rate_limit_type if info.rate_limit_type and info.rate_limit_type != "overage" else ""
+            earlier = self._holds.get(scope)
+            if not limit and earlier is not None:
+                limit = str(earlier.usage.get("limit_type") or "")
+            # The plan's limit is reached (and nothing is spent on credits); a guess is no reset time.
+            usage = {"status": "rejected", "limit_type": limit, "resets_at": int(until) if known else None}
+        hold = _Hold(until, clock + until - now, known, scope, usage)
+        self._holds[scope] = hold
+        self._save_credits_holds()
+        log.info("usage credits reported%s; holding off with \"plan only\" until %s", f" for {scope}" if scope else "", clock_text(until))
+        return hold
 
-    def _end_credits_hold(self, *, expired: bool = False) -> None:
-        if not self._credits_until:
+    def _plan_serves(self, model: str) -> None:
+        """A report that the plan carries this model's requests: the holds it answers end."""
+        held = self._holds.get("")
+        owner = _MODEL_WINDOWS.get(str(held.usage.get("limit_type") or "")) if held is not None else None
+        if held is not None and owner and owner != model:
+            # Held for every model on another model's own weekly limit, as the plan's windows
+            # were not shown open then. They are open now; that model's limit may not be.
+            kept = self._holds.get(owner)
+            if kept is None or kept.until < held.until:
+                self._holds[owner] = replace(held, model=owner, usage=dict(held.usage))
+        ended = [scope for scope in dict.fromkeys(("", model)) if self._holds.pop(scope, None) is not None]
+        if not ended:
             return
-        self._credits_until, self._credits_reset_known, self._credits_limit = 0.0, False, ""
         self._warned.discard("credits")
-        log.info("usage credits hold ended%s", " (its time has come)" if expired else "")
-        if expired:
-            self._emit(UsageChanged(status="allowed"))  # nothing known about the new window yet
-            if self.store.get().plan_only:
-                # This process would not report again what it has reported, were credits still
-                # to pay: the next request goes to a fresh one, which reports its first response.
-                self._needs_reconnect = True
+        self._save_credits_holds()
+        log.info("usage credits hold ended (%s): the plan serves again", ", ".join(scope or "every model" for scope in ended))
 
-    def _credits_active(self) -> bool:
-        """A report of usage credits is still to be heeded (ends the hold once its time has come)."""
-        if self._credits_until and time.time() >= self._credits_until:
-            self._end_credits_hold(expired=True)
-        return bool(self._credits_until)
+    def _expire_credits_holds(self) -> None:
+        """End the holds whose time has come, by ``_awake()`` and the PC's clock both."""
+        self._note_clock_jump()
+        now, clock = time.time(), _awake()
+        ended = [scope for scope, hold in self._holds.items() if clock >= hold.deadline and now >= hold.until]
+        if not ended:
+            return
+        for scope in ended:
+            del self._holds[scope]
+        self._warned.discard("credits")
+        self._save_credits_holds()
+        log.info("usage credits hold ended (%s): its time has come", ", ".join(scope or "every model" for scope in ended))
+        model = self._next_model()
+        if "" in ended or model in ended:
+            hold = self._holds.get("") or self._holds.get(model)
+            self._emit(UsageChanged(**hold.usage) if hold is not None else UsageChanged(status="allowed"))  # nothing known about the new window yet
+        if self.store.get().plan_only:
+            # This process would not report again what it has reported, were credits still
+            # to pay: the next request goes to a fresh one, which reports its first response.
+            self._needs_reconnect = True
+
+    def _note_clock_jump(self) -> None:
+        """When the PC's clock has been moved, every hold ends at the later of the two clocks' ends.
+
+        Moved forward, the PC's clock would end a hold early; moved back, it may have been
+        set right after it ran ahead when the report came, and then the deadline on
+        ``_awake()`` would end the hold before the reset. Neither is told apart, so neither
+        ends it. (Sleep moves neither: ``_awake()`` counts it.)
+        """
+        now, clock = time.time(), _awake()
+        offset, last = now - clock, self._clock_offset
+        self._clock_offset = offset
+        if last is None or abs(offset - last) <= CLOCK_JUMP:
+            return
+        log.warning("the PC's clock moved by %+.0f s", offset - last)
+        for hold in self._holds.values():
+            later = now + hold.deadline - clock
+            if later > hold.until + 1.0:
+                hold.until, hold.reset_known = later, False  # no longer the reset time Claude Code gave
+                if hold.usage.get("status") == "rejected":
+                    hold.usage["resets_at"] = None
+            hold.deadline = max(hold.deadline, clock + hold.until - now)
+        if self._holds:
+            self._save_credits_holds()
+
+    def _next_model(self) -> str:
+        """The model the next request runs on: the session's, or the settings' for a session still to start."""
+        return self._model_alias if self._client is not None else self.store.get().model
+
+    def _credits_hold(self) -> _Hold | None:
+        """The hold the next request would be refused for (with "plan only"), if any."""
+        self._expire_credits_holds()
+        return self._holds.get("") or self._holds.get(self._next_model())
 
     def _credits_hold_text(self) -> str:
         """Why nothing may be handed to Claude Code now; empty when it may."""
-        if not self._credits_active() or not self.store.get().plan_only:
+        hold = self._credits_hold() if self.store.get().plan_only else None
+        if hold is None:
             return ""
-        return S.CREDITS_HOLD.format(until=self._until_text())
+        template = S.CREDITS_HOLD_MODEL if hold.model else S.CREDITS_HOLD
+        return template.format(until=self._until_text(hold), model=_model_name(hold.model))
 
-    def _until_text(self) -> str:
-        template = S.CREDITS_UNTIL_RESET if self._credits_reset_known else S.CREDITS_UNTIL_GUESS
-        return template.format(time=clock_text(self._credits_until))
+    @staticmethod
+    def _until_text(hold: _Hold) -> str:
+        if hold.model:
+            template = S.CREDITS_MODEL_UNTIL_RESET if hold.reset_known else S.CREDITS_MODEL_UNTIL_GUESS
+        else:
+            template = S.CREDITS_UNTIL_RESET if hold.reset_known else S.CREDITS_UNTIL_GUESS
+        return template.format(time=clock_text(hold.until), model=_model_name(hold.model))
 
-    def _show_credits_hold(self) -> None:
-        """The panel's usage line: the plan's limit is reached (and nothing is spent on credits)."""
-        resets_at = int(self._credits_until) if self._credits_reset_known else None  # a guess is no reset time
-        self._emit(UsageChanged(status="rejected", limit_type=self._credits_limit, resets_at=resets_at))
+    def _show_credits_hold(self, hold: _Hold) -> None:
+        """The panel's usage line while the hold is on."""
+        self._emit(UsageChanged(**hold.usage))
+
+    def _save_credits_holds(self) -> None:
+        path = self._work_dir / CREDITS_HOLD_FILE
+        try:
+            if not self._holds:
+                path.unlink(missing_ok=True)
+                return
+            self._work_dir.mkdir(parents=True, exist_ok=True)
+            part = path.with_name(path.name + ".part")
+            part.write_text(json.dumps([hold.kept() for hold in self._holds.values()]), encoding="utf-8")
+            os.replace(part, path)  # never half a file: a broken one would lose the hold
+        except OSError as e:
+            log.warning("could not keep the usage credits hold in %s: %s", path, e)
+
+    def _load_credits_holds(self) -> None:
+        """The holds of the last run that are still on: a restart must not hand Claude Code a request credits pay for."""
+        path = self._work_dir / CREDITS_HOLD_FILE
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            log.warning("could not read the usage credits hold in %s: %s", path, e)
+            entries = []
+        if not isinstance(entries, list):
+            entries = []
+        now, clock = time.time(), _awake()
+        for entry in entries:
+            hold = _Hold.restored(entry, now, clock)
+            if hold is not None and (hold.model not in self._holds or self._holds[hold.model].until < hold.until):
+                self._holds[hold.model] = hold
+                log.info("usage credits hold from the last run%s: until %s", f" for {hold.model}" if hold.model else "", clock_text(hold.until))
+        if not self._holds or len(self._holds) != len(entries):
+            self._save_credits_holds()  # what is over or broken goes
 
     def _enforce_plan_only(self) -> None:
         """"Plan only" switched on while a request runs: it holds for that request at once."""
         turn = self._turn
         if turn is None or turn.finished or not self.store.get().plan_only:
             return
-        if self._credits_active():
-            forced: tuple[Outcome, str] = ("limit", S.CREDITS_STOPPED_FOR_PLAN_ONLY.format(until=self._until_text()))
-            self._show_credits_hold()
+        hold = self._credits_hold()
+        if hold is not None:
+            forced: tuple[Outcome, str] = ("limit", S.CREDITS_STOPPED_FOR_PLAN_ONLY.format(until=self._until_text(hold)))
+            self._show_credits_hold(hold)
         elif not self._plan_login:
             forced = ("stopped", S.STOPPED_FOR_PLAN_ONLY)
         else:

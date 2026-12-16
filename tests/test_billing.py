@@ -99,18 +99,262 @@ def test_a_request_waiting_behind_the_billed_one_is_dropped_at_the_stop(rig):
     assert len(rig.hub.sent_texts) == 1 and [t.text for t in rig.log.of(TaskStarted)] == ["一つ目"]
 
 
-def test_credits_in_use_without_the_window_used_up_stop_the_task(rig):
-    # overageInUse: credits pay although the plan is not used up (a model the plan does not cover).
+def test_credits_for_the_model_in_use_hold_that_model_only(rig):
+    # overageInUse: credits pay for this model although the plan is not used up (a model the
+    # plan covers only up to a point).
+    reset = int(time.time()) + 3 * 3600
+
     @rig.script
     async def billed(client):
-        yield rate("allowed", rate_limit_type="five_hour", raw={"isUsingOverage": False, "overageInUse": True})
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.2, resets_at=reset, raw={"isUsingOverage": False, "overageInUse": True})
         yield assistant("終わりました")
         await client.wait_interrupt()
 
     rig.controller.submit("やって")
     done = rig.finished()
-    assert done.outcome == "limit" and done.summary.startswith(S.OVERAGE_STOPPED.split("{")[0])
+    hold = rig.controller._holds["sonnet"]
+    assert abs(hold.until - (time.time() + session_module.CREDITS_HOLD_MODEL_GUESS)) < 60  # not the plan's reset
+    until = S.CREDITS_MODEL_UNTIL_GUESS.format(time=session_module.clock_text(hold.until), model="Sonnet")
+    assert (done.outcome, done.summary) == ("limit", S.OVERAGE_STOPPED_MODEL.format(until=until, model="Sonnet"))
     assert rig.hub.clients[0].interrupts == 1 and rig.log.of(UsageChanged)[0].using_overage is True
+    rig.idle()
+    # The panel goes on showing the plan's own figures: its limit is not reached.
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.utilization, shown.resets_at, shown.using_overage) == ("allowed", "five_hour", 0.2, reset, False)
+    rig.controller.submit("もう一度")
+    again = rig.finished(2)
+    assert (again.outcome, again.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Sonnet"))
+    rig.idle()
+    switch(rig, model="haiku")  # what the message suggests
+    rig.wait(lambda: rig.hub.clients[0].models == ["haiku"], what="the model switched")
+    rig.script(hello)
+    rig.controller.submit("ハイクで")
+    assert rig.finished(3).outcome == "done"
+    assert len(rig.hub.sent_texts) == 2
+
+
+def open_windows(reset):
+    """The plan's own windows as Claude Code reports them alongside any limit: neither used up."""
+    return {"five_hour": {"utilization": 0.3, "resetsAt": int(time.time()) + 3600}, "seven_day": {"utilization": 0.5, "resetsAt": reset - 86400}}
+
+
+def test_credits_for_a_models_own_weekly_limit_hold_that_model_only(make_rig):
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset,
+                   raw={"isUsingOverage": True, "unifiedWindows": open_windows(reset)})
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    first = rig.finished(1)
+    until = S.CREDITS_MODEL_UNTIL_RESET.format(time=session_module.clock_text(reset), model="Opus")
+    assert (first.outcome, first.summary) == ("limit", S.OVERAGE_STOPPED_MODEL.format(until=until, model="Opus"))
+    rig.idle()
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at, shown.using_overage) == ("rejected", "seven_day_opus", reset, False)
+    switch(rig, model="sonnet")
+    rig.wait(lambda: rig.hub.clients[0].models == ["sonnet"], what="the model switched")
+
+    @rig.script
+    async def on_plan(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.31)
+        yield assistant("ソネットで実行しました")
+
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).summary == "ソネットで実行しました"
+    rig.idle()
+    switch(rig, model="opus")  # back to the model credits pay for
+    rig.wait(lambda: rig.hub.clients[0].models == ["sonnet", "opus"], what="the model switched back")
+    rig.controller.submit("三つ目")
+    third = rig.finished(3)
+    assert (third.outcome, third.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Opus"))
+    assert len(rig.hub.sent_texts) == 2
+
+
+@pytest.mark.parametrize("windows", [None, "five_hour_used_up"])
+def test_a_models_weekly_limit_holds_every_model_unless_the_plan_is_shown_open(make_rig, windows):
+    # Claude Code names the used-up window that resets last: a used-up 5-hour window can
+    # hide behind the weekly Opus one, and then every model would be paid from credits.
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+    raw = {"isUsingOverage": True}
+    if windows:
+        raw["unifiedWindows"] = {**open_windows(reset), "five_hour": {"utilization": 1.0, "resetsAt": int(time.time()) + 3600}}
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset, raw=raw)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).summary == S.OVERAGE_STOPPED.format(until=until_reset(reset))
+    rig.idle()
+    switch(rig, model="sonnet")
+    rig.wait(lambda: rig.hub.clients[0].models == ["sonnet"], what="the model switched")
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_the_plan_serving_another_model_narrows_the_hold_to_the_model_whose_limit_it_was(make_rig):
+    # Held for every model on the weekly Opus limit; without "plan only" Sonnet then runs on
+    # the plan, so the plan's own windows are open. The Opus limit may still be used up.
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset, raw={"isUsingOverage": True})
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).summary == S.OVERAGE_STOPPED.format(until=until_reset(reset))
+    rig.idle()
+    switch(rig, plan_only=False, model="sonnet")
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session without plan only")
+    rig.idle()
+
+    @rig.script
+    async def on_plan(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.3)
+        yield assistant("ソネットで実行しました")
+
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).summary == "ソネットで実行しました"
+    rig.idle()
+    switch(rig, plan_only=True)
+    rig.wait(lambda: len(rig.hub.clients) == 3 and rig.hub.clients[2].connected, what="the session with plan only")
+    rig.idle()
+    switch(rig, model="opus")
+    rig.wait(lambda: rig.hub.clients[2].models == ["opus"], what="the model switched")
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "seven_day_opus", reset)
+    rig.controller.submit("三つ目")
+    third = rig.finished(3)
+    until = S.CREDITS_MODEL_UNTIL_RESET.format(time=session_module.clock_text(reset), model="Opus")
+    assert (third.outcome, third.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Opus"))
+    assert len(rig.hub.sent_texts) == 2
+    switch(rig, model="sonnet")
+    rig.wait(lambda: rig.hub.clients[2].models == ["opus", "sonnet"], what="the model switched back")
+    rig.script(hello)
+    rig.controller.submit("四つ目")
+    assert rig.finished(4).outcome == "done"
+
+
+def test_switching_plan_only_off_and_on_again_keeps_the_hold(rig):
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    switch(rig, plan_only=False)  # the user opens the settings, switches it off ...
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session without plan only")
+    rig.idle()
+    switch(rig, plan_only=True)  # ... and changes their mind before sending anything
+    rig.wait(lambda: len(rig.hub.clients) == 3 and rig.hub.clients[2].connected, what="the session with plan only")
+    rig.idle()
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "five_hour", reset)
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_the_hold_outlasts_a_restart(make_rig):
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    rig.close()  # Hayate quits (the PC shut down for the night, say)
+
+    again = make_rig().start()  # the same work folder
+    shown = again.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "five_hour", reset)
+    again.controller.submit("二つ目")
+    done = again.finished(1)
+    assert (done.outcome, done.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert again.hub.sent_texts == []
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    "[]",
+    '{"until": 1}',
+    '[{"until": 1, "reset_known": true, "model": "", "usage": {"status": "rejected"}}]',  # long over
+    '[{"until": 1e12, "reset_known": true, "model": "", "usage": {"status": "rejected"}}]',  # not believable
+    '[{"until": "soon", "model": "", "usage": {"status": "rejected"}}]',
+])
+def test_a_kept_hold_that_is_over_or_broken_is_dropped(make_rig, tmp_path, content):
+    kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE
+    kept.parent.mkdir(parents=True)
+    kept.write_text(content, encoding="utf-8")
+    rig = make_rig().start()
+    assert not kept.exists()
+    rig.script(hello)
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "done"
+
+
+@pytest.mark.parametrize("jump", [4 * 3600, -4 * 3600])
+def test_moving_the_pcs_clock_does_not_end_the_hold_early(rig, monkeypatch, jump):
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    real = time.time
+    monkeypatch.setattr(session_module.time, "time", lambda: real() + jump)
+    time.sleep(0.3)  # a few housekeeping rounds with the moved clock
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert second.outcome == "limit" and len(rig.hub.sent_texts) == 1
+    hold = rig.controller._holds[""]
+    # Ends when the later of the two clocks says so: the reset by the old clock, and by the new one.
+    assert hold.until >= reset + max(jump, 0) - 60 and hold.deadline - session_module._awake() >= 3 * 3600 + max(-jump, 0) - 60
+
+
+def test_a_hold_ends_at_its_time_while_the_pc_sleeps(rig, monkeypatch):
+    reset = int(time.time()) + 2 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    real_time, real_awake = time.time, session_module._awake
+    monkeypatch.setattr(session_module.time, "time", lambda: real_time() + 3 * 3600)  # three hours asleep:
+    monkeypatch.setattr(session_module, "_awake", lambda: real_awake() + 3 * 3600)  # both clocks went on
+    rig.wait(lambda: rig.log.of(UsageChanged)[-1].status == "allowed", what="the hold to end")
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="a fresh session")
+    rig.idle()
+    rig.script(hello)
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).outcome == "done"
 
 
 def test_the_hold_ends_when_its_time_has_come(rig):
