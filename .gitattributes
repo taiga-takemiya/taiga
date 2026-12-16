@@ -2,3 +2,4 @@
 # files (Windows PowerShell 5.1 needs it to read Japanese text) and none on the batch files.
 scripts/*.bat -text
 scripts/*.ps1 -text
+.github/scripts/*.ps1 -text

@@ -94,7 +94,14 @@ class Timing:
     #: after a click or Enter on a control that usually makes the application react elsewhere
     #: (a button, a link, a search field ...): how long the closing screenshot waits for that
     #: reaction, counted from the start of the wait. It ends early once the reaction shows.
-    react_wait: float = 1.0
+    react_wait: float = 0.8
+    #: a reaction that was already on the screen at the first look of that wait (a menu or a
+    #: dialog that closed at the click) may be only the start: the wait goes on this long after
+    #: that look, for what the click opens next
+    react_quiet: float = 0.3
+    #: a black screen is looked at once more after this long before the batch stops: a locked
+    #: screen stays black, a fade through black does not
+    blank_recheck: float = 0.6
     open_wait: float = 4.0
     open_poll: float = 0.1
     focus_wait: float = 0.25
@@ -1476,13 +1483,16 @@ class ActionExecutor:
         return ""
 
     def _hover_pause(self, action: Action) -> float:
-        """How long to stay after a mouse_move. The tooltip wait is paid only where a tooltip or
-        a menu that opens on hover can matter: not while the left button is held (a drag: the
-        target only needs to see the pointer arrive), and not right before another pointer
-        action, which presses at once or moves the pointer on."""
+        """How long to stay after a mouse_move. The tooltip wait is paid where a tooltip or a menu
+        that opens on hover can matter. Not while the left button is held (a drag: the target only
+        needs to see the pointer arrive), and not right before a press or a scroll at the place the
+        pointer went to, which happens there whatever opens. Before an action somewhere else it is
+        paid: a menu that opens on hover must have opened, so that the next press finds it (or the
+        stale check sees that the screen changed), and not what was under it."""
         if "left" in self._held_buttons:
             return self.timing.drag_hold
-        if action.next_kind in POINTER_KINDS:
+        following = self._actions[self._index] if 0 < self._index < len(self._actions) else None
+        if following is not None and action.coordinate is not None and _acts_at(following, action.coordinate):
             return self.timing.pointer_dwell
         return self.timing.hover_wait
 
@@ -2288,7 +2298,8 @@ class ActionExecutor:
 
     # ------------------------------------------------------------- settle
     _motion: _Motion | None = None  # areas seen moving (a video), kept from one wait to the next
-    _settled: tuple[Rect, Image.Image, float] | None = None  # region, signature and time of the last wait's look
+    #: the last wait's last look: region, signature, time, and where the pointer was then
+    _settled: tuple[Rect, Image.Image, float, tuple[int, int] | None] | None = None
     _list_cost = 0.0  # how long listing the windows right before a capture took the last time
     _told_blank_task = -1  # the task in which the user was last told that the screen is black
 
@@ -2302,31 +2313,58 @@ class ActionExecutor:
         wait up: a 32-px cell that changed between each of the last ``MOTION_PAIRS`` pairs of
         looks is left out of the judgement, and so is one that an earlier wait saw moving,
         until it has been still for ``MOTION_FORGET`` pairs. More than ``MOTION_SHARE`` of the
-        screen moving at once is a transition, and is waited for as before.
+        screen moving at once is a transition, and is waited for, unless it keeps moving for
+        ``MOTION_BIG_PAIRS`` pairs (a large video).
 
         ``expect``: the batch ended with a click or Enter that applications usually answer a
         moment later (``_expected_reaction``). If the target makes that likely, the wait goes
         on for up to ``Timing.react_wait`` from its start, until the screen shows the answer
-        (``_watch_for_reaction``); then it waits for the screen to stop changing as usual.
+        (``_watch_for_reaction``); then it waits for the screen to stop changing as usual. An
+        answer that was already there at the first look (a menu or a dialog that closed at the
+        click) may be only the start of it: the wait then goes on ``Timing.react_quiet`` past
+        that look, for what comes next.
 
-        Raises ``_ScreenHidden`` when the last look is black.
+        Raises ``_ScreenHidden`` when the screen is black, and still black when looked at again
+        ``Timing.blank_recheck`` later: a locked screen or a minimised Remote Desktop window
+        stays black, a fade through black (a video, a slide show) does not.
         """
-        t = self.timing
         obs = self._obs
         assert obs is not None
         region = obs.region
+        look = self._wait_until_still(region, expect)
+        if is_blank(look.small):
+            self.guard.sleep(self.timing.blank_recheck)
+            look = self._wait_until_still(region, None)
+            if is_blank(look.small):
+                raise _ScreenHidden()
+        self._settled = (region, look.sig, look.at, self._pointer())
+        return Settled(look.frame, region, look.hidden, look.own)
+
+    def _wait_until_still(self, region: Rect, expect: _Expect | None) -> _Look:
+        """The waiting part of ``_settle``: returns the last look."""
+        t = self.timing
         started = time.monotonic()
         watch = self._watch_for_reaction(expect, region) if expect is not None and t.react_wait > 0 else None
         look = self._look(region, started + t.settle_min - time.monotonic())
         motion = self._motion_for(region, look.sig.size)
         deadline = time.monotonic() + t.settle_max
         react_until = started + t.react_wait
+        quiet_until = look.at + t.react_quiet
+        if watch is not None:
+            watch.begin(look.sig)
         streak = [0] * motion.cells  # consecutive pairs of looks in which each cell changed
         moving: list[int] = []
-        seen = False
+        answer: str | None = None  # "early" or "late", once the screen shows one (_Watch.answer)
+        before: Image.Image | None = None  # what changed between the two looks before these
+
+        def watching() -> bool:
+            now = time.monotonic()
+            return watch is not None and now < react_until and not (
+                answer == "late" or (answer == "early" and now >= quiet_until)
+            )
+
         while True:
-            waiting = watch is not None and not seen and time.monotonic() < react_until
-            if time.monotonic() >= (max(deadline, react_until) if waiting else deadline):
+            if time.monotonic() >= (max(deadline, react_until) if watching() else deadline):
                 break
             previous, look = look, self._look(region, t.settle_poll)
             changed = _changed(previous.sig, look.sig)
@@ -2334,16 +2372,22 @@ class ActionExecutor:
             _clear(changed, own, region)
             ignored, moving = motion.update(changed, streak)
             stable = _count(changed, ignored) < STABLE_FRACTION * _area(look.sig)
-            if watch is not None and not seen and watch.shows_reaction(look.sig, changed, ignored, own, region):
-                seen = True
-                deadline = max(deadline, time.monotonic() + t.settle_max)
-            if stable and (watch is None or seen or time.monotonic() >= react_until):
+            if watch is not None and answer != "late":
+                seen = watch.answer(look.sig, changed, before, ignored, own, region)
+                if seen == "late" or (seen == "early" and answer is None):
+                    answer = seen
+                    deadline = max(deadline, time.monotonic() + t.settle_max)
+            before = changed
+            if stable and not watching():
                 break
         motion.remember(moving)
-        if is_blank(look.small):
-            raise _ScreenHidden()
-        self._settled = (region, look.sig, look.at)
-        return Settled(look.frame, region, look.hidden, look.own)
+        return look
+
+    def _pointer(self) -> tuple[int, int] | None:
+        try:
+            return self.backend.cursor_pos()
+        except Exception:
+            return None
 
     def _look(self, region: Rect, wait: float) -> _Look:
         """One look for a wait: sleep ``wait`` (less what listing the windows is expected to
@@ -2392,37 +2436,42 @@ class ActionExecutor:
         later, and if so, how to see the answer: a lasting change against the latest look before
         that input, outside the target's own feedback (pressed look, focus ring, hover
         highlight; for Enter also the text typed into the field and the suggestions that drop
-        down under it).
+        down under it), and outside what the pointer left behind when it went from where it was
+        in that look (the hover look of the control there, its tooltip).
 
         Likely: a right click (a menu); a left click on a button, link, menu item, tab, tree
         item, text or picture (in a browser the text of a link); a double click on a list or
         grid item; Enter in a one-line field (a search box, an address bar, the Run box) or on
         a focused button or list item. Not likely: a click into a text field, on a check box,
-        on a plain pane, or where no control can be read (no UI Automation); Enter in a document
-        or a terminal. A target that covers more than a quarter of the screen tells nothing.
-        The control is read during the first part of the wait, which that does not lengthen
+        on a plain pane, or where no control can be read (no UI Automation); a double or triple
+        click on text or a picture (it selects a word or a line); Enter in a document or a
+        terminal. A target that covers more than a quarter of the screen tells nothing.
+        The controls are read during the first part of the wait, which that does not lengthen
         unless UI Automation answers slowly.
         """
-        reference = self._reference(region)
+        found = self._reference(region)
         obs = self._obs
-        if reference is None or obs is None:
+        if found is None or obs is None:
             return None
+        reference, then = found
         scale = max(obs.monitor.scale, 1.0)
         pad = round(REACT_PAD * scale)
         boxes: list[Rect] = []
         try:
             self.guard.check()
             if expect.kind == "click":
-                x, y = expect.point
-                half_w, half_h = round(STALE_PATCH[0] * scale / 2), round(STALE_PATCH[1] * scale / 2)
-                boxes.append(Rect(x - half_w, y - half_h, 2 * half_w, 2 * half_h))
+                x, y = now = expect.point
+                boxes.append(_around((x, y), STALE_PATCH, scale))
                 if expect.button == "right":
                     element, likely = None, True
                 else:
                     element = self.backend.element_at(x, y)
                     role = _role(element)
-                    likely = role in REACTING_ROLES or (expect.clicks > 1 and role in OPENING_ROLES)
+                    likely = (role in REACTING_ROLES and (expect.clicks == 1 or role not in SELECTING_ROLES)) or (
+                        expect.clicks > 1 and role in OPENING_ROLES
+                    )
             else:
+                now = self._pointer()
                 element = self.backend.focused_element()
                 role = _role(element)
                 value = (element.value or "") if element is not None else ""
@@ -2431,6 +2480,8 @@ class ActionExecutor:
                 )
                 if likely and self.observer.is_own(self.backend.foreground_window()):
                     likely = False  # our own panel has the keyboard
+            if likely and then is not None and now is not None and then != now:
+                boxes.extend(self._left_behind(then, now, region, scale))
             self.guard.check()
         except RunStopped:
             raise
@@ -2450,17 +2501,36 @@ class ActionExecutor:
             return None
         return _Watch(reference, [box for box in (_sig_box(b, region, reference.size) for b in boxes) if box])
 
-    def _reference(self, region: Rect) -> Image.Image | None:
-        """Signature of the latest full look at ``region``: the screenshot the model saw, or a
-        wait before a press later in the batch. Every wait comes before the batch's last click
-        or Enter, so this is the screen before that input, or before what came just ahead of it."""
-        found: list[tuple[float, Image.Image]] = []
+    def _left_behind(self, then: tuple[int, int], now: tuple[int, int], region: Rect, scale: float) -> list[Rect]:
+        """Where the screen changes because the pointer went away from ``then``: the control there
+        loses its hover look and its tooltip goes away. That is no answer to the input."""
+        x, y = then
+        left, top, right, bottom = TOOLTIP_BOX
+        boxes = [
+            _around(then, STALE_PATCH, scale),
+            Rect(x + round(left * scale), y + round(top * scale), round((right - left) * scale), round((bottom - top) * scale)),
+        ]
+        element = self.backend.element_at(x, y)
+        rect = element.rect if element is not None else None
+        if rect is not None and rect.area > 0 and rect.area * 4 <= region.area and not rect.contains(*now):
+            boxes.append(rect.inflated(round(REACT_PAD * scale)))
+        return boxes
+
+    def _reference(self, region: Rect) -> tuple[Image.Image, tuple[int, int] | None] | None:
+        """Signature of the latest full look at ``region`` and where the pointer was then: the
+        screenshot the model saw, or a wait before a press later in the batch. Every wait comes
+        before the batch's last click or Enter, so this is the screen before that input, or
+        before what came just ahead of it."""
+        found: list[tuple[float, Image.Image, tuple[int, int] | None]] = []
         obs = self._obs
         if obs is not None and obs.region == region:
-            found.append((obs.taken_at, obs.signature()))
+            found.append((obs.taken_at, obs.signature(), obs.cursor))
         if self._settled is not None and self._settled[0] == region:
-            found.append((self._settled[2], self._settled[1]))
-        return max(found, key=lambda item: item[0])[1] if found else None
+            found.append((self._settled[2], self._settled[1], self._settled[3]))
+        if not found:
+            return None
+        _, sig, pointer = max(found, key=lambda item: item[0])
+        return sig, pointer
 
     def _report_hidden_screen(self, result: BatchResult) -> None:
         """The closing look came back black: no picture is sent, the model is told why, and the
@@ -2479,18 +2549,22 @@ class ActionExecutor:
 #: reports the text of a link as "text".
 REACTING_ROLES = frozenset({"button", "splitbutton", "hyperlink", "menuitem", "tabitem", "treeitem", "text", "image"})
 OPENING_ROLES = frozenset({"listitem", "dataitem"})  # open something on a double click, or on Enter
+SELECTING_ROLES = frozenset({"text", "image"})  # a double or triple click there selects a word or a line
 FIELD_ROLES = frozenset({"edit", "combobox"})
 REACT_PAD = 8  # logical px around a target that its own feedback (pressed look, focus ring) may cover
 DROPDOWN_BAND = 360  # logical px under a focused field where suggestions drop down while typing
+#: logical px around the place the pointer left (left, top, right, bottom): its tooltip goes away
+TOOLTIP_BOX = (-200, -80, 400, 100)
 REACT_FRACTION = 0.0002  # share of the screen that must have changed for good to count as the answer
 CHANGE_DELTA = 24  # a grey level that moved by more than this is a changed pixel (as observe.changed_fraction)
 MOTION_CELL = 8  # signature pixels per side of a cell of the motion grid (32 screen pixels)
 MOTION_PAIRS = 4  # a cell that changed between this many consecutive pairs of looks is moving
 MOTION_FORGET = 3  # a remembered moving cell is forgotten after this many still pairs
-MOTION_SHARE = 0.3  # more of the screen than this moving at once is a transition, not a video
-#: actions that move the pointer or press a button: the tooltip wait before them is not needed
-POINTER_KINDS = frozenset({*CLICKS, "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "scroll"})
+MOTION_SHARE = 0.3  # more of the screen than this moving at once is a transition, not a video ...
+MOTION_BIG_PAIRS = 8  # ... unless it goes on for this many consecutive pairs of looks (a large video)
+HOVER_SAME = 6  # image px: a press this close to where a mouse_move went is at the same place
 _CHANGED_LUT = [0] * (CHANGE_DELTA + 1) + [255] * (255 - CHANGE_DELTA)
+_ANY_LUT = [0] + [255] * 255
 
 
 class _ScreenHidden(_Stop):
@@ -2544,23 +2618,43 @@ class _Watch:
     """What the closing wait compares against to see an application's answer."""
 
     reference: Image.Image  # signature of the screen before the input
-    boxes: list[tuple[int, int, int, int]]  # the target's own feedback, signature px, corners inclusive
+    #: left out: the target's own feedback, and what the pointer left behind (signature px, corners inclusive)
+    boxes: list[tuple[int, int, int, int]]
+    early: Image.Image | None = None  # 255 over the cells that already differed at the first look of the wait
 
-    def shows_reaction(
-        self, sig: Image.Image, changed: Image.Image, ignored: Image.Image | None, own: list[Rect], region: Rect,
-    ) -> bool:
-        """Whether enough of the screen differs from before the input and did not change
-        between the last two looks (a lasting change, not a flicker or a video frame), outside
-        the target's own feedback, the moving areas and our own panel."""
+    def begin(self, first: Image.Image) -> None:
+        """Note where the first look of the wait already differs from before the input."""
+        if first.size == self.reference.size:
+            self.early = _cell_mask(_cells(_changed(self.reference, first)), first.size)
+
+    def answer(
+        self, sig: Image.Image, changed: Image.Image, before: Image.Image | None, ignored: Image.Image | None,
+        own: list[Rect], region: Rect,
+    ) -> str | None:
+        """Whether the screen shows an answer to the input: enough of it differs from before the
+        input and stayed the same over the last two pairs of looks, in cells of the screen that
+        did not change then, nor did the cells around them (not a video frame, a flicker or a
+        slow animation), outside the target's own feedback, what the pointer left behind, the
+        moving areas and our own panel.
+
+        None: no answer yet. "early": all of the answer was already there at the first look of
+        the wait, which may be only the start of it (a menu or a dialog that closed at the
+        click). "late": enough of it came after that look.
+        """
         if sig.size != self.reference.size:
-            return True  # nothing to compare with: do not wait for it
-        lasting = ImageChops.subtract(_changed(self.reference, sig), changed)
+            return "late"  # nothing to compare with: do not wait for it
+        lasting = ImageChops.subtract(_changed(self.reference, sig), _busy(changed, before))
         if self.boxes:
             draw = ImageDraw.Draw(lasting)
             for box in self.boxes:
                 draw.rectangle(box, fill=0)
         _clear(lasting, own, region)
-        return _count(lasting, ignored) >= REACT_FRACTION * _area(sig)
+        need = REACT_FRACTION * _area(sig)
+        if _count(lasting, ignored) < need:
+            return None
+        if self.early is None or _count(ImageChops.subtract(lasting, self.early), ignored) >= need:
+            return "late"
+        return "early"
 
 
 class _Motion:
@@ -2596,7 +2690,10 @@ class _Motion:
                     self._still(cell)
         moving = [cell for cell, count in enumerate(streak) if count >= MOTION_PAIRS]
         if len(moving) > MOTION_SHARE * self.cells:
-            moving = []  # a transition, not a video: wait for it
+            # A transition (a page loading, a window opening) is waited for. A large video (a
+            # player in a maximised browser) keeps changing in every pair of looks: once it has
+            # done so for MOTION_BIG_PAIRS pairs, it is moving like a small one.
+            moving = [cell for cell in moving if streak[cell] >= MOTION_BIG_PAIRS]
         ignored = remembered.union(moving)
         return (self._mask(ignored) if ignored else None), moving
 
@@ -2604,8 +2701,6 @@ class _Motion:
         """Keep the cells still moving at the end of a wait for the next waits."""
         for cell in moving:
             self.quiet[cell] = 0
-        if len(self.quiet) > MOTION_SHARE * self.cells:
-            self.quiet.clear()
 
     def _still(self, cell: int) -> None:
         self.quiet[cell] += 1
@@ -2619,8 +2714,7 @@ class _Motion:
         for cell in cells:
             data[cell] = 255
         grid = Image.frombytes("L", self.grid, bytes(data)).filter(ImageFilter.MaxFilter(3))
-        full = (self.grid[0] * MOTION_CELL, self.grid[1] * MOTION_CELL)
-        return grid.resize(full, Image.Resampling.NEAREST).crop((0, 0, *self.size))
+        return _cell_mask(grid, self.size)
 
 
 def _changed(a: Image.Image, b: Image.Image) -> Image.Image:
@@ -2631,6 +2725,43 @@ def _changed(a: Image.Image, b: Image.Image) -> Image.Image:
 def _count(changed: Image.Image, ignored: Image.Image | None) -> int:
     """Changed pixels outside the ``ignored`` mask."""
     return (changed if ignored is None else ImageChops.subtract(changed, ignored)).histogram()[255]
+
+
+def _cells(mask: Image.Image) -> Image.Image:
+    """One pixel per cell of the motion grid: 255 where any pixel of that cell is set."""
+    return mask.reduce(MOTION_CELL).point(_ANY_LUT)
+
+
+def _cell_mask(cells: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """A grid from ``_cells`` back at signature ``size``."""
+    full = (cells.size[0] * MOTION_CELL, cells.size[1] * MOTION_CELL)
+    return cells.resize(full, Image.Resampling.NEAREST).crop((0, 0, *size))
+
+
+def _busy(changed: Image.Image, before: Image.Image | None) -> Image.Image:
+    """255 over the cells where something changed between the last two looks or the two before,
+    and over the cells around them."""
+    either = changed if before is None else ImageChops.lighter(changed, before)
+    return _cell_mask(_cells(either).filter(ImageFilter.MaxFilter(3)), changed.size)
+
+
+def _around(point: tuple[int, int], size: tuple[int, int], scale: float) -> Rect:
+    """A rectangle of ``size`` logical px centred on a physical point."""
+    half_w, half_h = round(size[0] * scale / 2), round(size[1] * scale / 2)
+    return Rect(point[0] - half_w, point[1] - half_h, 2 * half_w, 2 * half_h)
+
+
+def _acts_at(action: Action, point: tuple[float, float]) -> bool:
+    """Whether ``action`` presses or scrolls where a mouse_move to ``point`` (image px) left the pointer."""
+    if action.kind == "left_mouse_down":
+        return True
+    if action.kind in CLICKS or action.kind == "scroll":
+        at = action.coordinate
+    elif action.kind == "left_click_drag":
+        at = action.start_coordinate
+    else:
+        return False
+    return at is None or (abs(at[0] - point[0]) <= HOVER_SAME and abs(at[1] - point[1]) <= HOVER_SAME)
 
 
 def _area(image: Image.Image) -> int:

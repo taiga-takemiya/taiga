@@ -20,9 +20,11 @@
                      Then: both shortcuts point into the folder, the Settings → Apps entry, the
                      installed launcher (--version, then --selftest with its result printed), the
                      bundled claude.exe, uv's own Python, the log file, and no program left running.
+                     The self-test must run to its end with Claude Code found; of its checks only the
+                     sign-in may fail (nobody signs in here).
       update         Autostart turned on from the first folder (as the app's setting writes it), then
                      install.bat of the second folder: the shortcuts, the entry and the Run value move
-                     to the second folder.
+                     to the second folder, and its last message lists the first folder as no longer used.
       uninstall-old  The first folder's uninstall.bat, answered with Enter (keep the settings): what
                      points to the second folder, and the data folder, stay.
       uninstall      The command of the Settings → Apps entry, answered with "y" on standard input:
@@ -70,10 +72,19 @@ $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hayat
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunValueName = 'Hayate'
 $ShortcutName = 'Hayate.lnk'
-# The self-test's mark for a failed check (hayate/ui/shell_strings.py SELFTEST_MARK['fail'], ✗) and the
-# name of its Claude Code check (CHECK_CLI).
+# The self-test's report (hayate/ui/shell_strings.py): its title (SELFTEST_TITLE), the line it prints when
+# it could not run its checks (SELFTEST_CRASHED, before ": <error>"), the marks of a passed check, a failed
+# one and a warning (SELFTEST_MARK: ✓ ✗ !), the name of its Claude Code check (CHECK_CLI), and the one
+# failure that every CI machine has, as nobody signs in here (CHECK_LOGIN with DETAIL_LOGIN_NONE).
+$SelfTestTitle = 'ハヤテ 動作チェック'
+$SelfTestCrashed = 'チェック中にエラーが発生しました'
+# (Compared with StringComparison.Ordinal: a culture-aware StartsWith may pass over such symbols.)
+$OkMark = [string][char]0x2713
 $FailMark = [string][char]0x2717
+$WarnMark = '!'
 $CliCheckName = 'Claude Code'
+$SignInCheckName = 'サインイン'
+$NotSignedIn = 'サインインしていません'
 
 # ---- results ---------------------------------------------------------------------
 
@@ -219,7 +230,8 @@ function Get-PathWithoutUv {
 # ---- the self-test report --------------------------------------------------------
 
 function Get-SelfTestLine {
-    # The report line of one check ("<mark> <name>: <detail>"), or '' when it is not there.
+    # The report line of one check ("<mark> <name>: <detail>"), or '' when it is not there. The first one is
+    # the check's own line: the advice at the end repeats the failed checks with what to do.
     param([string]$Text, [string]$Name)
     foreach ($line in @("$Text" -split "`r?`n")) {
         if ($line -match ('^\s*\S+\s+' + [regex]::Escape($Name) + ':')) { return $line.Trim() }
@@ -227,14 +239,101 @@ function Get-SelfTestLine {
     return ''
 }
 
+function Get-SelfTestMarked {
+    # The names of the checks marked with $Mark, once each (the advice at the end lists them again).
+    param([string]$Text, [string]$Mark)
+    $names = @()
+    foreach ($line in @("$Text" -split "`r?`n")) {
+        if ($line -match ('^\s*' + [regex]::Escape($Mark) + '\s+([^:]+?)\s*(:|$)')) { $names += $Matches[1].Trim() }
+    }
+    return @($names | Select-Object -Unique)
+}
+
 function Get-SelfTestFailure {
     # The names of the checks marked as failed.
     param([string]$Text)
-    $names = @()
-    foreach ($line in @("$Text" -split "`r?`n")) {
-        if ($line -match ('^\s*' + [regex]::Escape($FailMark) + '\s+([^:]+):')) { $names += $Matches[1].Trim() }
+    return @(Get-SelfTestMarked $Text $FailMark)
+}
+
+function Get-TracebackEnd {
+    # The line that ends the last Python traceback in $Text: the exception (the first line after
+    # "Traceback (most recent call last):" that is not indented).
+    param([string]$Text)
+    $lines = @("$Text" -split "`r?`n")
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].Contains('Traceback (most recent call last)')) { $start = $i }
     }
-    return @($names | Select-Object -Unique)  # a failed check is listed again under the advice
+    if ($start -lt 0) { return '' }
+    for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].Trim() -and $lines[$i] -notmatch '^\s') { return $lines[$i].Trim() }
+    }
+    return (Get-Brief (@($lines | Select-Object -Skip $start) -join "`n") 200)
+}
+
+function Test-SelfTestReport {
+    # Judges the output of the self-test on this machine, where nobody has signed in. It must run to its end
+    # and print its report, with the bundled Claude Code found and telling its version. Exit code 1 means
+    # that a check failed: that must be the sign-in alone, so every other check marked failed is FAILED.
+    param([string]$Text, $ExitCode, [string]$Used)
+    $text = "$Text"
+    $lines = @($text -split "`r?`n")
+    $problems = @()
+    if ($text.Contains('Traceback (most recent call last)')) {
+        $problems += ('a Python error: {0}' -f (Get-TracebackEnd $text))
+    }
+    $crashed = @($lines | Where-Object { $_.Contains($SelfTestCrashed) } | Select-Object -First 1)
+    if ($crashed.Count -gt 0) { $problems += ('it could not run its checks: {0}' -f $crashed[0].Trim()) }
+    if ($ExitCode -ne 0 -and $ExitCode -ne 1) {
+        $problems += ('exit code {0}, where 0 (no check failed) or 1 (a check failed) is expected' -f $ExitCode)
+    }
+    $titled = @($lines | Where-Object { $_.Trim() -ceq $SelfTestTitle }).Count -gt 0
+    $cli = ''
+    if (-not $titled) {
+        $problems += ('it printed no report (no line "{0}")' -f $SelfTestTitle)
+    } else {
+        $cli = Get-SelfTestLine $text $CliCheckName
+        if (-not $cli) { $problems += ('its report has no "{0}" line (did its wording change?)' -f $CliCheckName) }
+    }
+    $ran = '{0} --selftest, exit code {1}' -f $Used, $ExitCode
+    if ($problems.Count -eq 0) {
+        Write-Ok ('the self-test ran to its end and printed its report ({0})' -f $ran)
+    } else {
+        Write-Failed ('the self-test did not run to its end ({0}): {1}' -f $ran, ($problems -join '; '))
+    }
+    if ($cli) {
+        if (-not $cli.StartsWith($OkMark, [System.StringComparison]::Ordinal)) {
+            Write-Failed ('self-test: the bundled Claude Code was not found: {0}' -f $cli)
+        } elseif ($cli -notmatch '\d+\.\d+') {
+            Write-Failed ('self-test: the bundled Claude Code did not tell its version (claude --version printed nothing in 15 s): {0}' -f $cli)
+        } else {
+            Write-Ok ('self-test: the bundled Claude Code starts from this folder: {0}' -f $cli)
+            # Asked through the same claude.exe: on a machine where nobody signed in, it says so.
+            $signIn = Get-SelfTestLine $text $SignInCheckName
+            if ($signIn.StartsWith($FailMark, [System.StringComparison]::Ordinal) -and $signIn.Contains($NotSignedIn)) {
+                Write-Note ('self-test: {0} (as expected: nobody signs in on this machine; the exit code 1 comes from this check)' -f $signIn)
+            } elseif ($signIn.StartsWith($OkMark, [System.StringComparison]::Ordinal)) {
+                Write-Note ('self-test: {0}' -f $signIn)
+            } elseif ($signIn) {
+                Write-Failed ('self-test: the sign-in check did not get its answer from the bundled Claude Code (it says "{0}" where nobody signed in): {1}' -f $NotSignedIn, $signIn)
+            } else {
+                Write-Failed ('self-test: the report has no "{0}" line (did its wording change?)' -f $SignInCheckName)
+            }
+        }
+    }
+    $failed = @(Get-SelfTestMarked $text $FailMark)
+    foreach ($name in $failed) {
+        if ($name -eq $CliCheckName -or $name -eq $SignInCheckName) { continue }  # judged above
+        $line = Get-SelfTestLine $text $name
+        if (-not $line) { $line = $FailMark + ' ' + $name }
+        Write-Failed ('self-test: a check failed on this machine: {0}' -f $line)
+    }
+    $warned = @(Get-SelfTestMarked $text $WarnMark)
+    $failedText = 'none'
+    if ($failed.Count -gt 0) { $failedText = $failed -join ', ' }
+    $warnedText = 'none'
+    if ($warned.Count -gt 0) { $warnedText = $warned -join ', ' }
+    Write-Note ('self-test report (in full in the job summary): marked {0}: {1}; marked {2}: {3}' -f $FailMark, $failedText, $WarnMark, $warnedText)
 }
 
 # ---- Windows: registry, shortcuts, processes ---------------------------------------
@@ -420,8 +519,15 @@ function Install-Copy {
     $code = Invoke-Cmd -CommandLine ('"' + $bat + '"') -InputFile 'NUL' -OutputFile $Log `
         -WorkingDirectory (Split-Path -Parent $bat) -TimeoutSeconds ($InstallMinutes * 60)
     $seconds = [int]$watch.Elapsed.TotalSeconds
-    foreach ($line in @((Read-TextFile $Log) -split "`r?`n")) {
-        if ($line -match '^\s*uv:\s') { Write-Note ('{0}: the installer used {1}' -f $Label, $line.Trim()) }
+    # Which uv: the one uv's official installer put in place (its "downloading uv ..." line, the path of a PC
+    # without uv), or one the installer found on this machine.
+    $output = @((Read-TextFile $Log) -split "`r?`n")
+    $used = @($output | Where-Object { $_ -match '^\s*uv:\s' } | Select-Object -First 1)
+    $fetched = @($output | Where-Object { $_ -match '^\s*downloading uv\s' } | Select-Object -First 1)
+    if ($used.Count -gt 0 -and $fetched.Count -gt 0) {
+        Write-Note ('{0}: the installer downloaded uv with uv''s official installer ({1}) and used {2}' -f $Label, $fetched[0].Trim(), $used[0].Trim())
+    } elseif ($used.Count -gt 0) {
+        Write-Note ('{0}: the installer used a uv that was already on this machine: {1}' -f $Label, $used[0].Trim())
     }
     if ($null -eq $code) {
         Write-Failed ('{0}: install.bat did not finish in {1} minutes and was ended: {2}' -f $Label, $InstallMinutes, (Get-LogTail $Log))
@@ -546,17 +652,7 @@ function Test-SelfTest {
         Write-Failed ('the self-test ({0} --selftest) did not end in 240 s' -f $used)
         return
     }
-    Write-Check ($run.ExitCode -eq 0 -or $run.ExitCode -eq 1) ('the self-test ran to its end ({0} --selftest, exit code {1}; 1 means a check needs attention, here at least the sign-in)' -f $used, $run.ExitCode) ('it crashed: {0}' -f (Get-Brief $run.Output))
-    $cli = Get-SelfTestLine $run.Output $CliCheckName
-    if (-not $cli) {
-        Write-Note ('the self-test report has no "{0}" line (did its wording change?)' -f $CliCheckName)
-    } else {
-        Write-Check (-not $cli.StartsWith($FailMark)) ('self-test: the bundled Claude Code runs from this folder: {0}' -f $cli)
-    }
-    $failed = @(Get-SelfTestFailure $run.Output)
-    $listed = 'none'
-    if ($failed.Count -gt 0) { $listed = $failed -join ', ' }
-    Write-Note ('self-test report (in full in the job summary), checks marked {0}: {1}' -f $FailMark, $listed)
+    Test-SelfTestReport -Text $run.Output -ExitCode $run.ExitCode -Used $used
 }
 
 function Test-NothingLeftRunning {
@@ -694,6 +790,10 @@ function Invoke-UpdatePhase {
     $run = Invoke-Captured -Path (Join-Path $SecondRoot '.venv\Scripts\python.exe') -Arguments (Get-AutostartArgument -TurnOn $false -OutFile $file) -WorkingDirectory $SecondRoot -TimeoutSeconds 120
     if ($run.ExitCode -ne 0) { Write-Note ('autostart.command_line() of the second folder: exit code {0}: {1}' -f $run.ExitCode, (Get-Brief $run.Output)) }
     Test-RunValue -Value ([string](Get-RegistryValue $RunKey $RunValueName)) -Expected (Read-TextFile $file) -Text 'the update moved autostart to the second folder'
+    # spec wi-01: after an update into another folder, the installer's last message lists the earlier
+    # folder, on a line of its own, as no longer used (it may be deleted).
+    $named = @(@((Read-TextFile (Join-Path $OutDir 'install-b.txt')) -split "`r?`n") | Where-Object { Test-SamePath $_ $FirstRoot }).Count -gt 0
+    Write-Check $named ('the update''s last message lists the first folder as no longer used: {0}' -f $FirstRoot) 'install.bat of the second folder did not list it'
 }
 
 function Invoke-UninstallOldPhase {
