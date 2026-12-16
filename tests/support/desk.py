@@ -221,6 +221,44 @@ def nudge_pointer(steps: int = 8) -> None:
 
 
 
+def user_click(x: int, y: int, pause=time.sleep) -> None:
+    """A click from the user's own hand: the real pointer goes to the physical point and presses the left button."""
+    if sys.platform == "win32":
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32")
+        user32.SetCursorPos(int(x), int(y))
+        pause(0.08)
+        for flags in (0x0002, 0x0004):  # left button down, up
+            user32.mouse_event(flags, 0, 0, 0, 0)
+            pause(0.04)
+    else:
+        from Xlib import X, display
+        from Xlib.ext import xtest
+
+        d = display.Display()
+        xtest.fake_input(d, X.MotionNotify, x=int(x), y=int(y))
+        d.sync()
+        pause(0.08)
+        for kind in (X.ButtonPress, X.ButtonRelease):
+            xtest.fake_input(d, kind, 1)
+            d.sync()
+            pause(0.04)
+        d.close()
+
+
+def user_keys(*codes: int, pause=time.sleep) -> None:
+    """The user presses the given virtual keys together (Windows only)."""
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32")
+    for code in codes:
+        user32.keybd_event(code, 0, 0, 0)
+        pause(0.03)
+    for code in reversed(codes):
+        user32.keybd_event(code, 0, 0x0002, 0)  # key up
+        pause(0.03)
+
 
 def note(text: str) -> None:
     """Record a fact about this desktop for whoever reads the run (shown with the results in CI)."""
