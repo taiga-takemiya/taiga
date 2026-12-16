@@ -730,33 +730,73 @@ def risky_word_in(name: str) -> str | None:
 
 
 # ------------------------------------------------------------- input rendering
+#: What the questions use for keys (【Ctrl+U】) and for Enter (⏎), and marks that look like them:
+#: typed or pasted text shows them as U+FFFD, so that text can never pass for a key.
+_NOTATION_MARKS = frozenset("【】〖〗⏎↵↲↩⮐⮑⤶⤷⤦")
+
+
+def _imitates_notation(ch: str) -> bool:
+    return ch in _NOTATION_MARKS or any(c in _NOTATION_MARKS for c in unicodedata.normalize("NFKC", ch))
+
+
+def _spaces(count: int) -> str:
+    return "" if count == 0 else "【Space】" if count == 1 else f"【Space×{count}】"
+
+
+def _show_edge_spaces(text: str) -> str:
+    """``text`` (the lines of a question) with the spaces at the start and the end of each line
+    shown as 【Space】: there they could not be seen (a lone Space that pages through ``more``)."""
+    lines = []
+    for line in text.split("\n"):
+        end = "⏎" if line.endswith("⏎") else ""
+        body = line[: len(line) - len(end)]
+        core = body.strip(" ")
+        if core != body:
+            lead = len(body) - len(body.lstrip(" "))
+            trail = len(body) - len(body.rstrip(" ")) if core else 0
+            body = _spaces(lead) + core + _spaces(trail)
+        lines.append(body + end)
+    return "\n".join(lines)
+
+
 @dataclass
 class _Input:
     """What a run of keyboard input does, for one question."""
 
-    text: str = ""  # as shown: typed and pasted text, ⏎ where a line runs, other keys in [ ]
+    text: str = ""  # as shown: typed and pasted text, ⏎ where a line runs, other keys in 【 】
     entered: int = 0  # characters that go in (typed, pasted)
     runs: bool = False  # a key or a typed line break that runs the line or sends the form
     pasted: bool = False
     pasted_breaks: bool = False  # pasted text holds a line break (a terminal runs it at once)
-    keys: bool = False  # other keys, shown in brackets
+    keys: bool = False  # other keys, shown in 【 】
     clipboard_unknown: bool = False
     masked: bool = False  # characters typed into a password field, shown as ●
+    marks: bool = False  # typed or pasted marks that look like the key notation, shown as U+FFFD
+    selection: bool = False  # Shift+Insert in an X11 terminal: the selection goes in
+    menu_paste: bool = False  # a key that may choose 「貼り付け」 in an open menu
 
     @property
     def asks(self) -> bool:
-        return bool(self.entered or self.runs or self.pasted)
+        return bool(self.entered or self.runs or self.pasted or self.menu_paste)
 
 
-def _render_input(steps: Sequence[str | KeyCombo], *, password: bool, commands: bool, clipboard: str | None) -> _Input:
+def _render_input(
+    steps: Sequence[str | KeyCombo], *, password: bool, commands: bool, clipboard: str | None,
+    selection_paste: bool = False, in_menu: bool = False,
+) -> _Input:
+    """What ``steps`` put in, as one question shows it. ``selection_paste``: Shift+Insert pastes the
+    selection (X11 terminals), which is not known. ``in_menu``: a menu is open at the start; a key
+    that may choose one of its entries there or after a key that may open one sets ``menu_paste``
+    (the menu is taken to stay open: a run that closes it is rare and costs one line too many)."""
     out = _Input()
     pieces: list[str] = []
-    pending: list = [None, 0]  # a bracketed key and how often it came in a row
+    pending: list = [None, 0]  # a key in 【 】 and how often it came in a row
+    menu = in_menu
 
     def flush() -> None:
         label, count = pending
         if label is not None:
-            pieces.append(f"[{label}]" if count == 1 else f"[{label}×{count}]")
+            pieces.append(f"【{label}】" if count == 1 else f"【{label}×{count}】")
         pending[0], pending[1] = None, 0
 
     def put(text: str) -> None:
@@ -822,7 +862,9 @@ def _render_input(steps: Sequence[str | KeyCombo], *, password: bool, commands: 
         else:
             put_key(combo.display())
     flush()
-    out.text = "".join(pieces).rstrip("\n")
+    text = "".join(pieces).rstrip("\n")
+    out.text = _show_edge_spaces(text)
+    out.keys = out.keys or out.text != text
     return out
 
 

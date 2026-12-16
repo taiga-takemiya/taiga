@@ -6,10 +6,11 @@ import math
 import sys
 
 import pytest
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QEnterEvent, QHelpEvent, QInputMethodEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
+from hayate import strings as S_CORE
 from hayate.config import SettingsStore
 from hayate.events import (
     AssistantDelta, AssistantText, ConfirmRequested, Notice, Phase, PhaseChanged, PointerFeedback, QuestionAsked,
@@ -2513,6 +2514,105 @@ def test_tiny_screen_scrolls_the_card_instead_of_cutting_it(make, screens):
     assert area.height() < panel._card.height()
     assert area.verticalScrollBar().maximum() > 0  # everything on the card can still be reached
     assert panel._edit.isVisibleTo(panel) and panel._send.isVisibleTo(panel)
+
+
+def _scaled(width: int, height: int, scale: float) -> ScreenBox:
+    """A screen of ``width`` x ``height`` pixels at a display scale, in logical pixels, task bar 48 at the bottom."""
+    w, h = round(width / scale), round(height / scale)
+    return ScreenBox(0, 0, w, h, scale, (0, 0, w, h - 48), True)
+
+
+SCALED_SCREENS = {
+    f"{w}x{h}@{round(scale * 100)}%": _scaled(w, h, scale)
+    for w, h in ((1920, 1080), (1366, 768)) for scale in (1.0, 1.5, 2.0)
+}
+TYPED_300 = ("Get-ChildItem -Path C:\\Users\\user\\Documents -Recurse | Where-Object { $_.Length -gt 1MB }⏎" * 4)[:300]
+
+
+def _safety_card(panel: Panel, kind: str) -> None:
+    """The longest cards the safety rules ask with: 300 characters of input with its notes, a batch, a question."""
+    if kind == "input":
+        detail = "\n".join((
+            S_CORE.CONFIRM_INPUT_DETAIL.format(window="Windows PowerShell", text=TYPED_300),
+            S_CORE.INPUT_RUNS_NOTE, S_CORE.INPUT_KEYS_NOTE,
+        ))
+        panel.handle_event(ConfirmRequested(3, S_CORE.CONFIRM_TERMINAL, detail, "policy"))
+    elif kind == "batch":
+        steps = [f"{n}. クリック 「{'とても長い名前のボタン' * 3}」" for n in range(1, 9)]
+        steps.append(f"9. 入力 「{TYPED_300}」")
+        panel.handle_event(ConfirmRequested(3, S_CORE.CONFIRM_EVERY_STEP_TITLE, "\n".join(steps), "every_step"))
+    else:
+        text = ("次のファイルを上書きしてよいですか？ C:\\Users\\user\\Documents\\報告書\\2026年度\\" * 6)[:300]
+        panel.handle_event(QuestionAsked(3, text, ("上書きする", "別の名前で保存する", "やめておく")))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+
+
+def _reachable(panel: Panel, widget: QWidget) -> bool:
+    """The widget can be seen whole in the card area, scrolled to it if need be."""
+    area = panel._card_area
+    area.ensureWidgetVisible(widget, 0, 0)
+    top_left = widget.mapTo(area.viewport(), QPoint(0, 0))
+    inside_area = area.viewport().rect().contains(QRect(top_left, widget.size()))
+    return widget.isVisibleTo(panel) and inside_area and whole(panel, area)
+
+
+@pytest.mark.parametrize("kind", ["input", "batch", "question"])
+@pytest.mark.parametrize("box", list(SCALED_SCREENS.values()), ids=list(SCALED_SCREENS))
+def test_long_safety_questions_wrap_and_scroll_at_every_scale(make, screens, box, kind):
+    screens(box)
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel, 1, "PowerShell でファイルを整理して")
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「Windows PowerShell」"))
+    panel.handle_event(StepFinished(1, 1, True))
+    _safety_card(panel, kind)
+    settle()
+    max_width, max_height = Panel.size_limits(box)
+    assert panel.width() <= max_width and panel.height() <= max_height and inside(panel, box.available)
+    assert nothing_squeezed(panel)
+    card, area = panel._card, panel._card_area
+    text = card.detail if isinstance(card, ConfirmCard) else card.question
+    assert text.block.width() <= text.width() <= card.width()  # wrapped to the card: nothing runs off to the side
+    assert text.verticalScrollBar().maximum() > 0 or area.verticalScrollBar().maximum() > 0  # the rest scrolls
+    assert text.height() >= text.block.line_height()  # at least a line of what is asked stays in sight
+    answers = (card.deny, card.approve) if isinstance(card, ConfirmCard) else (*card.option_buttons, card.field)
+    assert all(_reachable(panel, answer) for answer in answers)
+    assert whole(panel, panel._box) and whole(panel, panel._status_line)
+
+
+def test_the_question_keeps_its_lines_while_the_notice_and_the_request_field_give_way(make, room):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(QuestionAsked(9, "どちらの表に入力しますか？ 売上の表と、在庫の表があります。" * 3, ("売上の表", "在庫の表")))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+    panel.handle_event(Notice("warn", "プランの利用上限が近づいています。" * 4))
+    panel._edit.setPlainText("一行目\n二行目\n三行目\n四行目")
+    room(5000)
+    panel._relayout()
+    settle()
+    card, edit, notice = panel._card, panel._edit, panel._notice.text
+
+    def lines() -> tuple[int, int, int]:
+        typed = round((edit.height() - 2 * edit.MARGIN) / edit._line_height())
+        return card.question.height() // card.question.block.line_height(), notice.height() // notice.block.line_height(), typed
+
+    regular = lines()
+    assert regular[0] >= 3 and regular[1] >= 2 and regular[2] == 4
+    question_gave_way = False
+    for limit in range(panel.height(), 100, -3):
+        room(limit)
+        panel._relayout()
+        settle()
+        if not nothing_squeezed(panel):
+            break
+        asked, told, typed = lines()
+        if told < regular[1] or typed < regular[2]:
+            assert asked == regular[0], (limit, lines())  # the question is the last text to give way
+        if asked < regular[0]:
+            question_gave_way = True
+            assert told == 1 and typed == 1, (limit, lines())
+    assert question_gave_way
 
 
 def test_window_height_is_exactly_what_its_content_needs(make):
