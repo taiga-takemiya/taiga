@@ -15,6 +15,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -277,7 +278,41 @@ def test_is_app_window_filter():
     assert listed(class_name="ApplicationFrameWindow")
 
 
+def test_a_layered_window_is_translucent_unless_it_is_fully_opaque_without_a_colour_key():
+    alpha, key = win32.LWA_ALPHA, win32.LWA_COLORKEY
+    assert win32.layered_window_translucent((255, alpha)) is False
+    assert win32.layered_window_translucent((254, alpha)) is True
+    assert win32.layered_window_translucent((0, alpha)) is True
+    assert win32.layered_window_translucent((255, alpha | key)) is True  # the key colour shows what is behind
+    assert win32.layered_window_translucent((255, key)) is True
+    assert win32.layered_window_translucent((255, 0)) is True  # no alpha reported: not known to be opaque
+    assert win32.layered_window_translucent(None) is True  # UpdateLayeredWindow: alpha per pixel
+
+
 # ---------------------------------------------------------------------------- opening
+@pytest.mark.parametrize("target, kind", [
+    ("https://example.com/a b", "uri"), ("mailto:someone@example.com", "uri"), ("ms-settings:display", "uri"),
+    ("shell:AppsFolder\\Calc!App", "uri"), ("file:///C:/x/setup", "uri"), ("ab:c", "uri"),
+    ("C:\\x\\setup", "path"), ("c:/x", "path"), ("C:", "path"), ("C:setup", "path"), ("D:\\", "path"),
+    ("x\\setup", "path"), ("docs/a.txt", "path"), ("\\\\server\\share", "path"), ("//host/share", "path"),
+    ("~", "path"), ("~\\Downloads", "path"), ("~user", "path"), ("\\setup", "path"), ("notepad C:\\secret.txt", "path"),
+    ("cmd /c del x", "path"), ("1:x", "name"),
+    ("notepad", "name"), ("電卓", "name"), ("report.docx", "name"), ("setup.", "name"), ("Paint.NET", "name"),
+    ("notepad secret.txt", "name"), ("a", "name"),
+])  # fmt: skip
+def test_target_kind_tells_paths_from_names_and_uris(target, kind):
+    assert win32.target_kind(target) == kind
+
+
+@pytest.mark.parametrize("path, extension", [
+    ("C:\\x\\report.docx", True), ("C:\\x\\archive.tar.gz", True), ("C:\\x\\.profile", True), ("C:\\x\\a.b c.txt", True),
+    ("C:\\x\\setup", False), ("C:\\x\\2024.12.16 旅行", False), ("C:\\x.y\\setup", False), ("C:\\x.y/setup", False),
+    ("C:\\x\\a. b", False), ("C:\\x\\a.\tb", False), ("C:\\x\\setup\\", False), ("setup", False), ("", False),
+])  # fmt: skip
+def test_has_extension_reads_the_last_part_as_the_shell_does(path, extension):
+    assert win32.has_extension(path) is extension
+
+
 START_MENU = [
     r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Word.lnk",
     r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Excel.lnk",
@@ -614,6 +649,7 @@ class FakeWindow:
     maximized: bool = False
     hung: bool = False
     dwm_bounds: bool = True
+    layered: tuple[int, int, int] | None = None  # colour key, alpha, flags of SetLayeredWindowAttributes; None: never set
 
 
 @dataclass
@@ -668,6 +704,7 @@ class FakeWindows:
         self.cursor = (640, 360)
         self.cursor_error = 0  # extra pixels an absolute move lands off by
         self.swap_buttons = False
+        self.double_click = (500, 4, 4)  # GetDoubleClickTime, SM_CXDOUBLECLK, SM_CYDOUBLECLK
         self.secure_desktop = False  # lock screen / UAC prompt has the input
         self.desktop_name = "Default"
         self.dpi = "unaware"
@@ -707,11 +744,20 @@ class FakeWindows:
         self.refused_formats: set[int] = set()
         self.clipboard_owner = 0  # the window that emptied the clipboard last; NULL for OpenClipboard(NULL)
         self.after_close: Callable[[], None] | None = None  # another program that writes right after us
+        self.clipboard_sequence = 7  # GetClipboardSequenceNumber; 0 for a process without clipboard access
         # shell
         self.shell_results: dict[str, int] = {}
         self.opened: list[str] = []
         self.shell_gate: threading.Event | None = None
         self.apartments: dict[int, int] = {}
+        # file system: what exists, by full path in any case -> attributes
+        self.cwd = "C:\\Users\\me"
+        self.files: dict[str, int] = {}
+        self.full_paths: list[str] = []  # what GetFullPathNameW answered
+        self.attribute_gate: threading.Event | None = None  # a network share that does not answer
+        self.pidls: dict[int, str] = {}  # live item ID lists -> the path each names
+        self.item_results: dict[str, int] = {}  # error codes of ShellExecuteEx for an item ID list, by path
+        self.opened_items: list[str] = []  # what was opened by item ID list
 
     def libraries(self) -> dict[str, FakeLibrary]:
         return {name: FakeLibrary(name, self) for name in win32.PROTOTYPES}
@@ -780,6 +826,7 @@ class FakeWindows:
         for block in self.clipboard.values():
             del self.heap[block]
         self.clipboard = {}
+        self._clipboard_changed()
         for number, data in items.items():
             block = self.GlobalAlloc(win32.GMEM_MOVEABLE, len(data))
             ctypes.memmove(ctypes.addressof(self.heap[block]), data, len(data))
@@ -788,6 +835,50 @@ class FakeWindows:
 
     def clipboard_bytes(self, clipboard_format: int) -> bytes:
         return bytes(self.heap[self.clipboard[clipboard_format]])
+
+    def _clipboard_changed(self) -> None:
+        if self.clipboard_sequence:
+            self.clipboard_sequence += 1
+
+    def add_file(self, path: str, *, folder: bool = False) -> None:
+        """Something exists at the full path ``path`` (the folders on the way to it too)."""
+        parts = path.split("\\")
+        for end in range(2, len(parts)):
+            self.files["\\".join(parts[:end]).casefold()] = win32.FILE_ATTRIBUTE_DIRECTORY
+        self.files[path.casefold()] = win32.FILE_ATTRIBUTE_DIRECTORY if folder else 0x20  # FILE_ATTRIBUTE_ARCHIVE
+
+    def _full_path(self, path: str) -> str:
+        """What GetFullPathNameW makes of ``path``, for the kinds of path the tests use."""
+        text = path.replace("/", "\\")
+        if text.startswith("\\\\?\\"):
+            return text  # taken as it is
+        if text.startswith("\\\\"):
+            server_share, _, rest = text[2:].partition("\\")
+            share, _, rest = rest.partition("\\")
+            root, parts = "\\\\" + server_share + "\\" + share, rest.split("\\")
+        elif re.match(r"[A-Za-z]:\\", text):
+            root, parts = text[:2], text[3:].split("\\")
+        elif re.match(r"[A-Za-z]:", text):  # relative to the current folder of that drive: the working directory here
+            root, parts = text[:2], self.cwd[3:].split("\\") + text[2:].split("\\")
+        elif text.startswith("\\"):
+            root, parts = self.cwd[:2], text[1:].split("\\")
+        else:
+            root, parts = self.cwd[:2], self.cwd[3:].split("\\") + text.split("\\")
+        kept: list[str] = []
+        for part in parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if kept:
+                    kept.pop()
+                continue
+            kept.append(part)
+        if not text.endswith("\\") and kept:
+            kept[-1] = kept[-1].rstrip(". ")  # trailing dots and spaces go, unless a separator follows
+            if not kept[-1]:
+                kept.pop()
+        full = root + "\\" + "\\".join(kept)
+        return full + "\\" if text.endswith("\\") and kept else full
 
     def assert_clean(self) -> None:
         assert not self.handles, f"leaked handles: {self.handles}"
@@ -862,7 +953,11 @@ class FakeWindows:
 
     def GetSystemMetrics(self, index: int) -> int:
         left, top, width, height = self.virtual
-        return {76: left, 77: top, 78: width, 79: height, 23: int(self.swap_buttons)}[index]
+        _time, box_width, box_height = self.double_click
+        return {76: left, 77: top, 78: width, 79: height, 23: int(self.swap_buttons), 36: box_width, 37: box_height}[index]
+
+    def GetDoubleClickTime(self) -> int:
+        return self.double_click[0]
 
     def GetAsyncKeyState(self, vk: int) -> int:
         return 0x8000 if vk in self.user_down or vk in self.injected_down else 0
@@ -988,11 +1083,15 @@ class FakeWindows:
         return self.windows[window].owner
 
     def FindWindowExW(self, parent: int, after: int, class_name: str, title: Any) -> int:
-        assert after == 0 and title is None
-        for window in self.windows.values():
-            if window.parent == parent and window.class_name == class_name:
-                return window.handle
-        return 0
+        assert title is None
+        if parent:
+            assert after == 0
+            candidates = [window.handle for window in self.windows.values() if window.parent == parent]
+        else:  # the top-level windows, front-most first
+            candidates = list(self.z_order)
+            if after:
+                candidates = candidates[candidates.index(after) + 1:]
+        return next((handle for handle in candidates if self.windows[handle].class_name == class_name), 0)
 
     def IsWindow(self, window: int) -> int:
         return int(window in self.windows)
@@ -1009,6 +1108,15 @@ class FakeWindows:
     def GetWindowLongW(self, window: int, index: int) -> int:
         assert index == win32.GWL_EXSTYLE
         return self.windows[window].ex_style
+
+    def GetLayeredWindowAttributes(self, window: int, key: Any, alpha: Any, flags: Any) -> int:
+        found = self.windows[window]
+        if not found.ex_style & win32.WS_EX_LAYERED or found.layered is None:
+            return self._fail(87)  # not layered, or drawn with UpdateLayeredWindow: ERROR_INVALID_PARAMETER
+        for pointer, value in zip((key, alpha, flags), found.layered):
+            if pointer is not None:
+                pointer._obj.value = value
+        return 1
 
     def GetClassNameW(self, window: int, buffer: Any, size: int) -> int:
         assert size == len(buffer)
@@ -1095,10 +1203,14 @@ class FakeWindows:
             del self.heap[block]
         self.clipboard = {}
         self.clipboard_owner = 0  # opened without a window
+        self._clipboard_changed()
         return 1
 
     def GetClipboardOwner(self) -> int:
         return self.clipboard_owner
+
+    def GetClipboardSequenceNumber(self) -> int:
+        return self.clipboard_sequence
 
     def IsClipboardFormatAvailable(self, clipboard_format: int) -> int:
         return int(clipboard_format in self.clipboard)
@@ -1200,6 +1312,27 @@ class FakeWindows:
     def GlobalSize(self, memory: int) -> int:
         return ctypes.sizeof(self.heap[memory])
 
+    def GetFullPathNameW(self, path: str, size: int, buffer: Any, file_part: int) -> int:
+        assert size == len(buffer) and file_part == 0
+        full = self._full_path(path)
+        if len(full) >= size:
+            return len(full) + 1  # the size it needs
+        buffer.value = full
+        self.full_paths.append(full)
+        return len(full)
+
+    def GetFileAttributesW(self, path: str) -> int:
+        assert path in self.full_paths, "asked about a path that was not normalised first"
+        self.timeline.append(("GetFileAttributesW", path))
+        if self.attribute_gate is not None:
+            self.attribute_gate.wait(10)
+        separator = path.endswith("\\") and not path.endswith(":\\")
+        found = self.files.get(path.rstrip("\\").casefold() if separator else path.casefold())
+        if found is None or (separator and not found & win32.FILE_ATTRIBUTE_DIRECTORY):
+            self._errors.code = win32.ERROR_FILE_NOT_FOUND if found is None else win32.ERROR_INVALID_NAME
+            return win32.INVALID_FILE_ATTRIBUTES
+        return found
+
     # --------------------------------------------------------------------- advapi32
     def OpenProcessToken(self, process: int, access: int, token: Any) -> int:
         assert access == win32.TOKEN_QUERY
@@ -1219,11 +1352,22 @@ class FakeWindows:
     def ShellExecuteExW(self, info: Any) -> int:
         request = info._obj
         assert request.cbSize == ctypes.sizeof(win32.SHELLEXECUTEINFOW)
-        assert request.fMask == win32.SEE_MASK_NOASYNC | win32.SEE_MASK_FLAG_NO_UI
+        by_item = bool(request.fMask & win32.SEE_MASK_IDLIST)
+        assert request.fMask == win32.SEE_MASK_NOASYNC | win32.SEE_MASK_FLAG_NO_UI | (win32.SEE_MASK_IDLIST if by_item else 0)
         assert (request.lpVerb, request.lpParameters, request.lpDirectory, request.hwnd) == (None, None, None, None)
         assert request.nShow == win32.SW_SHOWNORMAL
         single_threaded = win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE
         assert self.apartments.get(threading.get_ident()) == single_threaded, "ShellExecuteEx outside an STA"
+        if by_item:
+            assert request.lpFile is None and request.lpIDList in self.pidls, "not a live item ID list"
+            path = self.pidls[request.lpIDList]
+            self.timeline.append(("ShellExecuteExW", "item", path))
+            code = self.item_results.get(path, 0)
+            if code:
+                return self._fail(code)
+            self.opened_items.append(path)
+            return 1
+        assert request.lpIDList is None
         self.timeline.append(("ShellExecuteExW", request.lpFile))
         if self.shell_gate is not None:
             self.shell_gate.wait(10)
@@ -1232,6 +1376,18 @@ class FakeWindows:
             return self._fail(code)
         self.opened.append(request.lpFile)
         return 1
+
+    def ILCreateFromPathW(self, path: str) -> int:
+        separator = path.endswith("\\") and not path.endswith(":\\")
+        if self.files.get(path.rstrip("\\").casefold() if separator else path.casefold()) is None:
+            return 0  # SHParseDisplayName found nothing there
+        pidl = self._handle("pidl")
+        self.pidls[pidl] = path
+        return pidl
+
+    def ILFree(self, pidl: int) -> None:
+        assert self.handles.pop(pidl)[0] == "pidl"
+        del self.pidls[pidl]
 
     def CoInitializeEx(self, reserved: int, flags: int) -> int:
         assert reserved == 0
@@ -2551,6 +2707,42 @@ def test_long_titles_and_class_names_are_cut_not_overflowed(fake, desktop):
     assert desktop.list_windows()[1].title == "長" * 511
 
 
+def test_layered_windows_are_translucent_unless_set_fully_opaque(fake, desktop):
+    layered = win32.WS_EX_LAYERED
+    fake.windows[0x11].ex_style = layered  # drawn with UpdateLayeredWindow: GetLayeredWindowAttributes fails
+    fake.windows[0x12].ex_style, fake.windows[0x12].layered = layered, (0, 255, win32.LWA_ALPHA)  # layered, but opaque
+    fake.windows[0x13].ex_style, fake.windows[0x13].layered = layered, (0, 200, win32.LWA_ALPHA)
+    fake.windows[0x18].ex_style |= layered
+    fake.windows[0x18].layered = (0xFF00FF, 255, win32.LWA_ALPHA | win32.LWA_COLORKEY)  # a colour shows through
+    fake.windows[0x10].layered = (0, 100, win32.LWA_ALPHA)  # left over, but the window is not layered (any more)
+    assert [(w.handle, w.translucent) for w in desktop.list_windows()] == [
+        (0x11, True), (0x12, False), (0x13, True), (0x15, False), (0x18, True),
+    ]  # fmt: skip
+    assert {w.handle for w in desktop.all_windows() if w.translucent} == {0x11, 0x13, 0x18}
+    assert desktop.foreground_window().translucent is False
+    fake.foreground = 0x13
+    assert desktop.foreground_window().translucent is True
+
+
+def test_clipboard_sequence_follows_windows_and_means_none_without_clipboard_access(fake, backend):
+    first = backend.clipboard_sequence()
+    assert first == 7
+    fake.put_text("copied by somebody else")
+    assert backend.clipboard_sequence() not in (None, first)
+    backend.set_clipboard_text("the assistant's own text")  # also a change
+    assert backend.clipboard_sequence() > first + 1
+    fake.clipboard_sequence = 0  # e.g. a service in another window station
+    assert backend.clipboard_sequence() is None
+
+
+def test_double_click_limits_come_from_windows(fake, backend):
+    assert backend.double_click_limits() == (0.5, 4, 4)
+    fake.double_click = (900, 6, 8)  # a slower setting on a scaled primary monitor
+    assert backend.double_click_limits() == (0.9, 6, 8)
+    fake.double_click = (500, 0, 0)  # GetSystemMetrics failed
+    assert backend.double_click_limits() == (0.5, 4, 4)
+
+
 # ------------------------------------------------------------------------------ focus
 def _foreground_calls(fake: FakeWindows) -> list[tuple]:
     return [event for event in fake.timeline if event[0] in ("SetForegroundWindow", "BringWindowToTop", "AttachThreadInput")]
@@ -2687,24 +2879,120 @@ def powershell(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
-def test_open_target_hands_the_target_to_the_shell_unchanged(fake, backend, start_menu, powershell):
-    targets = ["notepad", "https://example.com/a b?q=1&r=2", "ms-settings:display", r"C:\Users\me\My Documents\report 1.docx"]
+def test_open_target_hands_names_and_uris_to_the_shell_unchanged(fake, backend, start_menu, powershell):
+    targets = ["notepad", "https://example.com/a b?q=1&r=2", "ms-settings:display", "report 1.docx", "shell:AppsFolder\\Calc!App"]
     for target in targets:
         fake.shell_results[target] = 0
         backend.open_target(target)
     assert fake.opened == targets
-    assert powershell.calls == []
+    assert powershell.calls == [] and "GetFileAttributesW" not in fake.calls  # no file system look-up for these
     assert not fake.apartments  # the helper threads left their apartments again
+
+
+def test_open_target_opens_an_existing_file_by_its_full_path(fake, backend, start_menu, powershell):
+    report = r"C:\Users\me\My Documents\report 1.docx"
+    fake.add_file(report)
+    fake.shell_results[report] = 0
+    for target in (report, "C:/Users/me/My Documents/report 1.docx", r"My Documents\report 1.docx", report + ". ", r"..\me\My Documents\report 1.docx"):
+        backend.open_target(target)
+    assert fake.opened == [report] * 5 and fake.opened_items == []
+    assert powershell.calls == []
+
+
+def test_open_target_opens_an_existing_folder_by_its_item_id_list_never_as_a_program_of_its_name(fake, backend, start_menu, powershell):
+    """BYP-01: for the name C:\\x\\setup the shell would run C:\\x\\setup.exe, which lies next to the folder."""
+    fake.add_file(r"C:\x\setup", folder=True)
+    fake.add_file(r"C:\x\setup.exe")
+    fake.shell_results.update({r"C:\x\setup": 0, r"C:\x\setup.exe": 0})  # what the shell would do with the names
+    targets = [r"C:\x\setup", r"C:\x\setup" + "\\", "C:/x/setup", r"C:\x\setup\.", r"C:\x\setup .", r"C:\X\SETUP"]
+    for target in targets:
+        backend.open_target(target)
+    assert [item.rstrip("\\").casefold() for item in fake.opened_items] == [r"c:\x\setup"] * len(targets)
+    assert fake.opened == [] and powershell.calls == []
+    assert not fake.pidls  # every item ID list was freed again
+
+
+def test_open_target_opens_a_file_without_an_extension_by_its_item_id_list(fake, backend, start_menu, powershell):
+    """The shell would complete C:\\x\\setup with .exe too, also when a file of that very name exists."""
+    for path in (r"C:\x\setup", r"C:\x\setup.exe", r"C:\x\2024.12.16 旅行", r"C:\x\notes.txt", r"C:\x\.profile"):
+        fake.add_file(path)
+        fake.shell_results[path] = 0
+    for target in (r"C:\x\setup", r"C:\x\2024.12.16 旅行", r"C:\x\notes.txt", r"C:\x\.profile"):
+        backend.open_target(target)
+    assert fake.opened_items == [r"C:\x\setup", r"C:\x\2024.12.16 旅行"]
+    assert fake.opened == [r"C:\x\notes.txt", r"C:\x\.profile"]  # an extension: the shell takes the name as it is
+
+
+@pytest.mark.parametrize("target", [
+    r"C:\x\setup" + "\\", r"C:\x\setup", r"C:\x\setup\.", r"C:\x\setup\ .", "C:/x/setup/", r"C:\x\setup ", r"C:\x\setup.",
+    r"x\setup", "~\\setup", r"\\server\share\setup", "//server/share/setup", r"C:\x\setup.exe" + "\\", "notepad C:\\secret.txt",
+])  # fmt: skip
+def test_open_target_refuses_a_path_where_nothing_exists_without_asking_the_shell(fake, backend, start_menu, powershell, target):
+    """V3-02: only C:\\x\\setup.exe and .bat exist; the shell would run one of them for most of these."""
+    fake.add_file(r"C:\x\setup.exe")
+    fake.add_file(r"C:\x\setup.bat")
+    shortcut = start_menu("ProgramData", "setup.lnk")  # an application of that name, too
+    fake.shell_results.update({target: 0, target.strip(): 0, shortcut: 0, r"C:\x\setup.exe": 0})
+    with pytest.raises(BackendError) as error:
+        backend.open_target(target)
+    assert str(error.value) == f"Nothing exists at {target.strip()!r}."
+    assert "ShellExecuteExW" not in fake.calls and "ILCreateFromPathW" not in fake.calls
+    assert powershell.calls == [] and fake.opened == [] and fake.opened_items == []
+
+
+def test_open_target_does_not_expand_a_tilde(fake, backend, powershell):
+    fake.add_file(r"C:\Users\me\Documents", folder=True)
+    with pytest.raises(BackendError, match="Nothing exists at"):
+        backend.open_target("~\\Documents")
+    fake.add_file(r"C:\Users\me\~\Documents", folder=True)  # a folder that is really called "~"
+    backend.open_target("~\\Documents")
+    assert fake.opened_items == [r"C:\Users\me\~\Documents"]
+
+
+def test_open_target_explains_why_an_existing_item_did_not_open(fake, backend, monkeypatch):
+    fake.add_file(r"C:\x\setup")
+    fake.add_file(r"C:\x\data.xyz")
+    fake.item_results[r"C:\x\setup"] = 1155
+    fake.shell_results[r"C:\x\data.xyz"] = 5
+    with pytest.raises(BackendError) as error:
+        backend.open_target(r"C:\x\setup")
+    assert str(error.value) == r"No program is associated with 'C:\\x\\setup'."
+    with pytest.raises(BackendError, match=r"Windows denied access to 'C:\\\\x\\\\data.xyz'"):
+        backend.open_target(r"C:\x\data.xyz")
+    fake.item_results[r"C:\x\setup"] = 2  # gone between the look and the opening
+    with pytest.raises(BackendError, match="Nothing exists at"):
+        backend.open_target(r"C:\x\setup")
+    monkeypatch.setattr(fake, "ILCreateFromPathW", lambda path: 0)  # the shell cannot name it any more
+    with pytest.raises(BackendError, match="Nothing exists at"):
+        backend.open_target(r"C:\x\setup")
+    assert fake.opened == [] and fake.opened_items == []
+
+
+def test_open_target_gives_up_on_a_path_the_file_system_does_not_answer_for(fake, backend, monkeypatch):
+    monkeypatch.setattr(windows, "_PATH_TIMEOUT_S", 0.05)
+    fake.add_file(r"\\server\share\report.docx")
+    fake.attribute_gate = threading.Event()  # an unreachable network share
+    try:
+        with pytest.raises(BackendError, match="did not tell in time whether anything exists at"):
+            backend.open_target(r"\\server\share\report.docx")
+    finally:
+        fake.attribute_gate.set()
+    for thread in threading.enumerate():
+        if thread.name == "hayate-path":
+            thread.join(5)
+    assert "ShellExecuteExW" not in fake.calls
 
 
 def test_open_target_never_splits_a_command_line(fake, backend, start_menu, powershell):
     fake.shell_results["notepad"] = 0
-    with pytest.raises(BackendError):
-        backend.open_target("notepad C:\\secret.txt")
-    with pytest.raises(BackendError):
-        backend.open_target('cmd /c "del x"')
-    assert fake.opened == []
-    assert [event[1] for event in fake.timeline] == ["notepad C:\\secret.txt", 'cmd /c "del x"']
+    fake.add_file(r"C:\secret.txt")
+    with pytest.raises(BackendError, match="Could not find anything named"):
+        backend.open_target("notepad secret.txt")  # a name: one lpFile, exactly as given
+    for path_like in ("notepad C:\\secret.txt", 'cmd /c "del x"'):  # each holds a separator: a path, and none exists
+        with pytest.raises(BackendError, match="Nothing exists at"):
+            backend.open_target(path_like)
+    assert fake.opened == [] and fake.opened_items == []
+    assert [event[1] for event in fake.timeline if event[0] == "ShellExecuteExW"] == ["notepad secret.txt"]
 
 
 def test_open_target_finds_a_start_menu_shortcut_by_name(fake, backend, start_menu, powershell):

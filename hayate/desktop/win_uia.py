@@ -1,4 +1,5 @@
-"""UI Automation look-ups: what control is under a point, what control has the focus.
+"""UI Automation look-ups: what control is under a point, what control has the focus, which
+controls an access key can press.
 
 Windows only and best effort. ``create_client`` returns None when comtypes or UI Automation
 cannot be used, and a look-up never raises: callers treat "no answer" as normal. The pure
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import time
 from dataclasses import replace
 from typing import Any, Callable
@@ -101,9 +103,25 @@ TYPE_COLUMN_NAMES = frozenset({"type", "種類"})
 _COLUMN_LIMIT = 16  # children of an entry looked at for its type column
 
 _VALUE_ROLES = frozenset({"Edit", "ComboBox"})
+_UIA_BOUNDING_RECTANGLE_PROPERTY = 30001  # UIA_BoundingRectanglePropertyId
+_UIA_CONTROL_TYPE_PROPERTY = 30003  # UIA_ControlTypePropertyId
+_UIA_NAME_PROPERTY = 30005  # UIA_NamePropertyId
+_UIA_ACCESS_KEY_PROPERTY = 30007  # UIA_AccessKeyPropertyId
+_UIA_IS_ENABLED_PROPERTY = 30010  # UIA_IsEnabledPropertyId
 _UIA_VALUE_VALUE_PROPERTY = 30045  # UIA_ValueValuePropertyId
+_TREE_SCOPE_DESCENDANTS = 4  # TreeScope_Descendants
+_ELEMENT_MODE_NONE = 0  # AutomationElementMode_None: cached properties only, no reference back to the program
 _CLSID_CUIAUTOMATION = "{ff48dba4-60ef-4201-aa87-54103eef594e}"
 _TEXT_LIMIT = 200
+
+#: The controls an access key presses: Button, SplitButton, CheckBox, MenuItem.
+ACCESS_KEY_CONTROL_TYPES = (50000, 50031, 50002, 50011)
+_MENU_ITEM = 50011
+_MENU_CONTAINERS = frozenset({50009, 50010})  # Menu, MenuBar
+#: How long the caller of ``access_key_controls`` waits: it runs before a key press.
+ACCESS_KEY_BUDGET_S = 0.15
+ACCESS_KEY_LIMIT = 2000  # controls reported at most
+_ACCESS_KEY_TEXT_LIMIT = 32
 
 CONNECTION_TIMEOUT_MS = 1000
 TRANSACTION_TIMEOUT_MS = 1500
@@ -187,6 +205,7 @@ class UiaClient:
         self._slow: set[int] = set()  # processes whose latest answer was slow
         self._skip_until: dict[int, float] = {}
         self._no_wait_until: dict[int, float] = {}  # Chromium processes that built no tree when asked
+        self._key_search: threading.Thread | None = None  # the latest search of ``access_key_controls``
 
     def element_at(self, x: int, y: int, pid: int, chromium_window: Rect | None = None) -> ElementInfo | None:
         """Control at a screen point; ``pid`` owns the window there (for the time budget).
@@ -201,6 +220,52 @@ class UiaClient:
         """Control with the keyboard focus; ``pid`` owns the foreground window, and ``chromium_window``
         is where that one is if it belongs to a Chromium-based program."""
         return self._query(pid, lambda: self._automation.GetFocusedElement(), chromium_window, at_point=False)
+
+    def access_key_controls(self, window: int, pid: int, *, menu: bool = False) -> list[ElementInfo]:
+        """The enabled buttons, split buttons, check boxes and menu items in ``window``, each with
+        its access key (UIA AccessKey, "Alt+N" or "N"), name, role and box.
+
+        ``menu``: ``window`` is a pop-up menu. Otherwise a menu that has the keyboard focus (the
+        menus of WinUI, Chromium and Office programs are no "#32768" windows; the menu bar of a
+        classic one after Alt) takes the place of ``window``: letters go to it. ``pid`` owns
+        ``window``; a process that answers UI Automation slowly (see the class) is not asked.
+
+        One FindAll with a cache request finds the controls and fetches their properties in a
+        single call to the program, AccessKey included. A browser can have thousands of
+        elements, and the caller is about to press a key, so the search runs on a helper thread
+        and the caller gets what is known after ``ACCESS_KEY_BUDGET_S``: nothing while the search
+        itself still runs, which is logged. A search that is still running when the next one
+        is asked for is not joined by a second one.
+        """
+        automation = self._automation
+        if automation is None or self._skip_until.get(pid, 0.0) > time.monotonic():
+            return []
+        if self._key_search is not None and self._key_search.is_alive():
+            log.info("Access keys: the previous search in process %d is still running; reporting none", pid)
+            return []
+        found: list[ElementInfo] = []
+        walker = self._walker
+
+        def search() -> None:
+            ole32 = win32.ole32()
+            initialised = ole32.CoInitializeEx(None, win32.COINIT_MULTITHREADED) >= 0  # this worker's apartment
+            try:
+                _find_access_key_controls(automation, walker, window, menu, found)
+            except Exception:  # COM errors, timeouts, windows that closed: all mean "no answer"
+                log.debug("The search for access keys failed", exc_info=True)
+            finally:
+                if initialised:
+                    ole32.CoUninitialize()
+
+        thread = self._key_search = threading.Thread(target=search, name="hayate-access-keys", daemon=True)
+        thread.start()
+        thread.join(ACCESS_KEY_BUDGET_S)
+        if thread.is_alive():
+            log.info(
+                "Access keys: the search in process %d took longer than %.2f s; reporting the %d controls known so far",
+                pid, ACCESS_KEY_BUDGET_S, len(found),
+            )  # fmt: skip
+        return list(found)
 
     def close(self) -> None:
         """Let go of the COM objects. COM itself stays initialised: the thread may still use it."""
@@ -329,6 +394,65 @@ def _read(element: Any) -> ElementInfo:
         enabled=bool(element.CurrentIsEnabled),
         is_password=is_password,
         item_type=_item_type(element),
+    )
+
+
+def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: bool, found: list[ElementInfo]) -> None:
+    """The search of ``UiaClient.access_key_controls``, on its helper thread.
+
+    Appends to ``found`` as it reads, so that a caller who stops waiting keeps what is known.
+    The COM objects are let go of when this returns, on the thread that used them.
+    """
+    root = None
+    if not menu:
+        try:
+            kinds = automation.CreateCacheRequest()
+            kinds.AddProperty(_UIA_CONTROL_TYPE_PROPERTY)
+            focused = automation.GetFocusedElementBuildCache(kinds)
+            if focused and int(focused.CachedControlType) == _MENU_ITEM:
+                parent = walker.GetParentElementBuildCache(focused, kinds)
+                if parent and int(parent.CachedControlType) in _MENU_CONTAINERS:
+                    root = parent
+        except Exception:  # no focus to be found: the window it is
+            log.debug("The focus could not be looked at for an open menu", exc_info=True)
+    if root is None:
+        root = automation.ElementFromHandle(window)
+    if not root:
+        return
+    request = automation.CreateCacheRequest()
+    for property_id in (
+        _UIA_CONTROL_TYPE_PROPERTY, _UIA_NAME_PROPERTY, _UIA_ACCESS_KEY_PROPERTY,
+        _UIA_BOUNDING_RECTANGLE_PROPERTY, _UIA_IS_ENABLED_PROPERTY,
+    ):  # fmt: skip
+        request.AddProperty(property_id)
+    request.AutomationElementMode = _ELEMENT_MODE_NONE
+    kind = None
+    for control_type in ACCESS_KEY_CONTROL_TYPES:
+        this = automation.CreatePropertyCondition(_UIA_CONTROL_TYPE_PROPERTY, control_type)
+        kind = this if kind is None else automation.CreateOrCondition(kind, this)
+    # A VARIANT_BOOL: the integer 1 would match no element at all.
+    condition = automation.CreateAndCondition(kind, automation.CreatePropertyCondition(_UIA_IS_ENABLED_PROPERTY, True))
+    elements = root.FindAllBuildCache(_TREE_SCOPE_DESCENDANTS, condition, request)
+    if not elements:  # no match may come back as no array at all
+        return
+    for index in range(min(int(elements.Length), ACCESS_KEY_LIMIT)):
+        try:
+            found.append(_read_cached(elements.GetElement(index)))
+        except Exception:  # one element that cannot be read must not cost the others
+            log.debug("An element found in the search for access keys could not be read", exc_info=True)
+
+
+def _read_cached(element: Any) -> ElementInfo:
+    """An element of the access-key search, from its cached properties alone (it has no live reference)."""
+    box = element.CachedBoundingRectangle
+    width, height = box.right - box.left, box.bottom - box.top
+    key = element.CachedAccessKey
+    return ElementInfo(
+        name=(element.CachedName or "")[:_TEXT_LIMIT],
+        role=role_for_control_type(int(element.CachedControlType)),
+        rect=Rect(box.left, box.top, width, height) if width > 0 and height > 0 else None,
+        enabled=bool(element.CachedIsEnabled),
+        access_key=key.strip()[:_ACCESS_KEY_TEXT_LIMIT] if isinstance(key, str) else "",
     )
 
 

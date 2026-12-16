@@ -71,6 +71,8 @@ _RESTORE_WAIT_S = 0.5
 _FOREGROUND_WAIT_S = 0.6
 _HUNG_PROBE_MS = 200
 _SHELL_TIMEOUT_S = 20.0
+_PATH_TIMEOUT_S = 5.0  # a path on a network share that does not answer keeps GetFileAttributesW waiting
+_MENU_SEARCH_LIMIT = 16  # "#32768" windows looked at for an open menu
 _START_APPS_TIMEOUT_S = 15.0  # with 6 s the first query on a busy test machine once came back empty, probably cut off
 _START_APPS_KEEP_S = 300.0
 _START_APPS_RETRY_S = 30.0
@@ -372,6 +374,22 @@ class WindowsBackend(DesktopBackend):
     def _buttons_swapped(self) -> bool:
         return bool(self._user32.GetSystemMetrics(win32.SM_SWAPBUTTON))
 
+    def double_click_limits(self) -> tuple[float, int, int]:
+        """``GetDoubleClickTime`` and the double-click rectangle, ``SM_CXDOUBLECLK`` x ``SM_CYDOUBLECLK``.
+
+        These are the values Windows compares the physical positions of two presses with. A
+        DPI aware process such as this one gets them at the system DPI, which is the scale of
+        the primary monitor when the user signed in: 4 x 4 px by default at 100 %, scaled up
+        from that on a scaled primary monitor, the same on every monitor. A value Windows does
+        not give (0) is replaced by the base default.
+        """
+        default_time, default_width, default_height = super().double_click_limits()
+        return (
+            self._user32.GetDoubleClickTime() / 1000 or default_time,
+            self._user32.GetSystemMetrics(win32.SM_CXDOUBLECLK) or default_width,
+            self._user32.GetSystemMetrics(win32.SM_CYDOUBLECLK) or default_height,
+        )
+
     def _check_pointer_target(self) -> None:
         """Refuse to click on the lock screen or on a window that input cannot reach."""
         position = self._cursor()
@@ -651,6 +669,12 @@ class WindowsBackend(DesktopBackend):
             log.debug("The clipboard could not be examined; treating it as private", exc_info=True)
             return True
 
+    def clipboard_sequence(self) -> int | None:
+        """``GetClipboardSequenceNumber``: Windows counts every change of the clipboard there, this
+        backend's own included. It answers 0 to a process that may not use the clipboard (another
+        window station), and None says that here."""
+        return self._user32.GetClipboardSequenceNumber() or None
+
     def save_clipboard(self) -> SavedClipboard | None:
         """A copy of everything on the clipboard that ``restore_clipboard`` can put back; None for nothing.
 
@@ -874,7 +898,19 @@ class WindowsBackend(DesktopBackend):
             foreground=foreground,
             pid=pid,
             class_name=class_name,
+            translucent=self._translucent(window),
         )
+
+    def _translucent(self, window: int) -> bool:
+        """Whether a window lets what is behind it show through: a layered window, unless it is
+        set to full opacity (``win32.layered_window_translucent``). A window that DWM alone makes
+        see-through (blur, acrylic) is not recognised and counts as opaque."""
+        if not self._user32.GetWindowLongW(window, win32.GWL_EXSTYLE) & win32.WS_EX_LAYERED:
+            return False
+        alpha, flags = win32.BYTE(0), win32.DWORD(0)
+        if not self._user32.GetLayeredWindowAttributes(window, None, ctypes.byref(alpha), ctypes.byref(flags)):
+            return win32.layered_window_translucent(None)
+        return win32.layered_window_translucent((alpha.value, flags.value))
 
     def _class_name(self, window: int) -> str:
         name = ctypes.create_unicode_buffer(256)
@@ -982,9 +1018,19 @@ class WindowsBackend(DesktopBackend):
 
     # ------------------------------------------------------------------- shell
     def open_target(self, target: str) -> None:
+        """See ``DesktopBackend.open_target``; ``win32.target_kind`` tells a path from a name or a URI.
+
+        A path is normalised by GetFullPathNameW as Windows itself does it (relative to the
+        current directory, "/" read as "\\", "." and ".." resolved, trailing dots and spaces
+        dropped) and must then exist for GetFileAttributesW. "~" is not expanded: Windows has
+        no such convention, so "~\\Documents" is looked for in a folder called "~".
+        """
         target = target.strip()
         if not target:
             raise BackendError("Nothing to open: the target is empty.")
+        if win32.target_kind(target) == "path":
+            self._open_path(target)
+            return
         code = self._shell_execute(target)
         if code == 0:
             return
@@ -1008,11 +1054,59 @@ class WindowsBackend(DesktopBackend):
                 raise BackendError(win32.shell_error_message(matches[0][0], code))
         raise BackendError(f"Could not find anything named {target!r} to open.")
 
-    def _shell_execute(self, file: str) -> int:
+    def _open_path(self, target: str) -> None:
+        """Open what exists at a path, by its full path, and never a program of the same name.
+
+        For a name the shell would first look for "setup.exe", "setup.bat", "setup.lnk" ...
+        next to "C:\\x\\setup" and run what it finds, also when "C:\\x\\setup" is a folder. A
+        folder, and a file the shell sees no extension on, are therefore handed over as their
+        item ID list, which names that very item. Where nothing exists the shell is not asked
+        at all, and the target is not tried as an application name either.
+        """
+        found = self._locate(target)
+        if found is None:
+            raise BackendError(f"Nothing exists at {target!r}.")
+        path, folder = found
+        code = self._shell_execute(path, by_item=folder or not win32.has_extension(path))
+        if code == 0:
+            return
+        if code in win32.NOT_FOUND_ERRORS:  # gone meanwhile, or nothing the shell can open
+            raise BackendError(f"Nothing exists at {target!r}.")
+        raise BackendError(win32.shell_error_message(target, code))
+
+    def _locate(self, target: str) -> tuple[str, bool] | None:
+        """(full path, whether it is a folder) of what exists at the path ``target``; None for nothing.
+
+        Asked on a short-lived thread and given up on after a while: a path on a network share
+        that does not answer keeps GetFileAttributesW waiting for a long time.
+        """
+        outcome: list[tuple[str, int]] = []
+
+        def run() -> None:
+            full = ctypes.create_unicode_buffer(win32.MAX_FULL_PATH)
+            length = self._kernel32.GetFullPathNameW(target, len(full), full, None)
+            if 0 < length < len(full):
+                outcome.append((full.value, self._kernel32.GetFileAttributesW(full.value)))
+
+        thread = threading.Thread(target=run, name="hayate-path", daemon=True)
+        thread.start()
+        thread.join(_PATH_TIMEOUT_S)
+        if thread.is_alive():
+            raise BackendError(
+                f"Windows did not tell in time whether anything exists at {target!r}; a network location may be unreachable."
+            )
+        if not outcome or outcome[0][1] == win32.INVALID_FILE_ATTRIBUTES:
+            return None
+        path, attributes = outcome[0]
+        return path, bool(attributes & win32.FILE_ATTRIBUTE_DIRECTORY)
+
+    def _shell_execute(self, file: str, *, by_item: bool = False) -> int:
         """Open ``file`` with the shell exactly as given; 0 or the Win32 error code.
 
         ``file`` is the whole ``lpFile`` and there are no parameters, so a target can never
-        smuggle in a command line. The call runs on a short-lived thread in a single-threaded
+        smuggle in a command line. With ``by_item`` the shell gets the item ID list of ``file``
+        (a full path that exists) instead: it opens that very folder or file and looks for no
+        program of the same name. The call runs on a short-lived thread in a single-threaded
         apartment, which is what Microsoft documents for ShellExecuteEx (this worker is
         multithreaded), and is given up on after a while: a UAC prompt blocks it until the
         user answers.
@@ -1024,15 +1118,7 @@ class WindowsBackend(DesktopBackend):
             flags = win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE
             initialised = ole32.CoInitializeEx(None, flags) >= 0
             try:
-                info = win32.SHELLEXECUTEINFOW()
-                info.cbSize = ctypes.sizeof(info)
-                info.fMask = win32.SEE_MASK_NOASYNC | win32.SEE_MASK_FLAG_NO_UI
-                info.lpFile = file
-                info.nShow = win32.SW_SHOWNORMAL
-                if win32.shell32().ShellExecuteExW(ctypes.byref(info)):
-                    outcome.append(0)
-                else:
-                    outcome.append(ctypes.get_last_error() or win32.ERROR_GEN_FAILURE)
+                outcome.append(_execute(file, by_item))
             finally:
                 if initialised:
                     ole32.CoUninitialize()
@@ -1077,6 +1163,36 @@ class WindowsBackend(DesktopBackend):
             return client.focused_element(0)
         return client.focused_element(self._window_pid(window), self._chromium_rect(window))
 
+    def access_key_controls(self) -> list[ElementInfo]:
+        """The enabled buttons, split buttons, check boxes and menu items that a letter or
+        Alt+letter can press now, with their access keys (see ``win_uia.UiaClient.access_key_controls``):
+        those of the classic pop-up menu on the screen if there is one, else those of the menu
+        that has the keyboard focus or of the foreground window. Returns within about
+        ``win_uia.ACCESS_KEY_BUDGET_S``, with what is known by then; [] without UI Automation.
+        """
+        client = self._uia_client()
+        if client is None:
+            return []
+        menu = self._open_menu()
+        window = menu or self._user32.GetForegroundWindow()
+        if not window:
+            return []
+        return client.access_key_controls(window, self._window_pid(window), menu=bool(menu))
+
+    def _open_menu(self) -> int:
+        """The front-most classic pop-up menu on the screen (a visible "#32768" window), or 0.
+
+        Windows keeps such a window around while no menu is open, hidden: visibility decides.
+        """
+        menu = self._user32.FindWindowExW(None, None, win32.MENU_WINDOW_CLASS, None)
+        for _ in range(_MENU_SEARCH_LIMIT):
+            if not menu:
+                break
+            if self._user32.IsWindowVisible(menu):
+                return menu
+            menu = self._user32.FindWindowExW(None, menu, win32.MENU_WINDOW_CLASS, None)
+        return 0
+
     def _chromium_rect(self, window: int) -> Rect | None:
         """Where ``window`` is if a Chromium-based program owns it, for telling its placeholder answer; else None."""
         if not win_uia.is_chromium_window(self._class_name(window)):
@@ -1102,6 +1218,31 @@ class WindowsBackend(DesktopBackend):
         if self._uia is not None:
             self._uia.close()
         self._uia, self._uia_unavailable = None, True
+
+
+def _execute(file: str, by_item: bool) -> int:
+    """One ShellExecuteEx call for ``WindowsBackend._shell_execute``; 0 or the Win32 error code."""
+    shell32 = win32.shell32()
+    info = win32.SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = win32.SEE_MASK_NOASYNC | win32.SEE_MASK_FLAG_NO_UI
+    info.nShow = win32.SW_SHOWNORMAL
+    item = None
+    if by_item:
+        item = shell32.ILCreateFromPathW(file)
+        if not item:
+            return win32.ERROR_FILE_NOT_FOUND  # the shell cannot name it (it went away meanwhile)
+        info.fMask |= win32.SEE_MASK_IDLIST
+        info.lpIDList = item
+    else:
+        info.lpFile = file
+    try:
+        if shell32.ShellExecuteExW(ctypes.byref(info)):
+            return 0
+        return ctypes.get_last_error() or win32.ERROR_GEN_FAILURE
+    finally:
+        if item:
+            shell32.ILFree(item)
 
 
 def _start_menu_shortcuts() -> list[tuple[str, str]]:

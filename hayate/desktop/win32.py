@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import re
 import sys
 import threading
 import unicodedata
@@ -25,6 +26,7 @@ from .base import BackendError
 
 # ----------------------------------------------------------------------------- C types
 BOOL = ctypes.c_int32
+BYTE = ctypes.c_uint8
 INT = ctypes.c_int32
 UINT = ctypes.c_uint32
 LONG = ctypes.c_int32
@@ -105,6 +107,8 @@ MAPVK_VK_TO_VSC = 0
 SHIFT_STATE_SHIFT = 1  # high byte of VkKeyScanEx: the character needs Shift and nothing else
 
 SM_SWAPBUTTON = 23
+SM_CXDOUBLECLK = 36
+SM_CYDOUBLECLK = 37
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
@@ -120,6 +124,9 @@ GA_ROOTOWNER = 3
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_LAYERED = 0x00080000
+LWA_COLORKEY = 0x00000001
+LWA_ALPHA = 0x00000002
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 SW_SHOWNORMAL = 1
@@ -165,8 +172,14 @@ TOKEN_INFORMATION_ELEVATION = 20  # TOKEN_INFORMATION_CLASS.TokenElevation
 UOI_NAME = 2
 DESKTOP_READOBJECTS = 0x0001
 
+SEE_MASK_IDLIST = 0x00000004
 SEE_MASK_NOASYNC = 0x00000100
 SEE_MASK_FLAG_NO_UI = 0x00000400
+
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+#: Characters a full path holds at most (the \\?\ form), plus its terminating NUL.
+MAX_FULL_PATH = 32768
 
 ERROR_FILE_NOT_FOUND = 2
 ERROR_PATH_NOT_FOUND = 3
@@ -184,6 +197,9 @@ COINIT_DISABLE_OLE1DDE = 0x4
 #: Marks every event this process injects (``dwExtraInfo``), so that an input hook can tell the
 #: assistant's input from the human's.
 HAYATE_INPUT_TAG = 0x48415954  # "HAYT"
+
+#: Window class of the classic pop-up menus (menu bar menus, context menus, the system menu).
+MENU_WINDOW_CLASS = "#32768"
 
 #: Window classes of the shell itself and of the invisible half of UWP windows.
 SHELL_WINDOW_CLASSES = frozenset(
@@ -528,7 +544,54 @@ def is_app_window(*, visible: bool, owned: bool, ex_style: int, cloaked: bool, c
     return class_name not in SHELL_WINDOW_CLASSES
 
 
+def layered_window_translucent(attributes: tuple[int, int] | None) -> bool:
+    """Whether a layered window (WS_EX_LAYERED) lets what is behind it show through.
+
+    ``attributes`` is (alpha, flags) as GetLayeredWindowAttributes reports them, None when that
+    call failed, as it does for a window drawn with UpdateLayeredWindow (alpha per pixel). Only
+    a window set to full opacity (LWA_ALPHA with alpha 255) without a colour key is opaque.
+    Every doubt counts as translucent: such a window never hides a protected one behind it,
+    so a wrong answer only blanks out more of the screen.
+    """
+    if attributes is None:
+        return True
+    alpha, flags = attributes
+    return not (flags & LWA_ALPHA and alpha == 255 and not flags & LWA_COLORKEY)
+
+
 # ---------------------------------------------------------------------------- opening
+#: A URI scheme of two characters or more ("https:", "ms-settings:"): a letter and a colon is a drive.
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{1,31}:")
+_DRIVE = re.compile(r"[A-Za-z]:")
+
+
+def target_kind(target: str) -> str:
+    """How ``open_target`` treats a target (already stripped): "uri", "path" or "name".
+
+    A URI starts with a scheme of two characters or more ("https:", "mailto:", "ms-settings:",
+    "shell:", "file:"), so that a drive letter is never taken for one. A path starts with a
+    drive letter or "~", or holds a separator anywhere: "C:\\x", "docs/a.txt", "\\\\server\\share",
+    "//host/share", "~\\Downloads". Anything else is a name for the shell and the Start menu to
+    look up ("notepad", "電卓", "report.docx").
+    """
+    if _SCHEME.match(target):
+        return "uri"
+    if _DRIVE.match(target) or target.startswith("~") or "\\" in target or "/" in target:
+        return "path"
+    return "name"
+
+
+def has_extension(path: str) -> bool:
+    """Whether the shell sees an extension at the end of ``path``, as PathFindExtension does: a
+    dot in the last part with no white space after it ("2024.12.16 旅行" has none).
+
+    The shell completes a path without one: it tries it with .pif, .com, .exe, .bat, .lnk and
+    .cmd added before the path itself, and runs what it finds.
+    """
+    name = re.split(r"[\\/]", path)[-1]
+    dot = name.rfind(".")
+    return dot >= 0 and not any(char.isspace() for char in name[dot:])
+
 def shell_error_message(target: str, code: int) -> str:
     """Why ShellExecute could not open ``target`` (a Win32 error code), for the model."""
     if code == ERROR_NO_ASSOCIATION:
@@ -603,6 +666,7 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "GetCursorPos": (BOOL, (ctypes.POINTER(POINT),)),
         "SetCursorPos": (BOOL, (INT, INT)),
         "GetSystemMetrics": (INT, (INT,)),
+        "GetDoubleClickTime": (UINT, ()),
         "GetAsyncKeyState": (SHORT, (INT,)),
         "MapVirtualKeyExW": (UINT, (UINT, UINT, HANDLE)),
         "VkKeyScanExW": (SHORT, (WCHAR, HANDLE)),
@@ -626,6 +690,7 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "IsIconic": (BOOL, (HANDLE,)),
         "IsZoomed": (BOOL, (HANDLE,)),
         "GetWindowLongW": (LONG, (HANDLE, INT)),
+        "GetLayeredWindowAttributes": (BOOL, (HANDLE, ctypes.POINTER(DWORD), ctypes.POINTER(BYTE), ctypes.POINTER(DWORD))),
         "GetClassNameW": (INT, (HANDLE, LPWSTR, INT)),
         "InternalGetWindowText": (INT, (HANDLE, LPWSTR, INT)),
         "GetWindowRect": (BOOL, (HANDLE, ctypes.POINTER(RECT))),
@@ -646,6 +711,7 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "EnumClipboardFormats": (UINT, (UINT,)),
         "GetClipboardFormatNameW": (INT, (UINT, LPWSTR, INT)),
         "GetClipboardOwner": (HANDLE, ()),
+        "GetClipboardSequenceNumber": (DWORD, ()),
         "GetClipboardData": (HANDLE, (UINT,)),
         "SetClipboardData": (HANDLE, (UINT, HANDLE)),
         "RegisterClipboardFormatW": (UINT, (LPWSTR,)),
@@ -665,6 +731,8 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "GlobalUnlock": (BOOL, (HANDLE,)),
         "GlobalFree": (HANDLE, (HANDLE,)),
         "GlobalSize": (SIZE_T, (HANDLE,)),
+        "GetFullPathNameW": (DWORD, (LPWSTR, DWORD, LPWSTR, ctypes.c_void_p)),
+        "GetFileAttributesW": (DWORD, (LPWSTR,)),
     },
     "advapi32": {
         "OpenProcessToken": (BOOL, (HANDLE, DWORD, ctypes.POINTER(HANDLE))),
@@ -672,6 +740,8 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
     },
     "shell32": {
         "ShellExecuteExW": (BOOL, (ctypes.POINTER(SHELLEXECUTEINFOW),)),
+        "ILCreateFromPathW": (ctypes.c_void_p, (LPWSTR,)),
+        "ILFree": (None, (ctypes.c_void_p,)),
     },
     "shcore": {
         "SetProcessDpiAwareness": (HRESULT, (INT,)),
