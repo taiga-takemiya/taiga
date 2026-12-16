@@ -1,5 +1,8 @@
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -611,6 +614,45 @@ def test_stop_in_the_middle_of_a_drag_releases_the_button():
     assert fb.events_of("down") and fb.events_of("up") and fb.held_buttons == []
 
 
+def test_a_stop_during_a_slow_hit_test_does_not_move_the_pointer():
+    fb = FakeBackend(1000, 800)
+    fb.add_button(Rect(400, 300, 120, 40), "OK")
+    fb, ex, log, asker, guard = make(fb)
+    ex.look()
+    inside, release = threading.Event(), threading.Event()
+    hit_test = fb.element_at
+
+    def slow_element_at(x, y):  # UI Automation on a busy application, say
+        inside.set()
+        release.wait(5)
+        return hit_test(x, y)
+
+    fb.element_at = slow_element_at
+    results = []
+    batch = threading.Thread(target=lambda: results.append(ex.run([{"action": "left_click", "coordinate": [450, 320]}])))
+    batch.start()
+    assert inside.wait(5)
+    guard.cancel()
+    release.set()
+    batch.join(5)
+    assert results[0].stopped == "stopped"
+    assert fb.events_of("move") == [] and fb.clicks() == []
+    assert len(log.of(StepStarted)) == 1  # not shown again with the name of the button
+
+
+def test_a_batch_whose_request_is_over_stops_at_its_next_step():
+    fb, ex, log, asker, guard = make(timing=Timing())
+    threading.Timer(0.05, guard.end_task).start()  # the session died under the request, say
+    started = time.monotonic()
+    result = ex.run([{"action": "wait", "duration": 5}, {"action": "type", "text": "too late"}])
+    assert time.monotonic() - started < 2
+    assert result.stopped == "stopped" and fb.typed == []
+    left_behind = ex.run([{"action": "left_click", "coordinate": [10, 10]}])
+    assert left_behind.stopped == "stopped" and fb.clicks() == []
+    guard.begin_task()  # the next request
+    assert ex.run([{"action": "left_click", "coordinate": [10, 10]}]).executed == 1
+
+
 def test_declining_does_not_leave_the_guard_armed():
     fb = FakeBackend(1000, 800)
     fb.add_button(Rect(400, 300, 120, 40), "削除")
@@ -671,3 +713,32 @@ async def test_desktop_worker_async_bridge():
         assert await worker.run(lambda a, b: a + b, 2, 3) == 5
     finally:
         worker.shutdown()
+
+
+def test_desktop_worker_runs_calls_in_order_and_drops_the_rest_at_shutdown():
+    worker = DesktopWorker()
+    release = threading.Event()
+    done = []
+    first = worker.submit(lambda: (release.wait(5), done.append(1)))
+    second = worker.submit(done.append, 2)
+    worker.shutdown()
+    release.set()
+    first.result(5)
+    assert second.cancelled() and done == [1]
+    with pytest.raises(RuntimeError):
+        worker.submit(done.append, 3)
+
+
+def test_a_desktop_call_that_never_returns_does_not_keep_the_process_alive():
+    code = (
+        "import threading\n"
+        "from hayate.agent.executor import DesktopWorker\n"
+        "worker = DesktopWorker()\n"
+        "inside = threading.Event()\n"
+        "worker.submit(lambda: (inside.set(), threading.Event().wait()))\n"
+        "assert inside.wait(5)\n"
+        "worker.shutdown()\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    finished = subprocess.run([sys.executable, "-c", code], cwd=root, timeout=20, capture_output=True, text=True, check=False)
+    assert finished.returncode == 0, finished.stderr

@@ -7,9 +7,11 @@ actual desktop work to the single desktop worker thread.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import time
+from concurrent.futures import Future
 from typing import Any, Awaitable, Callable
 
 from .. import __version__
@@ -127,13 +129,21 @@ class ToolRuntime:
         self.calls += 1
         self._on_phase(Phase.ACTING)
         try:
-            result: BatchResult = await self._worker.run(self._executor.run, actions, confirm)
+            batch = self._worker.submit(self._executor.run, actions, confirm)
+            # Claude Code abandons a call when it is interrupted and this handler is then
+            # cancelled, but the batch may still be inside a backend call on the worker
+            # thread. The tool counts as running until the batch itself is over.
+            batch.add_done_callback(self._batch_done)
+        except Exception as e:  # the worker is gone (shutting down)
+            self._batch_done(None)
+            self._on_phase(Phase.THINKING)
+            return _text(f"The computer tool failed internally ({type(e).__name__}: {e}). Tell the user and stop.", error=True)
+        try:
+            result: BatchResult = await asyncio.wrap_future(batch)
         except Exception as e:  # a bug or a backend failure outside the per-action handling
             log.exception("computer tool failed")
             return _text(f"The computer tool failed internally ({type(e).__name__}: {e}). Tell the user and stop.", error=True)
         finally:
-            self._running = False
-            self._last_done = self._clock()
             self._on_phase(Phase.THINKING)
 
         content: list[dict[str, Any]] = [{"type": "text", "text": result.text}]
@@ -142,6 +152,11 @@ class ToolRuntime:
             content.append(_image(result.observation.jpeg))
             self.images_sent += 1
         return {"content": content}
+
+    def _batch_done(self, batch: Future | None) -> None:
+        """The batch has left the worker thread (called on that thread, or where it was dropped)."""
+        self._running = False
+        self._last_done = self._clock()
 
     async def ask_user(self, args: dict[str, Any]) -> dict[str, Any]:
         question = args.get("question")
