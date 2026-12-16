@@ -114,8 +114,25 @@ def test_own_rects_are_painted_when_capture_exclusion_is_unavailable():
     observer = ScreenObserver(fb, Policy(), quality="max", own_rects=lambda: [Rect(700, 600, 200, 100)])
     obs = observer.observe()
     assert obs.image.getpixel((800, 650)) == (120, 124, 132)
+    text = observer.describe(obs)
+    assert "own panel" in text and "never mention it" in text
+    assert "protected app" not in text  # the grey block is not presented as somebody else's window
     fb.supports_capture_exclusion = True
-    assert observer.observe().image.getpixel((800, 650)) != (120, 124, 132)
+    hidden = observer.observe()
+    assert hidden.image.getpixel((800, 650)) != (120, 124, 132)
+    assert "own panel" not in observer.describe(hidden)
+
+
+def test_the_own_panel_and_a_protected_app_are_described_separately():
+    fb = FakeBackend(1000, 800)
+    fb.supports_capture_exclusion = False
+    fb.add_window("1Password", Rect(100, 100, 300, 300), "1Password.exe", color=(255, 0, 0))
+    observer = ScreenObserver(fb, Policy(["1Password"]), quality="max", own_rects=lambda: [Rect(700, 600, 200, 100)])
+    obs = observer.observe()
+    text = observer.describe(obs)
+    assert "1 area(s) are blanked out (protected apps)" in text
+    assert "own panel" in text
+    assert len(obs.masked) == 2 and len(obs.own) == 1
 
 
 def test_monitor_follows_the_active_window():

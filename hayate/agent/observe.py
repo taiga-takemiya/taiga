@@ -120,6 +120,7 @@ class Observation:
     foreground: WindowInfo | None  # active window, never one of our own
     cursor: tuple[int, int]
     masked: list[Rect] = field(default_factory=list)
+    own: list[Rect] = field(default_factory=list)  # the part of ``masked`` that is our own panel
     taken_at: float = 0.0
     _signature: Image.Image | None = field(default=None, repr=False)
 
@@ -284,6 +285,7 @@ class ScreenObserver:
             foreground=active,
             cursor=self.backend.cursor_pos(),
             masked=hidden + own,
+            own=own,
             taken_at=time.monotonic(),
         )
 
@@ -332,10 +334,13 @@ class ScreenObserver:
             lines.append(f"Pointer: ({ix}, {iy}).")
         else:
             lines.append("Pointer: on another display.")
-        if obs.masked:
+        protected = len(obs.masked) - len(obs.own)
+        if protected > 0:
+            lines.append(f"{protected} area(s) are blanked out (protected apps). You cannot see or operate them.")
+        if obs.own:
             lines.append(
-                f"{len(obs.masked)} area(s) are blanked out (protected apps or this assistant's own panel). "
-                "You cannot see or operate them."
+                "The flat grey block is this assistant's own panel, not something on the user's screen: "
+                "never press it and never mention it."
             )
         if previous is not None and previous.monitor.index == obs.monitor.index and previous.frame.size == obs.frame.size:
             frac = changed_fraction(previous.signature(), obs.signature())
