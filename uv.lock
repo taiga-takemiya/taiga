@@ -275,6 +275,7 @@ dependencies = [
     { name = "mss" },
     { name = "pillow" },
     { name = "pyside6-essentials" },
+    { name = "python-xlib", marker = "sys_platform == 'linux'" },
 ]
 
 [package.optional-dependencies]
@@ -282,7 +283,6 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-qt" },
-    { name = "python-xlib", marker = "sys_platform == 'linux'" },
 ]
 voice = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -293,7 +293,7 @@ voice = [
 
 [package.metadata]
 requires-dist = [
-    { name = "claude-agent-sdk", specifier = ">=0.2.172" },
+    { name = "claude-agent-sdk", specifier = ">=0.2.195" },
     { name = "comtypes", marker = "sys_platform == 'win32'", specifier = ">=1.4" },
     { name = "mss", specifier = ">=9.0" },
     { name = "numpy", marker = "extra == 'voice'", specifier = ">=1.26" },
@@ -302,7 +302,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "pytest-qt", marker = "extra == 'dev'", specifier = ">=4.4" },
-    { name = "python-xlib", marker = "sys_platform == 'linux' and extra == 'dev'", specifier = ">=0.33" },
+    { name = "python-xlib", marker = "sys_platform == 'linux'", specifier = ">=0.33" },
     { name = "sherpa-onnx", marker = "extra == 'voice'", specifier = ">=2.0.4" },
     { name = "sounddevice", marker = "extra == 'voice'", specifier = ">=0.5" },
 ]

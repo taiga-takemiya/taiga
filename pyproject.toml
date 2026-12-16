@@ -9,11 +9,12 @@ description = "声と文字でWindows PCを操作するデスクトップアシ�
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "claude-agent-sdk>=0.2.172",
+    "claude-agent-sdk>=0.2.195",
     "PySide6-Essentials>=6.7",
     "Pillow>=10.0",
     "mss>=9.0",
     "comtypes>=1.4; sys_platform == 'win32'",
+    "python-xlib>=0.33; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]
@@ -26,7 +27,6 @@ dev = [
     "pytest>=8",
     "pytest-qt>=4.4",
     "pytest-asyncio>=0.23",
-    "python-xlib>=0.33; sys_platform == 'linux'",
 ]
 
 [project.scripts]
