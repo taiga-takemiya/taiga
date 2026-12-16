@@ -120,7 +120,7 @@ def report_image(path: Path, name: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    """usage: annotate.py LABEL [--junit FILE] [--text TITLE FILE]... [--image NAME FILE]..."""
+    """usage: annotate.py LABEL [--junit FILE] [--text TITLE FILE]... [--image NAME FILE]... [--image-from DIR N]..."""
     label = argv[0]
     status = 0
     args = argv[1:]
@@ -134,6 +134,11 @@ def main(argv: list[str]) -> int:
         elif flag == "--image":
             name = args.pop(0)
             report_image(Path(args.pop(0)), name)
+        elif flag == "--image-from":  # the N-th picture of a folder, if there is one
+            folder, number = Path(args.pop(0)), int(args.pop(0))
+            pictures = sorted(folder.glob("*.png")) if folder.is_dir() else []
+            if len(pictures) >= number:
+                report_image(pictures[number - 1], pictures[number - 1].stem)
     return status
 
 

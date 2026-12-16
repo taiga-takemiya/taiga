@@ -31,6 +31,7 @@ jobs:
             display: "1920x1080 150" # closer to a real PC
     env:
       PYTHONUTF8: "1"
+      HAYATE_DESKTOP_TESTS: "1" # the checks may move the pointer and type: nobody is using this desktop
     steps:
       - uses: actions/checkout@v5
 
@@ -71,6 +72,18 @@ jobs:
         continue-on-error: true
         shell: cmd
         run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --image desktop desktop.png
+
+      - name: Screen at the first failure
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --image-from desktop-failures 1
+
+      - name: Screen at the second failure
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --image-from desktop-failures 2
 
   install:
     name: Installer on a fresh machine

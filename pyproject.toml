@@ -46,4 +46,5 @@ markers = [
     "x11: needs a live X11 display (Xvfb)",
     "live: calls Claude through the Agent SDK (uses plan allowance)",
     "windows: needs a real Windows desktop session",
+    "desktop: operates a real desktop (X11 or Windows); runs only with HAYATE_DESKTOP_TESTS=1",
 ]

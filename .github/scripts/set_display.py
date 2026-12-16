@@ -86,11 +86,15 @@ def main(argv: list[str]) -> int:
         recommended = SCALES.index(now) - relative.value
         ok = user32.SystemParametersInfoW(SPI_SETLOGICALDPIOVERRIDE, ctypes.c_uint(SCALES.index(scale) - recommended).value, None, 1)
         time.sleep(3.0)
-        after = ctypes.c_int(0)
-        user32.SystemParametersInfoW(SPI_GETLOGICALDPIOVERRIDE, 0, ctypes.byref(after), 0)
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        user32.MonitorFromPoint.restype = wintypes.HANDLE
+        shcore = ctypes.WinDLL("shcore")
+        shcore.GetDpiForMonitor.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+        dpi_x, dpi_y = wintypes.UINT(), wintypes.UINT()
+        shcore.GetDpiForMonitor(user32.MonitorFromPoint(wintypes.POINT(0, 0), 1), 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
         print(f"scaling {scale} %: {'requested' if ok else f'refused (error {ctypes.get_last_error()})'}; was {now} % "
               f"(recommended {SCALES[recommended] if 0 <= recommended < len(SCALES) else '?'} %), "
-              f"setting is now {SCALES[recommended + after.value] if 0 <= recommended + after.value < len(SCALES) else '?'} %")
+              f"the screen now reports {round(dpi_x.value * 100 / 96)} %")
     return 0
 
 

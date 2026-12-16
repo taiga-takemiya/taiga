@@ -1,0 +1,752 @@
+"""Win32 declarations and the platform-independent logic of the Windows backend.
+
+This module imports and runs on every OS, so structure layouts and the pure decisions (key
+table, coordinate normalisation, text splitting, window filter, application-name matching)
+are unit-tested on Linux. No Windows DLL is touched until a library accessor (``user32()``,
+``kernel32()``, ...) is called.
+
+Structures use fixed-width ctypes types: ``wintypes.DWORD`` and ``c_long`` are 8 bytes on
+Linux, which would give layouts that differ from the ones Windows expects.
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import sys
+import threading
+import unicodedata
+from pathlib import PureWindowsPath
+from types import SimpleNamespace
+from typing import Any, Iterable, Iterator, Sequence
+
+from .base import BackendError
+
+# ----------------------------------------------------------------------------- C types
+BOOL = ctypes.c_int32
+INT = ctypes.c_int32
+UINT = ctypes.c_uint32
+LONG = ctypes.c_int32
+DWORD = ctypes.c_uint32
+WORD = ctypes.c_uint16
+SHORT = ctypes.c_int16
+WCHAR = ctypes.c_uint16  # ``c_wchar`` is 4 bytes on Linux
+HRESULT = ctypes.c_int32  # a plain integer: ``ctypes.HRESULT`` raises by itself and is Windows only
+HANDLE = ctypes.c_void_p  # HWND, HMONITOR, HDC, HKL, HGLOBAL, HDESK, DPI_AWARENESS_CONTEXT
+ULONG_PTR = ctypes.c_size_t
+SIZE_T = ctypes.c_size_t
+WPARAM = ctypes.c_size_t
+LPARAM = ctypes.c_ssize_t
+LRESULT = ctypes.c_ssize_t
+LPWSTR = ctypes.c_wchar_p  # strings in, ``create_unicode_buffer`` arrays out
+
+# --------------------------------------------------------------------------- constants
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+WHEEL_DELTA = 120
+
+VK_BACK = 0x08
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_PAUSE = 0x13
+VK_CAPITAL = 0x14
+VK_KANA = 0x15
+VK_KANJI = 0x19
+VK_ESCAPE = 0x1B
+VK_CONVERT = 0x1C
+VK_NONCONVERT = 0x1D
+VK_SPACE = 0x20
+VK_PRIOR = 0x21
+VK_NEXT = 0x22
+VK_END = 0x23
+VK_HOME = 0x24
+VK_LEFT = 0x25
+VK_UP = 0x26
+VK_RIGHT = 0x27
+VK_DOWN = 0x28
+VK_SNAPSHOT = 0x2C
+VK_INSERT = 0x2D
+VK_DELETE = 0x2E
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+VK_APPS = 0x5D
+VK_F1 = 0x70
+VK_NUMLOCK = 0x90
+VK_SCROLL = 0x91
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
+VK_UNASSIGNED = 0xE8  # documented as unassigned: a key press that no application reacts to
+
+MAPVK_VK_TO_VSC = 0
+SHIFT_STATE_SHIFT = 1  # high byte of VkKeyScanEx: the character needs Shift and nothing else
+
+SM_SWAPBUTTON = 23
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+MONITORINFOF_PRIMARY = 0x1
+MDT_EFFECTIVE_DPI = 0
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+PROCESS_PER_MONITOR_DPI_AWARE = 2
+
+GW_OWNER = 4
+GA_ROOTOWNER = 3
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_CLOAKED = 14
+SW_SHOWNORMAL = 1
+SW_RESTORE = 9
+
+WM_NULL = 0x0000
+WM_IME_CONTROL = 0x0283
+IMC_GETOPENSTATUS = 0x0005
+IMC_SETOPENSTATUS = 0x0006
+SMTO_ABORTIFHUNG = 0x0002
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_INFORMATION_ELEVATION = 20  # TOKEN_INFORMATION_CLASS.TokenElevation
+UOI_NAME = 2
+DESKTOP_READOBJECTS = 0x0001
+
+SEE_MASK_NOASYNC = 0x00000100
+SEE_MASK_FLAG_NO_UI = 0x00000400
+
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
+ERROR_ACCESS_DENIED = 5
+ERROR_GEN_FAILURE = 31
+ERROR_INVALID_NAME = 123
+ERROR_BAD_PATHNAME = 161
+ERROR_NO_ASSOCIATION = 1155
+ERROR_CANCELLED = 1223
+
+COINIT_MULTITHREADED = 0x0
+COINIT_APARTMENTTHREADED = 0x2
+COINIT_DISABLE_OLE1DDE = 0x4
+
+#: Marks every event this process injects (``dwExtraInfo``), so that an input hook can tell the
+#: assistant's input from the human's.
+HAYATE_INPUT_TAG = 0x48415954  # "HAYT"
+
+#: Window classes of the shell itself and of the invisible half of UWP windows.
+SHELL_WINDOW_CLASSES = frozenset(
+    {"Windows.UI.Core.CoreWindow", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+)
+
+#: ShellExecute errors that mean "there is no such file": worth trying the name as an application.
+NOT_FOUND_ERRORS = frozenset({ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_INVALID_NAME, ERROR_BAD_PATHNAME})
+
+#: Prints the Start-menu applications as Base64 of UTF-8 JSON. Windows PowerShell writes to a
+#: pipe in the OEM code page, which cannot represent every display name; Base64 is plain ASCII.
+START_APPS_COMMAND = (
+    "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-StartApps | ConvertTo-Json -Compress)))"
+)
+
+
+# -------------------------------------------------------------------------- structures
+class POINT(ctypes.Structure):
+    _fields_ = [("x", LONG), ("y", LONG)]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", LONG), ("top", LONG), ("right", LONG), ("bottom", LONG)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", LONG),
+        ("dy", LONG),
+        ("mouseData", DWORD),
+        ("dwFlags", DWORD),
+        ("time", DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", WORD),
+        ("wScan", WORD),
+        ("dwFlags", DWORD),
+        ("time", DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    """Never sent; it is part of the INPUT union and therefore of its size."""
+
+    _fields_ = [("uMsg", DWORD), ("wParamL", WORD), ("wParamH", WORD)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", DWORD), ("u", _INPUT_UNION)]
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", DWORD),
+        ("rcMonitor", RECT),
+        ("rcWork", RECT),
+        ("dwFlags", DWORD),
+        ("szDevice", WCHAR * 32),
+    ]
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", DWORD),
+        ("flags", DWORD),
+        ("hwndActive", HANDLE),
+        ("hwndFocus", HANDLE),
+        ("hwndCapture", HANDLE),
+        ("hwndMenuOwner", HANDLE),
+        ("hwndMoveSize", HANDLE),
+        ("hwndCaret", HANDLE),
+        ("rcCaret", RECT),
+    ]
+
+
+class SHELLEXECUTEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", DWORD),
+        ("fMask", DWORD),
+        ("hwnd", HANDLE),
+        ("lpVerb", LPWSTR),
+        ("lpFile", LPWSTR),
+        ("lpParameters", LPWSTR),
+        ("lpDirectory", LPWSTR),
+        ("nShow", INT),
+        ("hInstApp", HANDLE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", LPWSTR),
+        ("hkeyClass", HANDLE),
+        ("dwHotKey", DWORD),
+        ("hIconOrMonitor", HANDLE),
+        ("hProcess", HANDLE),
+    ]
+
+
+class TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", DWORD)]
+
+
+_FUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)  # stdcall on 32-bit Windows
+WNDENUMPROC = _FUNCTYPE(BOOL, HANDLE, LPARAM)
+MONITORENUMPROC = _FUNCTYPE(BOOL, HANDLE, HANDLE, ctypes.POINTER(RECT), LPARAM)
+
+
+# ------------------------------------------------------------------------------- mouse
+def mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
+    """A mouse event for ``SendInput``, tagged as ours."""
+    event = INPUT(type=INPUT_MOUSE)
+    event.mi = MOUSEINPUT(dx, dy, data, flags, 0, HAYATE_INPUT_TAG)
+    return event
+
+
+def normalize_absolute(x: int, origin: int, extent: int) -> int:
+    """The 0..65535 coordinate that Windows maps back onto pixel ``x``.
+
+    ``origin``/``extent`` describe the virtual screen along one axis. Windows computes
+    ``pixel = origin + value * extent // 65536``; the ``+ 1`` keeps the truncation from landing
+    one pixel short (the rounding AutoHotkey ships). Positions outside the screen are clamped.
+    """
+    if extent <= 0:
+        raise ValueError("extent must be positive")
+    offset = min(max(x - origin, 0), extent - 1)
+    return min(offset * 65536 // extent + 1, 65535)
+
+
+_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+
+def button_flags(button: str, swapped: bool) -> tuple[int, int]:
+    """(down, up) event flags for a logical button.
+
+    ``swapped`` is SM_SWAPBUTTON: Windows swaps injected buttons like physical ones, so the
+    opposite button is sent to keep "left" meaning the primary action.
+    """
+    if button not in _BUTTON_FLAGS:
+        raise BackendError(f"Unknown mouse button {button!r}.")
+    if swapped and button != "middle":
+        button = "right" if button == "left" else "left"
+    return _BUTTON_FLAGS[button]
+
+
+def scroll_events(dx: int, dy: int) -> list[tuple[int, int]]:
+    """(flags, mouseData) of the wheel events that scroll by ``dx``/``dy`` notches.
+
+    A positive wheel value scrolls up, the opposite of ``dy``. ``mouseData`` is a DWORD that
+    holds a signed amount, hence the masking.
+    """
+    events: list[tuple[int, int]] = []
+    if dy:
+        events.append((MOUSEEVENTF_WHEEL, (-dy * WHEEL_DELTA) & 0xFFFFFFFF))
+    if dx:
+        events.append((MOUSEEVENTF_HWHEEL, (dx * WHEEL_DELTA) & 0xFFFFFFFF))
+    return events
+
+
+# ---------------------------------------------------------------------------- keyboard
+#: Canonical key name -> (virtual-key code, extended-key flag). The flag follows Microsoft's
+#: list of extended keys; the media keys carry it too because their scan codes have the E0
+#: prefix (without it the scan code of VK_VOLUME_UP is the letter B).
+KEY_TABLE: dict[str, tuple[int, bool]] = {
+    "enter": (VK_RETURN, False),
+    "esc": (VK_ESCAPE, False),
+    "tab": (VK_TAB, False),
+    "space": (VK_SPACE, False),
+    "backspace": (VK_BACK, False),
+    "delete": (VK_DELETE, True),
+    "insert": (VK_INSERT, True),
+    "home": (VK_HOME, True),
+    "end": (VK_END, True),
+    "pageup": (VK_PRIOR, True),
+    "pagedown": (VK_NEXT, True),
+    "up": (VK_UP, True),
+    "down": (VK_DOWN, True),
+    "left": (VK_LEFT, True),
+    "right": (VK_RIGHT, True),
+    "ctrl": (VK_CONTROL, False),
+    "shift": (VK_SHIFT, False),
+    "alt": (VK_MENU, False),
+    "win": (VK_LWIN, True),
+    "printscreen": (VK_SNAPSHOT, True),
+    "capslock": (VK_CAPITAL, False),
+    "numlock": (VK_NUMLOCK, True),
+    "scrolllock": (VK_SCROLL, False),
+    "pause": (VK_PAUSE, False),
+    "menu": (VK_APPS, True),
+    "volumeup": (VK_VOLUME_UP, True),
+    "volumedown": (VK_VOLUME_DOWN, True),
+    "volumemute": (VK_VOLUME_MUTE, True),
+    "medianext": (VK_MEDIA_NEXT_TRACK, True),
+    "mediaprev": (VK_MEDIA_PREV_TRACK, True),
+    "mediaplaypause": (VK_MEDIA_PLAY_PAUSE, True),
+    "hankaku_zenkaku": (VK_KANJI, False),
+    "henkan": (VK_CONVERT, False),
+    "muhenkan": (VK_NONCONVERT, False),
+    "kana": (VK_KANA, False),
+    **{f"f{number}": (VK_F1 + number - 1, False) for number in range(1, 25)},
+}
+
+#: Scan codes MapVirtualKey gets wrong: it answers SysRq (0x54) for PrintScreen and has no
+#: single code for Pause. These are the codes the keyboard driver reports for the plain keys.
+SCAN_OVERRIDES: dict[int, int] = {VK_SNAPSHOT: 0x37, VK_PAUSE: 0x45}
+
+#: Modifier name -> virtual keys whose state shows that somebody holds it.
+MODIFIER_VKS: dict[str, tuple[int, ...]] = {
+    "ctrl": (VK_CONTROL,),
+    "shift": (VK_SHIFT,),
+    "alt": (VK_MENU,),
+    "win": (VK_LWIN, VK_RWIN),
+}
+
+
+def fixed_key(key: str) -> tuple[int, bool] | None:
+    """(virtual key, extended) for keys that do not depend on the keyboard layout.
+
+    Named keys come from ``KEY_TABLE``; letters and digits use their fixed codes because
+    shortcuts are virtual-key based. None means the layout decides (punctuation).
+    """
+    named = KEY_TABLE.get(key)
+    if named is not None:
+        return named
+    if len(key) == 1 and key.isascii() and key.isalnum():
+        return (ord(key.upper()), False)
+    return None
+
+
+def split_vk_scan(result: int) -> tuple[int, int] | None:
+    """(virtual key, shift state) from VkKeyScanEx, or None when the layout lacks the character."""
+    if result == -1:
+        return None
+    return (result & 0xFF, (result >> 8) & 0xFF)
+
+
+def key_input(vk: int, scan: int, flags: int) -> INPUT:
+    """A keyboard event for ``SendInput``, tagged as ours."""
+    event = INPUT(type=INPUT_KEYBOARD)
+    event.ki = KEYBDINPUT(vk, scan, flags, 0, HAYATE_INPUT_TAG)
+    return event
+
+
+TextEvent = tuple[str, int]  # ("unicode", UTF-16 code unit) or ("vk", virtual-key code)
+
+
+def text_to_events(text: str) -> list[TextEvent]:
+    """Split literal text into the key presses that type it.
+
+    Every UTF-16 code unit is one ("unicode", unit) step, so a character outside the BMP is
+    two steps, high surrogate first. "\\n" and "\\t" are the Enter and Tab keys. "\\r" is
+    dropped, which makes "\\r\\n" a single Enter. The other control characters are dropped
+    too: delivered as characters they are commands to classic edit controls (0x16 pastes).
+    """
+    events: list[TextEvent] = []
+    for char in text:
+        if char == "\n":
+            events.append(("vk", VK_RETURN))
+        elif char == "\t":
+            events.append(("vk", VK_TAB))
+        elif unicodedata.category(char) != "Cc":
+            units = char.encode("utf-16-le", "surrogatepass")
+            events.extend(("unicode", int.from_bytes(units[i : i + 2], "little")) for i in range(0, len(units), 2))
+    return events
+
+
+def batch_text_events(events: Sequence[TextEvent], limit: int) -> Iterator[list[TextEvent]]:
+    """Consecutive chunks of at most ``limit`` steps that never separate a surrogate pair."""
+    start = 0
+    while start < len(events):
+        end = min(start + limit, len(events))
+        kind, value = events[end - 1]
+        if end < len(events) and end - start > 1 and kind == "unicode" and 0xD800 <= value <= 0xDBFF:
+            end -= 1
+        yield list(events[start:end])
+        start = end
+
+
+# ----------------------------------------------------------------------------- strings
+def utf16_until_nul(data: bytes) -> str:
+    """Text of a UTF-16 buffer up to its first NUL (WCHAR arrays, CF_UNICODETEXT blocks).
+
+    Unpaired surrogates become U+FFFD so the result can always be encoded again.
+    """
+    text = data[: len(data) // 2 * 2].decode("utf-16-le", "replace")
+    return text.split("\0", 1)[0]
+
+
+def pointer_value(value: int) -> int:
+    """``value`` as an unsigned pointer-sized integer, for handles such as ``(HANDLE)-4``."""
+    return value & ((1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1)
+
+
+# ----------------------------------------------------------------------------- windows
+def is_app_window(*, visible: bool, owned: bool, ex_style: int, cloaked: bool, class_name: str) -> bool:
+    """Whether a top-level window is an application window the user can switch to.
+
+    The Alt+Tab rules: visible, unowned, not a tool window (unless it insists on the taskbar),
+    not cloaked (other virtual desktop, suspended UWP app) and not part of the shell.
+    """
+    if not visible or owned or cloaked:
+        return False
+    if ex_style & WS_EX_TOOLWINDOW and not ex_style & WS_EX_APPWINDOW:
+        return False
+    return class_name not in SHELL_WINDOW_CLASSES
+
+
+# ---------------------------------------------------------------------------- opening
+def shell_error_message(target: str, code: int) -> str:
+    """Why ShellExecute could not open ``target`` (a Win32 error code), for the model."""
+    if code == ERROR_NO_ASSOCIATION:
+        return f"No program is associated with {target!r}."
+    if code == ERROR_ACCESS_DENIED:
+        return f"Windows denied access to {target!r}."
+    if code == ERROR_CANCELLED:
+        return f"Opening {target!r} was cancelled."
+    return f"Windows could not open {target!r} (error {code})."
+
+
+def _fold(name: str) -> str:
+    """Comparison key: case and full-width/half-width forms do not matter."""
+    return unicodedata.normalize("NFKC", name).casefold().strip()
+
+
+def match_apps(query: str, entries: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Best matches for an application name among (display name, target) entries.
+
+    An exact name wins; otherwise the names starting with the query; otherwise the names
+    containing it. One entry per distinct name. Callers open the result only if it is unique.
+    """
+    wanted = _fold(query)
+    if not wanted:
+        return []
+    by_name: dict[str, tuple[str, str]] = {}
+    for name, target in entries:
+        by_name.setdefault(_fold(name), (name, target))
+    if wanted in by_name:
+        return [by_name[wanted]]
+    for matches in (str.startswith, str.__contains__):
+        found = [entry for name, entry in by_name.items() if matches(name, wanted)]
+        if found:
+            return found
+    return []
+
+
+def shortcut_entries(paths: Iterable[str]) -> list[tuple[str, str]]:
+    """(display name, path) for Start-menu shortcut files: the name is the file stem."""
+    return [(PureWindowsPath(path).stem, path) for path in paths]
+
+
+def parse_start_apps(output: bytes) -> list[tuple[str, str]]:
+    """(display name, AppID) pairs from what ``START_APPS_COMMAND`` printed; [] if unusable."""
+    try:
+        listed = json.loads(base64.b64decode(b"".join(output.split())).decode("utf-8"))
+    except ValueError:  # not Base64, not UTF-8 or not JSON: PowerShell failed
+        return []
+    if isinstance(listed, dict):  # ConvertTo-Json does not wrap a single application in a list
+        listed = listed.get("value", [listed])
+    if not isinstance(listed, list):
+        return []
+    apps: list[tuple[str, str]] = []
+    for item in listed:
+        if isinstance(item, dict):
+            name, app_id = item.get("Name"), item.get("AppID")
+            if isinstance(name, str) and isinstance(app_id, str) and name and app_id:
+                apps.append((name, app_id))
+    return apps
+
+
+# --------------------------------------------------------------------------- libraries
+#: DLL -> function -> (restype, argtypes). Only these functions can be called: a function used
+#: without a prototype would truncate 64-bit handles to ``int``.
+PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
+    "user32": {
+        # input
+        "SendInput": (UINT, (UINT, ctypes.POINTER(INPUT), INT)),
+        "GetCursorPos": (BOOL, (ctypes.POINTER(POINT),)),
+        "SetCursorPos": (BOOL, (INT, INT)),
+        "GetSystemMetrics": (INT, (INT,)),
+        "GetAsyncKeyState": (SHORT, (INT,)),
+        "MapVirtualKeyExW": (UINT, (UINT, UINT, HANDLE)),
+        "VkKeyScanExW": (SHORT, (WCHAR, HANDLE)),
+        "GetKeyboardLayout": (HANDLE, (DWORD,)),
+        "GetGUIThreadInfo": (BOOL, (DWORD, ctypes.POINTER(GUITHREADINFO))),
+        "SendMessageTimeoutW": (LRESULT, (HANDLE, UINT, WPARAM, LPARAM, UINT, UINT, ctypes.POINTER(ULONG_PTR))),
+        # windows
+        "EnumWindows": (BOOL, (WNDENUMPROC, LPARAM)),
+        "GetForegroundWindow": (HANDLE, ()),
+        "SetForegroundWindow": (BOOL, (HANDLE,)),
+        "BringWindowToTop": (BOOL, (HANDLE,)),
+        "AttachThreadInput": (BOOL, (DWORD, DWORD, BOOL)),
+        "ShowWindowAsync": (BOOL, (HANDLE, INT)),
+        "WindowFromPoint": (HANDLE, (POINT,)),
+        "GetWindowThreadProcessId": (DWORD, (HANDLE, ctypes.POINTER(DWORD))),
+        "GetAncestor": (HANDLE, (HANDLE, UINT)),
+        "GetWindow": (HANDLE, (HANDLE, UINT)),
+        "FindWindowExW": (HANDLE, (HANDLE, HANDLE, LPWSTR, LPWSTR)),
+        "IsWindow": (BOOL, (HANDLE,)),
+        "IsWindowVisible": (BOOL, (HANDLE,)),
+        "IsIconic": (BOOL, (HANDLE,)),
+        "IsZoomed": (BOOL, (HANDLE,)),
+        "GetWindowLongW": (LONG, (HANDLE, INT)),
+        "GetClassNameW": (INT, (HANDLE, LPWSTR, INT)),
+        "InternalGetWindowText": (INT, (HANDLE, LPWSTR, INT)),
+        "GetWindowRect": (BOOL, (HANDLE, ctypes.POINTER(RECT))),
+        # monitors and DPI
+        "EnumDisplayMonitors": (BOOL, (HANDLE, ctypes.POINTER(RECT), MONITORENUMPROC, LPARAM)),
+        "GetMonitorInfoW": (BOOL, (HANDLE, ctypes.POINTER(MONITORINFOEXW))),
+        "SetProcessDpiAwarenessContext": (BOOL, (HANDLE,)),
+        "GetThreadDpiAwarenessContext": (HANDLE, ()),
+        "AreDpiAwarenessContextsEqual": (BOOL, (HANDLE, HANDLE)),
+        "GetAwarenessFromDpiAwarenessContext": (INT, (HANDLE,)),
+        "SetProcessDPIAware": (BOOL, ()),
+        "IsProcessDPIAware": (BOOL, ()),
+        # clipboard
+        "OpenClipboard": (BOOL, (HANDLE,)),
+        "CloseClipboard": (BOOL, ()),
+        "EmptyClipboard": (BOOL, ()),
+        "IsClipboardFormatAvailable": (BOOL, (UINT,)),
+        "GetClipboardData": (HANDLE, (UINT,)),
+        "SetClipboardData": (HANDLE, (UINT, HANDLE)),
+        "RegisterClipboardFormatW": (UINT, (LPWSTR,)),
+        # input desktop
+        "OpenInputDesktop": (HANDLE, (DWORD, BOOL, DWORD)),
+        "CloseDesktop": (BOOL, (HANDLE,)),
+        "GetUserObjectInformationW": (BOOL, (HANDLE, INT, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD))),
+    },
+    "kernel32": {
+        "GetCurrentThreadId": (DWORD, ()),
+        "GetCurrentProcess": (HANDLE, ()),
+        "OpenProcess": (HANDLE, (DWORD, BOOL, DWORD)),
+        "CloseHandle": (BOOL, (HANDLE,)),
+        "QueryFullProcessImageNameW": (BOOL, (HANDLE, DWORD, LPWSTR, ctypes.POINTER(DWORD))),
+        "GlobalAlloc": (HANDLE, (UINT, SIZE_T)),
+        "GlobalLock": (ctypes.c_void_p, (HANDLE,)),
+        "GlobalUnlock": (BOOL, (HANDLE,)),
+        "GlobalFree": (HANDLE, (HANDLE,)),
+        "GlobalSize": (SIZE_T, (HANDLE,)),
+    },
+    "advapi32": {
+        "OpenProcessToken": (BOOL, (HANDLE, DWORD, ctypes.POINTER(HANDLE))),
+        "GetTokenInformation": (BOOL, (HANDLE, INT, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD))),
+    },
+    "shell32": {
+        "ShellExecuteExW": (BOOL, (ctypes.POINTER(SHELLEXECUTEINFOW),)),
+    },
+    "shcore": {
+        "SetProcessDpiAwareness": (HRESULT, (INT,)),
+        "GetProcessDpiAwareness": (HRESULT, (HANDLE, ctypes.POINTER(INT))),
+        "GetDpiForMonitor": (HRESULT, (HANDLE, INT, ctypes.POINTER(UINT), ctypes.POINTER(UINT))),
+    },
+    "dwmapi": {
+        "DwmGetWindowAttribute": (HRESULT, (HANDLE, DWORD, ctypes.c_void_p, DWORD)),
+    },
+    "imm32": {
+        "ImmGetDefaultIMEWnd": (HANDLE, (HANDLE,)),
+    },
+    "ole32": {
+        "CoInitializeEx": (HRESULT, (ctypes.c_void_p, DWORD)),
+        "CoUninitialize": (None, ()),
+    },
+}
+
+_libraries: dict[str, Any] = {}
+_libraries_lock = threading.Lock()
+
+
+def _library(name: str) -> Any:
+    """The named DLL with its declared prototypes applied; loaded once, from any thread.
+
+    A function this Windows version does not export is simply missing from the result, so
+    callers of optional functions (the DPI family) catch ``AttributeError``.
+    """
+    library = _libraries.get(name)
+    if library is not None:
+        return library
+    with _libraries_lock:
+        library = _libraries.get(name)
+        if library is None:
+            loader = getattr(ctypes, "WinDLL", None)
+            if loader is None:
+                raise BackendError("The Windows backend only runs on Windows.")
+            dll = loader(name, use_last_error=True)
+            library = SimpleNamespace()
+            for function_name, (restype, argtypes) in PROTOTYPES[name].items():
+                function = getattr(dll, function_name, None)
+                if function is not None:
+                    function.restype = restype
+                    function.argtypes = argtypes
+                    setattr(library, function_name, function)
+            _libraries[name] = library
+    return library
+
+
+def user32() -> Any:
+    return _library("user32")
+
+
+def kernel32() -> Any:
+    return _library("kernel32")
+
+
+def advapi32() -> Any:
+    return _library("advapi32")
+
+
+def shell32() -> Any:
+    return _library("shell32")
+
+
+def shcore() -> Any:
+    return _library("shcore")
+
+
+def dwmapi() -> Any:
+    return _library("dwmapi")
+
+
+def imm32() -> Any:
+    return _library("imm32")
+
+
+def ole32() -> Any:
+    return _library("ole32")
+
+
+# --------------------------------------------------------------------------------- DPI
+_DPI_AWARENESS_NAMES = {0: "unaware", 1: "system", 2: "per_monitor"}
+
+
+def ensure_dpi_awareness() -> str:
+    """Make the process per-monitor DPI aware and report what it ended up as.
+
+    Returns "per_monitor_v2", "per_monitor", "system" or "unaware". Without per-monitor
+    awareness Windows virtualises coordinates on scaled monitors and every click is off, so
+    callers should refuse to continue on anything else. The awareness can be set once per
+    process and before any window exists; later calls only report. Never raises.
+    """
+    if sys.platform != "win32":
+        return "unaware"
+    try:
+        if _dpi_awareness() != "per_monitor_v2":
+            _raise_dpi_awareness()
+        return _dpi_awareness()
+    except Exception:  # start-up code calls this first thing: it must not be what stops the app
+        return "unaware"
+
+
+def _raise_dpi_awareness() -> None:
+    """Try the awareness APIs from newest to oldest; each fails harmlessly once one is set."""
+    context = pointer_value(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    try:
+        if user32().SetProcessDpiAwarenessContext(context):
+            return
+    except AttributeError:  # before Windows 10 1703
+        pass
+    try:
+        if shcore().SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) >= 0:
+            return
+    except (OSError, AttributeError):  # before Windows 8.1
+        pass
+    user32().SetProcessDPIAware()
+
+
+def _dpi_awareness() -> str:
+    """The awareness coordinates on this thread are reported in."""
+    context_v2 = pointer_value(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    try:
+        context = user32().GetThreadDpiAwarenessContext()
+        if user32().AreDpiAwarenessContextsEqual(context, context_v2):
+            return "per_monitor_v2"
+        return _DPI_AWARENESS_NAMES.get(user32().GetAwarenessFromDpiAwarenessContext(context), "unaware")
+    except AttributeError:  # before Windows 10 1607
+        pass
+    try:
+        awareness = INT(0)
+        if shcore().GetProcessDpiAwareness(None, ctypes.byref(awareness)) >= 0:
+            return _DPI_AWARENESS_NAMES.get(awareness.value, "unaware")
+    except (OSError, AttributeError):  # before Windows 8.1
+        pass
+    return "system" if user32().IsProcessDPIAware() else "unaware"
