@@ -49,21 +49,23 @@ Every action is an object with an `action` name and its parameters. `coordinate`
 
 Mouse:
 - left_click, right_click, middle_click, double_click, triple_click: `coordinate` (omit to use the current pointer position), optional `text` = modifier keys to hold ("shift", "ctrl", "alt", "super", or joined with "+").
-- left_click_drag: `start_coordinate`, `coordinate`; optional `text` modifiers.
+- left_click_drag: `start_coordinate` (where the drag starts), `coordinate` (where it ends); optional `text` modifiers.
 - mouse_move: `coordinate` (hover).
-- left_mouse_down, left_mouse_up: press / release at the pointer, for drags that left_click_drag cannot express.
-- scroll: `scroll_direction` (up, down, left, right), `scroll_amount` (wheel clicks, default 3), optional `coordinate` and `text` modifiers.
+- left_mouse_down, left_mouse_up: press / release the left button where the pointer is (no `coordinate`: move there with mouse_move first), for drags that left_click_drag cannot express. Both go in the same call, because nothing stays held between calls: mouse_move, left_mouse_down, mouse_move..., left_mouse_up.
+- scroll: `scroll_direction` (up, down, left, right), `scroll_amount` (wheel clicks, default 3, at most 50), optional `coordinate` and `text` modifiers.
 
-Keyboard:
-- type: `text` to enter at the keyboard focus. A final "\\n" presses Return afterwards.
-- key: `text` = a key or "+"-joined combination, e.g. "Return", "Tab", "Escape", "ctrl+s", "alt+F4", "super" (Windows key); optional `repeat`.
-- hold_key: `text`, `duration` in seconds.
+Keyboard (acts where the keyboard focus is, so no `coordinate`: click the field first):
+- type: `text` to enter. A final "\\n" presses Return afterwards.
+- key: `text` = a key or "+"-joined combination, e.g. "Return", "Tab", "Escape", "ctrl+s", "alt+F4", "super" (Windows key); optional `repeat` (at most 100).
+- hold_key: `text`, `duration` in seconds (at most 10).
 
 Looking and waiting:
 - zoom: `region` = [x0, y0, x1, y1]; returns an enlarged image of that area.
-- wait: `duration` in seconds (for loading).
+- wait: `duration` in seconds (default 1, at most 15 per wait; send another wait to wait longer).
 - screenshot: nothing happens; you get the usual screenshot.
 - cursor_position: reports the pointer position.
+
+A value above its limit is reduced to the limit, and the result line says so.
 
 Desktop shortcuts (faster than clicking):
 - open: `text` = an app name ("notepad", "excel", "chrome"), a file or folder path, a URL, or a settings address ("ms-settings:display").
@@ -72,16 +74,18 @@ Desktop shortcuts (faster than clicking):
 
 Set `confirm` when the call does something consequential (see the safety rules); the user is asked before anything runs."""
 
+#: The Agent SDK checks every call against this schema before Hayate sees it, and a call it
+#: refuses gets only the SDK's bare message ("Input validation error: [...] is too long"),
+#: which names neither the action nor the parameter, and is not counted as a step. So the
+#: shapes and limits are described here and judged by actions.parse_actions; the only checks
+#: left are the action names and the type of `confirm` (any other value would be ignored, and
+#: the call would run without asking).
 COMPUTER_TOOL_SCHEMA: dict = {
     "type": "object",
     "properties": {
         "actions": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": MAX_ACTIONS,
-            "description": "Actions to run in order.",
+            "description": f"The actions to run in order: a list of 1 to {MAX_ACTIONS} action objects.",
             "items": {
-                "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
@@ -92,36 +96,24 @@ COMPUTER_TOOL_SCHEMA: dict = {
                             "open", "focus_window", "read_clipboard", "write_clipboard",
                         ],
                     },
-                    "coordinate": {
-                        "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
-                        "description": "[x, y] in pixels of the latest full screenshot.",
-                    },
-                    "start_coordinate": {
-                        "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
-                        "description": "Drag start [x, y].",
-                    },
+                    "coordinate": {"description": "[x, y]: 2 numbers, pixels in the latest full screenshot."},
+                    "start_coordinate": {"description": "[x, y] where a left_click_drag starts."},
                     "text": {
-                        "type": "string",
                         "description": "Text to type, key combination, modifier keys, target to open, or window title, depending on the action.",
                     },
-                    "scroll_direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                    "scroll_amount": {"type": "integer", "minimum": 1},
-                    "repeat": {"type": "integer", "minimum": 1},
-                    "duration": {"type": "number", "description": "Seconds."},
-                    "region": {
-                        "type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
-                        "description": "[x0, y0, x1, y1] area to enlarge.",
-                    },
+                    "scroll_direction": {"description": "up, down, left or right."},
+                    "scroll_amount": {"description": "Wheel clicks: a whole number from 1 to 50 (default 3)."},
+                    "repeat": {"description": "How many times to press the key: a whole number from 1 to 100 (default 1)."},
+                    "duration": {"description": "Seconds: for wait (default 1, at most 15) or hold_key (at most 10)."},
+                    "region": {"description": "[x0, y0, x1, y1]: the area to enlarge."},
                 },
-                "required": ["action"],
             },
         },
         "confirm": {
-            "type": "string",
+            "type": ["string", "null"],
             "description": "Short sentence in the user's language describing the consequential thing this call does. The user must approve before it runs.",
         },
     },
-    "required": ["actions"],
 }
 
 ASK_USER_TOOL_DESCRIPTION = (

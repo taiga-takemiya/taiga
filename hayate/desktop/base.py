@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 if TYPE_CHECKING:  # Pillow is only needed by implementations
     from PIL import Image
@@ -90,6 +90,9 @@ class WindowInfo:
     maximized: bool = False
     foreground: bool = False
     pid: int = 0
+    #: Window class: the Win32 class name on Windows ("ConsoleWindowClass"), WM_CLASS on X11
+    #: (instance and class, separated by "\0" when a backend reports both); "" if unknown.
+    class_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,11 @@ class ElementInfo:
     value: str | None = None
     enabled: bool = True
     is_password: bool = False
+    #: What kind of item a list entry is, as the accessibility layer words it (Explorer:
+    #: "アプリケーション", "ショートカット", "Windows バッチ ファイル", "PDF ドキュメント" ...);
+    #: best effort, "" if unknown. The safety policy uses it to tell programs from documents
+    #: when Explorer hides file name extensions.
+    item_type: str = ""
 
 
 class DesktopBackend(ABC):
@@ -199,10 +207,37 @@ class DesktopBackend(ABC):
     def set_clipboard_text(self, text: str) -> None:
         ...
 
+    def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
+        """Whether the clipboard content must not be handed to the model.
+
+        True when the content is marked as not to be recorded (on Windows the formats
+        ``ExcludeClipboardContentFromMonitorProcessing`` or ``CanIncludeInClipboardHistory`` = 0,
+        which password managers set), or, when ``is_protected`` is given, when the window that
+        owns the clipboard is one it calls protected (the caller passes the safety policy's
+        block-list test, which the backend does not know). Best effort, never raises; the base
+        implementation knows nothing and returns False.
+        """
+        return False
+
     # ----------------------------------------------------------------- windows
     @abstractmethod
     def list_windows(self) -> list[WindowInfo]:
-        """Visible top-level application windows, front-most first."""
+        """Visible top-level application windows, front-most first.
+
+        The Alt+Tab-like list: what the model is told about and what ``focus_window`` picks
+        from. Owned windows (dialogs, pop-up menus) and tool windows are left out.
+        """
+
+    def all_windows(self) -> list[WindowInfo]:
+        """Every visible top-level window, front-most first, with its process name.
+
+        Unlike ``list_windows`` this includes owned windows (dialogs, pop-up menus) and tool
+        windows, so that a dialog or tray pop-up of a protected application can be found and
+        blanked out even when its main window is minimised. Used for masking and for "is this
+        point inside a protected window" tests only; never shown to the model. The base
+        implementation returns ``list_windows()``.
+        """
+        return self.list_windows()
 
     @abstractmethod
     def foreground_window(self) -> WindowInfo | None:

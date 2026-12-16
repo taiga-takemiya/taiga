@@ -1,10 +1,19 @@
 import pytest
 
-from hayate.agent.actions import MAX_ACTIONS, ActionError, parse_action, parse_actions
+from hayate.agent.actions import (
+    ACTION_NAMES, MAX_ACTIONS, MAX_HOLD, MAX_REPEAT, MAX_SCROLL, MAX_WAIT, POINT_ACTIONS, ActionError, parse_action,
+    parse_actions,
+)
 
 
 def one(**item):
     return parse_action(item, 1)
+
+
+def refused(raw) -> str:
+    with pytest.raises(ActionError) as e:
+        parse_actions(raw)
+    return str(e.value)
 
 
 def test_click_with_coordinate_and_modifiers():
