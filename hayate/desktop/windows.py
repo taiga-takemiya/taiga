@@ -67,6 +67,7 @@ _TEXT_BATCH = 100  # typing steps per SendInput call; each step is a key-down an
 _PAIR_PAUSE_S = 0.05  # before a character outside the BMP, so that it cannot overtake the keys sent before it
 _PAIR_ANSWER_S = 1.0  # how long a busy program gets to come back to its messages before such a character
 _IME_TIMEOUT_MS = 100
+_IME_RESTORE_TIMEOUTS_MS = (100, 300, 600)  # switching an IME on again is checked, and tried again with longer waits
 _IME_SETTLE_S = 0.2  # after switching an IME off; on the test machines its suggestion window was gone after 0.1 s
 _RESTORE_WAIT_S = 0.5
 _FOREGROUND_WAIT_S = 0.6
@@ -559,9 +560,24 @@ class WindowsBackend(DesktopBackend):
         switched_off, self._ime_off = self._ime_off, []
         for ime in switched_off:
             try:
-                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 1)
+                self._switch_ime_on(ime)
             except Exception:  # best effort, like switching it off
                 pass
+
+    def _switch_ime_on(self, ime: int) -> None:
+        """Switch an IME that ``_switch_ime_off`` switched off on again, and check that it is on.
+
+        On a busy test machine the IME of the practice window once stayed off after a request,
+        probably because its program, still busy with the typed text, did not answer in time.
+        Each try waits longer for the answer; an IME whose program is gone is not tried again.
+        """
+        for timeout_ms in _IME_RESTORE_TIMEOUTS_MS:
+            if self._ime_control(ime, win32.IMC_SETOPENSTATUS, 1, timeout_ms) is None:
+                if ctypes.get_last_error() == win32.ERROR_INVALID_WINDOW_HANDLE:
+                    return
+                continue
+            if self._ime_control(ime, win32.IMC_GETOPENSTATUS, 0, timeout_ms):
+                return
 
     def _switch_ime_off(self, own_windows: bool) -> None:
         """Switch off the IME of the control that has the keyboard focus, until ``restore_input``.
@@ -596,13 +612,13 @@ class WindowsBackend(DesktopBackend):
         focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
         return focus or self._user32.GetForegroundWindow() or 0
 
-    def _ime_control(self, ime: int, command: int, value: int) -> int:
-        """Answer of the IME window to WM_IME_CONTROL; 0 when it does not answer in time."""
+    def _ime_control(self, ime: int, command: int, value: int, timeout_ms: int = _IME_TIMEOUT_MS) -> int | None:
+        """Answer of the IME window to WM_IME_CONTROL; None when it does not answer in time, or is gone."""
         answer = win32.ULONG_PTR(0)
         delivered = self._user32.SendMessageTimeoutW(
-            ime, win32.WM_IME_CONTROL, command, value, win32.SMTO_ABORTIFHUNG, _IME_TIMEOUT_MS, ctypes.byref(answer)
+            ime, win32.WM_IME_CONTROL, command, value, win32.SMTO_ABORTIFHUNG, timeout_ms, ctypes.byref(answer)
         )
-        return answer.value if delivered else 0
+        return answer.value if delivered else None
 
     # --------------------------------------------------------------- clipboard
     @contextmanager

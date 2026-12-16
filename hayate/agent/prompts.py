@@ -57,7 +57,7 @@ Mouse:
 
 Keyboard (goes where the keyboard focus is, so no `coordinate`: to type somewhere else, click there first):
 - type: `text` to enter. A final "\\n" presses Return afterwards.
-- key: `text` = a key or "+"-joined combination, e.g. "Return", "Tab", "Escape", "ctrl+s", "alt+F4", "super" (Windows key); optional `repeat` (at most 100).
+- key: `text` = a key or "+"-joined combination, e.g. "Return", "Tab", "Escape", "ctrl+s", "alt+F4", "super" (Windows key); several keys separated by spaces are pressed one after another ("Tab Tab Return", "ctrl+a ctrl+c"), and each of them counts as one of the {MAX_ACTIONS} actions; optional `repeat` (at most 100) presses the key, or the whole sequence, that many times.
 - hold_key: `text`, `duration` in seconds (at most 10).
 
 Looking and waiting:
@@ -104,7 +104,7 @@ COMPUTER_TOOL_SCHEMA: dict = {
                     },
                     "scroll_direction": {"description": "up, down, left or right."},
                     "scroll_amount": {"description": "Wheel clicks: a whole number from 1 to 50 (default 3)."},
-                    "repeat": {"description": "How many times to press the key: a whole number from 1 to 100 (default 1)."},
+                    "repeat": {"description": "How many times to press the key (or the whole key sequence): a whole number from 1 to 100 (default 1)."},
                     "duration": {"description": "Seconds: for wait (default 1, at most 15) or hold_key (at most 10)."},
                     "region": {"description": "[x0, y0, x1, y1]: the area to enlarge."},
                 },

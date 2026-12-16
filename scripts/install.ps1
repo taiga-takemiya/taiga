@@ -336,8 +336,7 @@ function Confirm-OutsideOneDrive {
     Write-Note "OneDrive の外のフォルダー（例: $suggestion）にこのフォルダーを移動して、そこで scripts\install.bat を実行することをおすすめします。"
     Write-Host ''
     Write-Host 'このままインストールを続ける場合は y を入力して Enter キーを、やめる場合は Enter キーだけを押してください。'
-    $answer = ''
-    try { $answer = Read-Host '続けますか？ (y/N)' } catch { }  # no console input: do not continue
+    $answer = Read-Answer '続けますか？ (y/N)'  # nothing to read: do not continue
     if ("$answer".Trim() -match '^[yｙ]') {  # -match ignores case; ｙ: the input method may be on
         Add-LogLine '   続けます（OneDrive の中）'
         return
@@ -428,6 +427,24 @@ function Test-ConsoleInput {
     try { return -not [Console]::IsInputRedirected } catch { return $true }
 }
 
+function Read-Answer {
+    # A line the user typed, or the next line of standard input when the answer comes from a file or a
+    # pipe: an answer given that way never reached Read-Host of Windows PowerShell, which reads the
+    # console. $null when there is nothing to read.
+    param([string]$Prompt)
+    try {
+        if ([Console]::IsInputRedirected) {
+            Write-Host "${Prompt}: " -NoNewline
+            $line = [Console]::In.ReadLine()
+            Write-Host "$line"
+            return $line
+        }
+        return Read-Host $Prompt
+    } catch {
+        return $null
+    }
+}
+
 function Close-RunningHayate {
     # A running Hayate keeps its files open, and every copy shares one lock and one data folder: the new
     # copy would only bring up the old one. Ask the user to quit it, close it after a yes, and wait.
@@ -446,8 +463,7 @@ function Close-RunningHayate {
         Write-Host ''
         Write-Host '終了したら Enter キーを押してください。'
         Write-Host 'こちらで終了させる場合は、y を入力して Enter キーを押してください（作業の途中なら中断されます）。'
-        $answer = $null
-        try { $answer = Read-Host 'こちらで終了させますか？ (y/N)' } catch { }
+        $answer = Read-Answer 'こちらで終了させますか？ (y/N)'
         $stopFailed = $false
         if ("$answer".Trim() -match '^[yｙ]') {
             Write-Note 'ハヤテを終了させています…'

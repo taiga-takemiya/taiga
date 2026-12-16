@@ -691,6 +691,7 @@ class FakeIme:
 
     open: bool = True
     hung: bool = False
+    busy_until: float = 0.0  # its program does not come back to its messages before then
     composing: str = ""  # typed by the user and not confirmed yet
     popup_until: float = 0.0  # the suggestion window stays on screen until then
     taken: list[tuple] = field(default_factory=list)  # input that went to the IME, not to the application
@@ -1006,21 +1007,31 @@ class FakeWindows:
                 return 0
             self.pings.append(window)
             return 1
-        assert message == win32.WM_IME_CONTROL and timeout == 100
+        assert message == win32.WM_IME_CONTROL and timeout in (100, *windows._IME_RESTORE_TIMEOUTS_MS)
         ime = self.imes.get(window)
         if ime is None:  # its application is gone
-            return self._fail(1400)  # ERROR_INVALID_WINDOW_HANDLE
+            return self._fail(win32.ERROR_INVALID_WINDOW_HANDLE)
         if ime.hung:
-            return 0
-        if wparam == win32.IMC_GETOPENSTATUS:
-            result._obj.value = int(ime.open)
-        else:
-            assert wparam == win32.IMC_SETOPENSTATUS and lparam in (0, 1)
-            ime.open = bool(lparam)
-            self.timeline.append(("ime", "on" if lparam else "off", window))
-            if not ime.open and ime.composing:
-                self.clock.after(0.02, lambda: self._end_composition(ime))
+            return self._fail(1460)  # ERROR_TIMEOUT, at once: Windows considers the program hung
+        assert wparam == win32.IMC_GETOPENSTATUS or (wparam == win32.IMC_SETOPENSTATUS and lparam in (0, 1))
+        busy = max(ime.busy_until - self.clock.now, 0.0)
+        self.clock.sleep(min(busy, timeout / 1000))
+        if busy > timeout / 1000:
+            # A message that was sent is not taken back: its program handles it once it comes
+            # back to its messages, when nobody waits for the answer any more.
+            self.clock.after(busy - timeout / 1000, lambda: self._ime_message(ime, window, wparam, lparam))
+            return self._fail(1460)  # ERROR_TIMEOUT
+        result._obj.value = self._ime_message(ime, window, wparam, lparam)
         return 1
+
+    def _ime_message(self, ime: FakeIme, window: int, wparam: int, lparam: int) -> int:
+        if wparam == win32.IMC_GETOPENSTATUS:
+            return int(ime.open)
+        ime.open = bool(lparam)
+        self.timeline.append(("ime", "on" if lparam else "off", window))
+        if not ime.open and ime.composing:
+            self.clock.after(0.02, lambda: self._end_composition(ime))
+        return 0
 
     # --------------------------------------------------------------- user32: windows
     def EnumWindows(self, callback: Any, data: int) -> int:
@@ -2158,6 +2169,28 @@ def test_every_ime_that_was_switched_off_is_switched_on_again(fake, backend, ime
     backend.restore_input()
     assert ime.open and fake.imes[0x902].open
     assert ime_switches(fake) == [("off", 0x900), ("off", 0x901), ("off", 0x902), ("on", 0x900), ("on", 0x902)]
+
+
+def test_switching_the_ime_on_again_waits_for_a_program_that_answers_late(fake, backend, ime):
+    backend.prepare_input()
+    started = fake.clock.now
+    ime.busy_until = started + 0.3  # its program is still busy with the typed text when the request ends
+    backend.restore_input()
+    assert ime.open and ime_switches(fake)[-1] == ("on", 0x900)  # on when the request is reported as over
+    assert fake.clock.now - started == pytest.approx(0.3)  # waited for, not slept through
+
+
+def test_switching_the_ime_on_again_gives_up_on_a_program_that_stays_busy(fake, backend, ime):
+    backend.prepare_input()
+    started = fake.clock.now
+    ime.busy_until = started + 30
+    backend.restore_input()
+    assert fake.clock.now - started == pytest.approx(sum(windows._IME_RESTORE_TIMEOUTS_MS) / 1000)  # a bounded wait
+    assert not ime.open
+    fake.clock.sleep(30)
+    assert ime.open  # the program handles the messages once it is back
+    backend.restore_input()  # nothing is remembered any more
+    assert fake.clock.now - started == pytest.approx(30 + sum(windows._IME_RESTORE_TIMEOUTS_MS) / 1000)
 
 
 def test_closing_the_backend_hands_the_ime_back(fake, backend, ime):

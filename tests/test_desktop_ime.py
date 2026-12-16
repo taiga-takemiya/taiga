@@ -189,9 +189,12 @@ def test_the_agent_types_exactly_what_it_was_told_while_the_ime_is_on(rig, targe
     assert state["mail"] == "taro@example.com"
     assert state["memo"] == "ashita 10ji ni denwa\n資料を送る"
     assert state["composing"] == ""
-    time.sleep(0.5)
+    started = time.monotonic()
     after = target.state()["ime"]
-    note(f"ime: after the agent typed, the practice window reports {after}")
+    while not after["open"] and time.monotonic() - started < 3:  # a busy machine may answer late
+        time.sleep(0.1)
+        after = target.state()["ime"]
+    note(f"ime: after the agent typed, the practice window reports {after} ({time.monotonic() - started:.1f} s after the request ended)")
     assert after["open"], "the IME was left switched off for the user"
 
 

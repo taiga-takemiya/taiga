@@ -41,6 +41,24 @@ function Write-Note {
     Write-Host "   $Text"
 }
 
+function Read-Answer {
+    # A line the user typed, or the next line of standard input when the answer comes from a file or a
+    # pipe (echo y| uninstall.bat): an answer given that way never reached Read-Host of Windows
+    # PowerShell, which reads the console. $null when there is nothing to read.
+    param([string]$Prompt)
+    try {
+        if ([Console]::IsInputRedirected) {
+            Write-Host "${Prompt}: " -NoNewline
+            $line = [Console]::In.ReadLine()
+            Write-Host "$line"
+            return $line
+        }
+        return Read-Host $Prompt
+    } catch {
+        return $null
+    }
+}
+
 function Wait-BeforeClosing {
     if ($NoPause) { return }
     try {
@@ -370,8 +388,7 @@ try {
                     Write-Host ('これは別のフォルダーのハヤテ（' + ($others -join '、') + '）と共通です。削除すると、そちらの設定も消えます。')
                 }
                 Write-Host 'これも削除する場合は y を入力して Enter キーを、残す場合は Enter キーだけを押してください。'
-                $answer = ''
-                try { $answer = Read-Host '削除しますか？ (y/N)' } catch { }  # no console input: keep the data
+                $answer = Read-Answer '削除しますか？ (y/N)'  # nothing to read: keep the data
                 $removeData = "$answer".Trim() -match '^[yｙ]'  # -match ignores case; ｙ: the input method may be on
             }
             if ($removeData) {
