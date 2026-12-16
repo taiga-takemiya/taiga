@@ -59,8 +59,9 @@ def test_scroll():
     a = one(action="scroll", coordinate=[5, 6], scroll_direction="down", scroll_amount=5)
     assert (a.direction, a.amount) == ("down", 5)
     assert one(action="scroll", scroll_direction="UP").amount == 3
-    for bad in (0, 51, 2.5, -1):
-        with pytest.raises(ActionError):
+    assert one(action="scroll", scroll_direction="down", scroll_amount="7").amount == 7
+    for bad in (0, 2.5, -1, "lots", True):
+        with pytest.raises(ActionError, match="scroll_amount"):
             one(action="scroll", scroll_direction="down", scroll_amount=bad)
     with pytest.raises(ActionError):
         one(action="scroll", scroll_direction="sideways")
@@ -90,8 +91,8 @@ def test_key_names(text, canonical):
 
 def test_key_repeat_and_errors():
     assert one(action="key", text="Down", repeat=5).repeat == 5
-    for bad in (0, 101, 1.5):
-        with pytest.raises(ActionError):
+    for bad in (0, 1.5, -2, "often", True):
+        with pytest.raises(ActionError, match="repeat"):
             one(action="key", text="Down", repeat=bad)
     with pytest.raises(ActionError):
         one(action="key", text="notakey")
@@ -99,18 +100,68 @@ def test_key_repeat_and_errors():
         one(action="key", text="hello world")
 
 
-def test_hold_key_and_wait_limits():
+def test_hold_key_and_wait():
     assert one(action="hold_key", text="shift", duration=2).duration == 2.0
-    with pytest.raises(ActionError):
-        one(action="hold_key", text="shift", duration=60)
-    with pytest.raises(ActionError):
+    with pytest.raises(ActionError, match="needs `duration`"):
         one(action="hold_key", text="shift")
     assert one(action="wait").duration == 1.0
     assert one(action="wait", duration=3).duration == 3.0
-    with pytest.raises(ActionError):
-        one(action="wait", duration=300)
-    with pytest.raises(ActionError):
-        one(action="wait", duration=0)
+    assert one(action="wait", seconds="2.5").duration == 2.5
+    for bad in (0, -1):
+        with pytest.raises(ActionError, match="more than 0"):
+            one(action="wait", duration=bad)
+        with pytest.raises(ActionError, match="more than 0"):
+            one(action="hold_key", text="shift", duration=bad)
+
+
+@pytest.mark.parametrize(
+    "item,field,value,line",
+    [
+        ({"action": "wait", "duration": 30}, "duration", MAX_WAIT,
+         "wait 15s (limited from 30s: the longest single wait; send another wait if needed)"),
+        ({"action": "hold_key", "text": "shift", "duration": 12.5}, "duration", MAX_HOLD,
+         "hold_key shift 10s (limited from 12.5s: the longest hold)"),
+        ({"action": "scroll", "scroll_direction": "down", "scroll_amount": 100}, "amount", MAX_SCROLL,
+         "scroll down 50 (limited from 100: the most for one scroll; send another scroll for more)"),
+        ({"action": "key", "text": "Down", "repeat": 150}, "repeat", MAX_REPEAT,
+         "key down x100 (limited from 150: the most presses for one key action; send another key action for more)"),
+    ],
+)
+def test_values_above_a_limit_are_reduced_to_it_and_the_result_line_says_so(item, field, value, line):
+    """A long wait or scroll is a plausible request: it runs at the limit instead of refusing the whole batch."""
+    first, limited = parse_actions([{"action": "left_click", "coordinate": [1, 2]}, item])
+    assert first.kind == "left_click"
+    assert getattr(limited, field) == value and limited.brief() == line
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"action": "wait", "duration": MAX_WAIT},
+        {"action": "hold_key", "text": "shift", "duration": MAX_HOLD},
+        {"action": "scroll", "scroll_direction": "down", "scroll_amount": MAX_SCROLL},
+        {"action": "key", "text": "Down", "repeat": MAX_REPEAT},
+    ],
+)
+def test_values_at_the_limit_are_not_marked(item):
+    action = parse_action(item, 1)
+    assert action.limited_from is None and "limited" not in action.brief()
+
+
+@pytest.mark.parametrize("value", [True, "nan", "inf", "-inf", "1e999", [2], {"s": 2}, "two"])
+def test_only_finite_numbers_count_as_numbers(value):
+    for item in ({"action": "wait", "duration": value}, {"action": "hold_key", "text": "a", "duration": value},
+                 {"action": "scroll", "scroll_direction": "up", "scroll_amount": value},
+                 {"action": "key", "text": "a", "repeat": value}):
+        with pytest.raises(ActionError, match="must be a number"):
+            parse_action(item, 1)
+
+
+def test_text_is_a_string_or_an_unquoted_number():
+    assert one(action="type", text=2024).text == "2024"
+    for bad in (["a", "b"], {"a": 1}, True):
+        with pytest.raises(ActionError, match="`text` must be a string"):
+            one(action="type", text=bad)
 
 
 def test_zoom_region():

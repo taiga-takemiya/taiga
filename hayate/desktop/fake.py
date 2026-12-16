@@ -4,6 +4,12 @@ It keeps a framebuffer, a z-ordered list of windows, a pointer and a clipboard, 
 records every injected input in ``events`` so tests can assert on exactly what the agent
 did. Simple "hot spots" make the screen react to clicks, which is enough to test settle
 detection, the never-click-what-you-have-not-seen rule and the action executor.
+
+For the safety checks it can also play the awkward cases: owned and tool windows that only
+``all_windows`` reports (a password manager's dialog or tray pop-up), window classes, the
+item type of a list entry, a focused control and a Tab order, a clipboard that is marked
+private or owned by another window, things the human does (activating a window, copying),
+and a window that appears, moves or closes right before or right after a capture.
 """
 
 from __future__ import annotations
@@ -36,6 +42,13 @@ class HotSpot:
     element: ElementInfo | None = None
 
 
+@dataclass
+class _CaptureHook:
+    change: Callable[["FakeBackend"], None]
+    after: bool
+    region: Rect | None
+
+
 class FakeBackend(DesktopBackend):
     name = "fake"
     supports_capture_exclusion = True
@@ -61,6 +74,18 @@ class FakeBackend(DesktopBackend):
         self.typed: list[str] = []
         self.capture_count = 0
         self.closed = False
+        self._owned: set[int] = set()  # handles that all_windows() reports but list_windows() does not
+        self._colors: dict[int, tuple[int, int, int]] = {}
+        self._capture_hooks: list[_CaptureHook] = []
+        #: The control with the keyboard focus (``focused_element``); None by default.
+        self.focused: ElementInfo | None = None
+        #: When not empty, Tab (a key press or "\t" in typed text) moves ``focused`` along this list.
+        self.focus_order: list[ElementInfo] = []
+        #: What ``clipboard_is_private`` reports for the current content; writing the clipboard clears it.
+        self.clipboard_private = False
+        #: The window that put the current clipboard content there (None: the agent or unknown).
+        self.clipboard_owner: WindowInfo | None = None
+        self.list_calls = 0  # list_windows() + all_windows() calls, for tests that count them
 
     # ------------------------------------------------------------- test API
     def draw(self) -> ImageDraw.ImageDraw:
