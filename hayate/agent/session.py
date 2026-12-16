@@ -13,9 +13,10 @@ Threads
 Billing
 -------
 The session authenticates with the Claude plan sign-in of the bundled Claude Code. With
-``plan_only`` on (the default) the controller refuses to work when anything else would
-authenticate, and stops a task as soon as Claude Code reports that usage credits beyond
-the plan are being spent.
+``plan_only`` on (the default) the controller works only when the plan sign-in is proven
+(by the sign-in check of the same connection attempt, or by what the session reports about
+itself), and stops a task as soon as Claude Code reports that usage credits beyond the plan
+are being spent.
 """
 
 from __future__ import annotations
@@ -65,7 +66,16 @@ from ..events import (
 from ..safety.guard import RunGuard, StopReason
 from ..safety.policy import Policy
 from . import prompts
-from .auth import AuthStatus, account_is_plan, auth_status, login_command, sanitize_environment, start_login
+from .auth import (
+    AuthStatus,
+    account_is_plan,
+    auth_status,
+    find_cli,
+    login_command,
+    restore_environment,
+    sanitize_environment,
+    start_login,
+)
 from .executor import ActionExecutor, DesktopWorker, Timing, UiBridge
 from .observe import ScreenObserver
 from .tools import ALLOWED_TOOLS, SERVER_NAME, ToolRuntime, build_server
@@ -91,6 +101,8 @@ RECAP_TURNS = 3
 LOGIN_POLL_INTERVAL = 2.0
 LOGIN_POLL_TIMEOUT = 600.0
 EXPIRY_WARNING_DAYS = 3.0
+SIGN_IN_RECHECK_INTERVAL = 3 * 3600.0  # s between sign-in checks while one session stays open (expiry warning)
+PROFILE_DIR_NAME = "anthropic_profiles"  # in the work folder: kept empty while "plan only" is on
 
 #: Environment for the Claude Code process: nothing but the conversation and our tools.
 SESSION_ENV = {
@@ -101,14 +113,6 @@ SESSION_ENV = {
     "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
     "CLAUDE_CODE_DISABLE_FAST_MODE": "1",  # fast mode is billed outside the plan
 }
-
-
-class NotPlanLogin(Exception):
-    """Something other than the Claude plan sign-in would authenticate the session."""
-
-    def __init__(self, source: str):
-        super().__init__(source)
-        self.source = source
 
 
 def build_options(settings: Settings, *, server: Any, prompt_path: Path, cwd: Path, stderr: Callable[[str], None], cli_path: str | None = None) -> Any:
@@ -144,16 +148,27 @@ def using_overage(info: Any) -> bool:
     return getattr(info, "status", None) == "rejected" and getattr(info, "overage_status", None) in ("allowed", "allowed_warning")
 
 
-def reset_text(resets_at: int | float | None, now: _dt.datetime | None = None) -> str:
-    if not resets_at:
+def clock_text(moment: int | float | None, now: _dt.datetime | None = None) -> str:
+    """"15:00" today, "12/18 15:00" on another day; empty for no (or an impossible) time."""
+    if not moment:
         return ""
     try:
-        when = _dt.datetime.fromtimestamp(float(resets_at))
+        when = _dt.datetime.fromtimestamp(float(moment))
     except (OverflowError, OSError, ValueError):
         return ""
     today = (now or _dt.datetime.now()).date()
-    label = f"{when:%H:%M}" if when.date() == today else f"{when.month}/{when.day} {when:%H:%M}"
-    return S.LIMIT_RESET_AT.format(time=label)
+    return f"{when:%H:%M}" if when.date() == today else f"{when.month}/{when.day} {when:%H:%M}"
+
+
+def reset_text(resets_at: int | float | None, now: _dt.datetime | None = None) -> str:
+    label = clock_text(resets_at, now)
+    return S.LIMIT_RESET_AT.format(time=label) if label else ""
+
+
+def _found(source: str) -> str:
+    """What authenticates, in words for NOT_PLAN_LOGIN / NOT_PLAN_WARNING (nothing when it has no name)."""
+    name = S.AUTH_SOURCES.get(source)
+    return S.AUTH_FOUND.format(name=name) if name else ""
 
 
 async def _user_message(text: str, jpeg: bytes) -> AsyncIterator[dict[str, Any]]:
@@ -286,7 +301,7 @@ def _retrieve(future: Any) -> None:
         return
     error = future.exception()
     if error is not None:
-        log.debug("desktop call failed after it was given up", exc_info=error)
+        log.debug("a call failed after it was given up", exc_info=error)
 
 
 class AgentController:
@@ -353,7 +368,13 @@ class AgentController:
         self._model_alias = ""
         self._model_id = ""
         self._effort = ""
-        self._plan_only = True
+        self._plan_only = True  # the mode of the latest connection attempt
+        self._env_plan_only: bool | None = None  # the mode the environment is set up for
+        self._kept_env: dict[str, str | None] = {}  # what "plan only" took out of the environment
+        self._profile_dir = self._work_dir / PROFILE_DIR_NAME
+        self._last_sign_in_check = 0.0
+        self._expiry_check: asyncio.Task | None = None
+        self._expiry_warned: tuple[float, str] | None = None  # (expiry, kind) of the last warning
 
         self._turn_task: asyncio.Task | None = None
         self._turn: _Turn | None = None
@@ -582,7 +603,7 @@ class AgentController:
                 await self._apply_settings()
         elif command == "recheck":
             if self._turn_task is None and self._client is None:
-                await self._ensure_session(check_auth=True)
+                await self._ensure_session()
         elif command == "login":
             await self._begin_login()
 
@@ -593,12 +614,7 @@ class AgentController:
         # every connect first starts Claude Code once more just to print its version.
         os.environ.setdefault("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
         settings = self.store.get()
-        self._plan_only = settings.plan_only
-        if settings.plan_only:
-            removed = sanitize_environment()
-            if removed:
-                log.warning("removed from the environment: %s", ", ".join(removed))
-                self._emit(Notice("warn", S.API_KEY_REMOVED.format(names="、".join(removed))))
+        self._follow_plan_only(settings.plan_only)  # before anything starts Claude Code
         hide_child_consoles()
         try:
             self._work_dir.mkdir(parents=True, exist_ok=True)
@@ -609,8 +625,28 @@ class AgentController:
             self._set_phase(Phase.ERROR, S.DESKTOP_INIT_FAILED.format(message=e))
             self._started = True
             return
-        await self._ensure_session(check_auth=True)
+        await self._ensure_session()
         self._started = True
+
+    def _follow_plan_only(self, plan_only: bool) -> None:
+        """Set this process's environment (and so Claude Code's) up for the mode.
+
+        With "plan only", what would make Claude Code authenticate with anything but the plan
+        sign-in is taken out, and kept to be put back once the mode is switched off.
+        """
+        if plan_only == self._env_plan_only:
+            return
+        self._env_plan_only = plan_only
+        self._warned.discard("not_plan")  # said again after each switch
+        if plan_only:
+            removed = sanitize_environment(kept=self._kept_env, profile_dir=self._profile_dir)
+            if removed:
+                log.warning("removed from the environment: %s", ", ".join(removed))
+                self._emit(Notice("warn", S.API_KEY_REMOVED.format(names="、".join(removed))))
+            return
+        restored = restore_environment(self._kept_env)
+        if restored:
+            log.info("given back to the environment: %s", ", ".join(restored))
 
     def _create_desktop(self, settings: Settings) -> None:
         """Runs on the desktop worker thread, which owns the backend from here on."""
@@ -639,63 +675,91 @@ class AgentController:
         self._observer.configure(quality=settings.image_quality, target_monitor=settings.target_monitor)
 
     # ============================================================== session
-    async def _ensure_session(self, *, check_auth: bool) -> bool:
-        """Connect to Claude Code if needed. Sets NEEDS_LOGIN / ERROR and returns False on failure."""
+    async def _ensure_session(self) -> bool:
+        """Connect to Claude Code if needed. Sets NEEDS_LOGIN / ERROR and returns False on failure.
+
+        Every connection asks Claude Code how it is signed in, alongside starting the session
+        (so it adds no waiting): both answers are in before the session is used, and a
+        session the answers do not allow is closed unused.
+        """
         if self._client is not None:
             return True
+        settings = self.store.get()
+        self._plan_only = settings.plan_only
+        self._follow_plan_only(settings.plan_only)  # before the check: both see the same environment
         if self._executor is None:
             return False
-        settings = self.store.get()
-        if settings.plan_only and not self._plan_only:
-            sanitize_environment()  # "plan only" was switched on while running
-        self._plan_only = settings.plan_only
 
-        cli_path = self._auth.cli_path if self._auth is not None else None
-        if check_auth or self._auth is None:
+        cli_path = self._auth.cli_path if self._auth is not None and self._auth.cli_found else find_cli()
+        started = time.monotonic()
+        opening = self._spawn(self._open_client(settings, cli_path))
+        opening.add_done_callback(_retrieve)
+        try:
             status = await _in_thread(self._auth_check)
-            self._auth = status
-            cli_path = status.cli_path
-            if not status.cli_found:
-                self._set_phase(Phase.ERROR, S.CLI_NOT_FOUND)
-                return False
-            if not status.logged_in and not status.error:
-                self._set_phase(Phase.NEEDS_LOGIN, S.NEED_LOGIN)
-                return False
-            if status.logged_in and settings.plan_only and not status.plan_login:
-                self._set_phase(Phase.ERROR, S.NOT_PLAN_LOGIN.format(source=status.source))
-                return False
-            days = status.days_left()
-            if days is not None and days < EXPIRY_WARNING_DAYS and "expiry" not in self._warned:
-                self._warned.add("expiry")
-                self._emit(Notice("warn", S.LOGIN_EXPIRING.format(days=max(0, int(days)))))
+        except BaseException:
+            self._discard(opening)
+            raise
+        self._auth = status
+        self._last_sign_in_check = time.monotonic()
+        refusal = self._refusal(status)
+        if refusal is not None:
+            self._set_phase(*refusal)
+            self._discard(opening)
+            return False
+        self._warn_expiry(status)
 
         try:
-            await self._connect(settings, cli_path)
-        except NotPlanLogin as e:
-            self._set_phase(Phase.ERROR, S.NOT_PLAN_LOGIN.format(source=e.source))
-            return False
+            client, info = await opening
         except Exception as e:
-            log.exception("could not start the Claude session")
-            name = type(e).__name__
-            if name == "CLINotFoundError":
+            log.error("could not start the Claude session", exc_info=e)
+            if type(e).__name__ == "CLINotFoundError":
                 self._set_phase(Phase.ERROR, S.CLI_NOT_FOUND)
             else:
                 self._set_phase(Phase.ERROR, S.CONNECT_FAILED.format(message=_brief(e)))
             return False
 
+        # What the session reports about itself; when it says nothing either way, the
+        # sign-in check of this same attempt has to have proven the plan.
+        is_plan, named = account_is_plan(info.get("account"), proven=status.plan_login)
+        is_plan = is_plan and not status.denies_plan
+        if not is_plan:
+            source = named or (status.source if status.logged_in else "")
+            log.warning("the session does not prove the plan sign-in (%s)", source or "nothing named")
+            if self.store.get().plan_only:
+                await self._close_client(client)
+                self._set_phase(Phase.ERROR, S.NOT_PLAN_LOGIN.format(found=_found(source)))
+                return False
+            self._warn_not_plan(source)
+        else:
+            self._warned.discard("not_plan")
+        self._adopt(client, info, settings, is_plan=is_plan, plan_name=named if is_plan else "")
+        log.info(
+            "session ready in %.2fs (model=%s plan=%s cli=%s)",
+            time.monotonic() - started, self._model_id or self._model_alias, is_plan, self._cli_version,
+        )
         self._emit(SessionReady(self._model_id or self._model_alias, self._plan_login, self._cli_version, self._plan_name))
         if self.phase in (Phase.STARTING, Phase.NEEDS_LOGIN, Phase.ERROR):
             self._set_phase(Phase.IDLE)
         return True
 
-    async def _connect(self, settings: Settings, cli_path: str | None) -> None:
+    def _refusal(self, status: AuthStatus) -> tuple[Phase, str] | None:
+        """Why the sign-in check alone rules this connection out (None: the session decides)."""
+        if not status.cli_found:
+            return Phase.ERROR, S.CLI_NOT_FOUND
+        if not status.logged_in and not status.error:
+            return Phase.NEEDS_LOGIN, S.NEED_LOGIN
+        if self.store.get().plan_only and status.denies_plan:
+            return Phase.ERROR, S.NOT_PLAN_LOGIN.format(found=_found(status.source))
+        return None
+
+    async def _open_client(self, settings: Settings, cli_path: str | None) -> tuple[Any, dict[str, Any]]:
+        """Start a Claude Code session; returns it with its server info."""
         assert self._runtime is not None
         options = build_options(
             settings, server=build_server(self._runtime), prompt_path=self._prompt_path, cwd=self._work_dir,
             stderr=self._on_cli_stderr, cli_path=cli_path,
         )
         client = self._client_factory(options)
-        started = time.monotonic()
         try:
             async with asyncio.timeout(CONNECT_TIMEOUT):
                 await client.connect()
@@ -703,26 +767,58 @@ class AgentController:
         except BaseException:
             await self._close_client(client)
             raise
-        account = info.get("account") if isinstance(info, dict) else None
-        # When the session says nothing either way, the sign-in check has to have proven the plan.
-        is_plan, source = account_is_plan(account, proven=self._auth is not None and self._auth.plan_login)
-        if settings.plan_only and not is_plan:
-            await self._close_client(client)
-            raise NotPlanLogin(source)
-        if not is_plan:
-            self._emit(Notice("warn", S.NOT_PLAN_LOGIN.format(source=source)))
+        return client, info if isinstance(info, dict) else {}
 
+    def _discard(self, opening: asyncio.Task) -> None:
+        """Drop a session that was being started for a refused connection, without waiting for it."""
+        if not opening.done():
+            opening.cancel()  # _open_client closes what it has started (in the background)
+        elif not opening.cancelled() and opening.exception() is None:
+            self._begin_close(opening.result()[0])
+
+    def _adopt(self, client: Any, info: dict[str, Any], settings: Settings, *, is_plan: bool, plan_name: str) -> None:
+        assert self._runtime is not None
         self._client = client
-        self._plan_login = is_plan and (self._auth is None or bool(self._auth.error) or self._auth.plan_login)
-        self._plan_name = source if is_plan else ""
-        self._cli_version = str(info.get("claude_code_version") or "") if isinstance(info, dict) else ""
+        self._plan_login = is_plan
+        self._plan_name = plan_name
+        self._cli_version = str(info.get("claude_code_version") or "")
         self._model_alias = settings.model
         self._effort = settings.effort
         self._model_id = _resolve_model(info, settings.model)
         self._conversation_turns = 0
         self._needs_reconnect = False
         self._runtime.new_conversation()
-        log.info("session ready in %.2fs (model=%s plan=%s cli=%s)", time.monotonic() - started, self._model_id or self._model_alias, is_plan, self._cli_version)
+
+    def _warn_not_plan(self, source: str) -> None:
+        """Without "plan only": say once (until the plan is proven again) that the plan may not pay."""
+        if "not_plan" in self._warned:
+            return
+        self._warned.add("not_plan")
+        self._emit(Notice("warn", S.NOT_PLAN_WARNING.format(found=_found(source))))
+
+    def _warn_expiry(self, status: AuthStatus) -> None:
+        """Warn before the stored sign-in runs out: once per expiry date and stage."""
+        days = status.days_left()
+        if days is None or days >= EXPIRY_WARNING_DAYS or status.expires_at is None:
+            return
+        kind = "expired" if days < 0 else "soon" if days < 1 else "days"
+        if self._expiry_warned == (status.expires_at, kind):
+            return
+        self._expiry_warned = (status.expires_at, kind)
+        if kind == "expired":
+            text = S.LOGIN_EXPIRED
+        elif kind == "soon":
+            text = S.LOGIN_EXPIRING_SOON
+        else:
+            text = S.LOGIN_EXPIRING.format(days=int(days))
+        self._emit(Notice("warn", text))
+
+    async def _recheck_sign_in(self) -> None:
+        """The periodic check while one session stays open: only for the expiry warning."""
+        self._last_sign_in_check = time.monotonic()
+        status = await _in_thread(self._auth_check)
+        if status.logged_in and not status.error:
+            self._warn_expiry(status)
 
     async def _close_client(self, client: Any) -> None:
         """Close a session, waiting DISCONNECT_TIMEOUT at most (not at all while shutting down).
@@ -731,11 +827,15 @@ class AgentController:
         to exit, then terminates and finally kills it, and cutting that short would leave the
         process running until Hayate quits. Teardown waits for (or cancels) what is left.
         """
+        closing = self._begin_close(client)
+        if not self._closing:
+            await asyncio.wait({closing}, timeout=DISCONNECT_TIMEOUT)
+
+    def _begin_close(self, client: Any) -> asyncio.Task:
         closing = asyncio.ensure_future(self._disconnect(client))
         self._closings.add(closing)
         closing.add_done_callback(self._closings.discard)
-        if not self._closing:
-            await asyncio.wait({closing}, timeout=DISCONNECT_TIMEOUT)
+        return closing
 
     @staticmethod
     async def _disconnect(client: Any) -> None:
@@ -744,7 +844,7 @@ class AgentController:
         except Exception:
             log.debug("disconnect failed", exc_info=True)
 
-    async def _reconnect(self, *, recap: bool, check_auth: bool = False) -> bool:
+    async def _reconnect(self, *, recap: bool) -> bool:
         """Start a fresh conversation (new Claude Code process). Must run on the main task."""
         client, self._client = self._client, None
         if client is not None:
@@ -752,16 +852,20 @@ class AgentController:
         if self._executor is not None:
             self._on_worker(self._executor.forget_screen)  # before the next request's first look
         self._recap_pending = recap and bool(self._history)
-        return await self._ensure_session(check_auth=check_auth)
+        return await self._ensure_session()
 
-    async def _apply_settings(self) -> None:
+    async def _apply_settings(self, *, connect: bool = True) -> None:
         settings = self.store.get()
         if self._executor is not None:
             self._on_worker(self._configure_desktop, settings)  # before the next request's first action
+        self._follow_plan_only(settings.plan_only)  # also without a session: the next check needs it
+        switched = settings.plan_only != self._plan_only
         if self._client is None:
+            if switched and connect and self.phase in (Phase.NEEDS_LOGIN, Phase.ERROR):
+                await self._ensure_session()  # what refused the last attempt may allow this one
             return
-        if settings.plan_only != self._plan_only or settings.effort != self._effort:
-            await self._reconnect(recap=True, check_auth=settings.plan_only)
+        if switched or settings.effort != self._effort:
+            await self._reconnect(recap=True)
             return
         if settings.model != self._model_alias:
             try:
@@ -779,7 +883,12 @@ class AgentController:
             return
         if self._conversation_stale():
             self._history.clear()
-            await self._reconnect(recap=False)
+            await self._reconnect(recap=False)  # with a sign-in check of its own
+            return
+        if time.monotonic() - self._last_sign_in_check >= SIGN_IN_RECHECK_INTERVAL and (
+            self._expiry_check is None or self._expiry_check.done()
+        ):
+            self._expiry_check = self._spawn(self._recheck_sign_in())
 
     def _conversation_stale(self) -> bool:
         if self._conversation_turns == 0:
@@ -799,13 +908,14 @@ class AgentController:
             self._login_poll = self._spawn(self._poll_login())
 
     async def _poll_login(self) -> None:
+        """Connect once the sign-in has completed: one the current mode accepts, not just any."""
         deadline = time.monotonic() + LOGIN_POLL_TIMEOUT
         while time.monotonic() < deadline and not self._closing:
             await asyncio.sleep(LOGIN_POLL_INTERVAL)
             if self._client is not None:
                 return
             status = await _in_thread(self._auth_check)
-            if status.logged_in:
+            if status.logged_in and (status.plan_login or not self.store.get().plan_only):
                 self._post("recheck")
                 return
 
@@ -914,7 +1024,7 @@ class AgentController:
             if self._client is not None and self._conversation_stale():
                 self._history.clear()
                 await self._reconnect(recap=False)
-        if self._queued is not None and self._client is None and not await self._ensure_session(check_auth=True):
+        if self._queued is not None and self._client is None and not await self._ensure_session():
             self._drop_pending(self._phase_detail or S.NOT_READY)
         request = self._queued
         if request is None or self._turn_task is not None:
@@ -961,7 +1071,7 @@ class AgentController:
                 self._history.clear()
             if self._settings_dirty:
                 self._settings_dirty = False
-                await self._apply_settings()  # without a session this only reconfigures the desktop side
+                await self._apply_settings(connect=False)  # the desktop side and the environment only
             self._drop_pending(detail)
             self._set_phase(phase, detail)
             self._settle()
@@ -1227,9 +1337,13 @@ class AgentController:
         if source not in (None, "", "none"):
             log.warning("session authenticates with %s", source)
             if settings.plan_only:
-                turn.forced = ("error", S.NOT_PLAN_LOGIN.format(source=source))
+                turn.forced = ("error", S.NOT_PLAN_LOGIN.format(found=_found(str(source))))
                 self._needs_reconnect = True
                 self._stop_turn(turn)
+            elif self._plan_login:
+                self._plan_login, self._plan_name = False, ""
+                self._emit(SessionReady(self._model_id or self._model_alias, False, self._cli_version, ""))
+                self._warn_not_plan(str(source))
         extra = [name for name in (data.get("tools") or []) if name not in ALLOWED_TOOLS]
         if extra:
             log.warning("unexpected tools in the session: %s", ", ".join(map(str, extra[:20])))
@@ -1465,6 +1579,8 @@ class AgentController:
             await asyncio.wait(closings, timeout=_left(deadline))
             for task in closings:
                 task.cancel()
+        restore_environment(self._kept_env)  # the process as it was before "plan only"
+        self._env_plan_only = None
 
 
 def _default_backend() -> DesktopBackend:

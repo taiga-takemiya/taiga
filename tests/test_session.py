@@ -150,8 +150,8 @@ class FakeClient:
 
 class Rig:
     def __init__(self, tmp_path, monkeypatch, *, auth=PLAN_AUTH, tick=0.05, **settings):
-        self.sanitized = []
-        monkeypatch.setattr(session_module, "sanitize_environment", lambda environ=None: self.sanitized.append(1) or list(self.removed))
+        self.sanitized = []  # the keyword arguments of every call
+        monkeypatch.setattr(session_module, "sanitize_environment", lambda environ=None, **kw: self.sanitized.append(kw) or list(self.removed))
         self.removed = []
         self.fb = FakeBackend(1000, 800)
         self.fb.add_window("メモ帳", Rect(0, 0, 900, 700), "notepad.exe")
@@ -259,9 +259,14 @@ def test_removed_api_key_variables_are_reported(make_rig):
     assert notice.level == "warn"
 
 
+def _unused(rig):
+    """No session was taken into use: any Claude Code started alongside the sign-in check was closed unused."""
+    return rig.log.of(SessionReady) == [] and all(c.sent == [] and not c.connected for c in rig.hub.clients)
+
+
 def test_not_signed_in_then_signed_in(make_rig):
     rig = make_rig(auth=AuthStatus("/fake/claude", logged_in=False)).start(Phase.NEEDS_LOGIN)
-    assert rig.hub.clients == []
+    rig.wait(lambda: _unused(rig), what="nothing in use")
     rig.controller.submit("こんにちは")  # must not run, and must not be kept for later
     rig.wait(lambda: [n for n in rig.log.of(Notice) if n.level == "error"], what="error notice")
     assert rig.log.of(TaskStarted) == []
@@ -269,7 +274,7 @@ def test_not_signed_in_then_signed_in(make_rig):
     rig.controller.recheck_login()
     rig.idle()
     time.sleep(0.1)
-    assert rig.log.of(TaskStarted) == [] and len(rig.hub.clients) == 1
+    assert rig.log.of(TaskStarted) == [] and [c.connected for c in rig.hub.clients].count(True) == 1
 
 
 def test_cli_missing_is_an_error(make_rig):
@@ -280,16 +285,17 @@ def test_cli_missing_is_an_error(make_rig):
 def test_api_key_login_is_refused_when_plan_only(make_rig):
     auth = AuthStatus("/fake/claude", logged_in=True, method="api_key", provider="firstParty", api_key_source="ANTHROPIC_API_KEY")
     rig = make_rig(auth=auth).start(Phase.ERROR)
-    assert "ANTHROPIC_API_KEY" in rig.log.of(PhaseChanged)[-1].detail
-    assert rig.hub.clients == []  # Claude Code was never started
+    detail = rig.log.of(PhaseChanged)[-1].detail
+    assert detail == S.NOT_PLAN_LOGIN.format(found="（環境変数 ANTHROPIC_API_KEY の APIキー）")
+    rig.wait(lambda: _unused(rig), what="nothing in use")
 
 
 def test_session_that_reports_api_billing_is_refused_when_plan_only(make_rig):
     rig = make_rig()
     rig.hub.server_info = {**PLAN_INFO, "account": {"apiKeySource": "/login managed key", "tokenSource": "none", "apiProvider": "firstParty"}}
     rig.start(Phase.ERROR)
-    assert "/login managed key" in rig.log.of(PhaseChanged)[-1].detail
-    assert rig.hub.clients[0].disconnected and rig.log.of(SessionReady) == []
+    assert rig.log.of(PhaseChanged)[-1].detail == S.NOT_PLAN_LOGIN.format(found="（Claude Console の APIキー）")
+    assert rig.hub.clients[0].disconnected and _unused(rig)
 
 
 def test_without_plan_only_a_non_plan_session_runs_with_a_warning(make_rig):
@@ -298,8 +304,9 @@ def test_without_plan_only_a_non_plan_session_runs_with_a_warning(make_rig):
     rig.start()
     assert not rig.sanitized
     (ready,) = rig.log.of(SessionReady)
-    assert ready.plan_login is False
-    assert [n for n in rig.log.of(Notice) if n.level == "warn" and "/login managed key" in n.message]
+    assert ready.plan_login is False and ready.plan == ""
+    (warning,) = [n for n in rig.log.of(Notice) if n.level == "warn"]
+    assert warning.message == S.NOT_PLAN_WARNING.format(found="（Claude Console の APIキー）")
 
 
 def test_connect_failure_is_an_error_and_a_later_request_retries(make_rig):

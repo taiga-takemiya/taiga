@@ -61,8 +61,17 @@ OUTCOME_ERROR = "エラーで中断しました: {message}"
 
 # ---- session / account ----------------------------------------------------------
 NEED_LOGIN = "Claude にサインインしていません。サインインしてください。"
-API_KEY_REMOVED = "APIキーの環境変数（{names}）を無効にしました。プランのサインインで動作します。"
-NOT_PLAN_LOGIN = "プランのサインイン以外の認証（{source}）が使われています。API課金になる可能性があります。"
+API_KEY_REMOVED = "課金先を切り替える環境変数（{names}）は、「プラン内のみで使う」がオンの間は使いません。使う場合は設定でオフにしてください。"
+# {found} is AUTH_FOUND with the name of what was found, or empty when it has no name in AUTH_SOURCES.
+NOT_PLAN_LOGIN = (
+    "プランのサインインか確認できない認証{found}のため、接続を止めています。"
+    "設定の「サインインし直す」でプランのアカウントにサインインするか、「プラン内のみで使う」をオフにしてください。"
+)
+NOT_PLAN_WARNING = (
+    "プランのサインインか確認できない認証{found}で動作しています。API の利用料金がかかる可能性があります。"
+    "プランの利用枠だけで使うには、設定で「プラン内のみで使う」をオンにしてください。"
+)
+AUTH_FOUND = "（{name}）"
 #: What authenticates, in words: never the internal values Claude Code reports.
 AUTH_SOURCES = {
     "ANTHROPIC_API_KEY": "環境変数 ANTHROPIC_API_KEY の APIキー",
@@ -99,6 +108,8 @@ DESKTOP_INIT_FAILED = "画面操作の準備に失敗しました: {message}"
 DESKTOP_ERROR = "画面を取得できませんでした: {message}"
 DESKTOP_NOT_RESPONDING = "画面の操作が応答しません。操作先のアプリが固まっていないか確認して、もう一度お試しください。"
 LOGIN_EXPIRING = "Claude のサインインの有効期限があと{days}日ほどで切れます。設定の「サインインし直す」から更新してください。"
+LOGIN_EXPIRING_SOON = "Claude のサインインの有効期限がまもなく（1日以内に）切れます。設定の「サインインし直す」から更新してください。"
+LOGIN_EXPIRED = "Claude のサインインの有効期限が切れています。設定の「サインインし直す」からサインインし直してください。"
 LOGIN_COMMAND_HINT = "サインイン用の画面を開けませんでした。ターミナルで次のコマンドを実行してください:\n{command}"
 LOGIN_STARTED = "ブラウザーでサインインを完了してください。完了すると自動的に使えるようになります。"
 NOT_READY = "まだ準備ができていません。少し待ってからもう一度お試しください。"
