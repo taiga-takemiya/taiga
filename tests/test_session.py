@@ -464,6 +464,55 @@ def test_a_desktop_that_does_not_answer_still_fails_the_request_after_a_hold(rig
     assert 0.8 - session_module.WATCHDOG_TICK <= took < 3.0
 
 
+def test_a_hot_key_held_down_holds_the_agent_through_the_controller(rig):
+    """The app reports its hot keys going down and up; the controller holds the guard meanwhile."""
+    guard = rig.controller._guard
+    rig.controller.hold_for_user()
+    assert guard.user_hold
+    rig.controller.release_user_hold()
+    assert not guard.user_hold
+    rig.controller.release_user_hold()  # a release with nothing held changes nothing
+    assert not guard.user_hold
+
+
+def test_the_agent_clicks_only_once_the_held_hot_key_comes_up(rig):
+    """Ctrl+Alt+Space held (the panel or push-to-talk) while the agent is about to click: the click
+    waits for the key, so it never arrives as Ctrl+Alt+click."""
+    clicked = threading.Event()
+    rig.fb.add_button(Rect(600, 500, 120, 40), "Next", lambda b: clicked.set())
+
+    @rig.script
+    async def click_next(client):
+        yield tool_use()
+        await client.hub.runtime.computer({"actions": [{"action": "left_click", "coordinate": [660, 520]}]})
+        yield assistant("押しました")
+
+    rig.controller.hold_for_user()
+    rig.controller.submit("次へを押して")
+    rig.wait(lambda: rig.controller.phase == Phase.ACTING, what="acting")
+    time.sleep(0.3)
+    assert not clicked.is_set() and rig.log.of(TaskFinished) == []
+    rig.controller.release_user_hold()
+    assert rig.finished().outcome == "done" and clicked.is_set()
+
+
+def test_a_hot_key_that_went_down_before_the_desktop_existed_holds_its_guard(make_rig):
+    rig = make_rig()
+    rig.controller.hold_for_user()  # down while the controller has no desktop yet
+    rig.start()
+    assert rig.controller._guard.user_hold
+    rig.controller.release_user_hold()
+    assert not rig.controller._guard.user_hold
+
+
+def test_a_hot_key_that_came_up_before_the_desktop_existed_holds_nothing(make_rig):
+    rig = make_rig()
+    rig.controller.hold_for_user()
+    rig.controller.release_user_hold()
+    rig.start()
+    assert not rig.controller._guard.user_hold
+
+
 def test_follow_up_requests_reuse_the_conversation(rig):
     rig.script(hello)
     rig.script(hello)

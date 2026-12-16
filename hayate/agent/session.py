@@ -563,6 +563,7 @@ class AgentController:
         self._drop_after: tuple[Phase, str] | None = None  # close the session after this turn
         self._warned: set[str] = set()
         self._focus_hint: int | None = None  # the window that was in front before our panel took focus
+        self._user_holding = False  # the user holds one of our hot keys down (hold_for_user)
 
     # ================================================================ public
     @property
@@ -616,6 +617,30 @@ class AgentController:
         window first (falling back to the front-most other window).
         """
         self._focus_hint = handle
+
+    def hold_for_user(self) -> None:
+        """One of our hot keys went down: the agent's input waits until it comes up.
+
+        The summon key (also the push-to-talk key when held) is Ctrl+Alt+Space by default: a
+        click the agent makes while the user holds it arrives as Ctrl+Alt+click, and letters it
+        types as Ctrl+Alt letters (AltGr characters on many layouts). The guard holds the
+        worker's next key or button press until ``release_user_hold()``, or for
+        ``USER_HOLD_LONGEST`` seconds (hayate.safety.guard) if the release is never reported.
+        """
+        # Flag first, guard second, and the reverse in _create_desktop: whichever of the two
+        # threads comes second sees the other's write, so a key that goes down while the
+        # desktop is being created still holds the new guard.
+        self._user_holding = True
+        guard = self._guard
+        if guard is not None:
+            guard.hold_for_user()
+
+    def release_user_hold(self) -> None:
+        """The hot key held down came up: the agent's input goes on."""
+        self._user_holding = False
+        guard = self._guard
+        if guard is not None:
+            guard.release_user_hold()
 
     def new_conversation(self) -> None:
         self._post("new")
@@ -847,6 +872,8 @@ class AgentController:
         )
         guard.start()
         self._backend, self._observer, self._guard, self._executor, self._runtime = backend, observer, guard, executor, runtime
+        if self._user_holding:  # the key went down before this guard existed (see hold_for_user)
+            guard.hold_for_user()
 
     def _configure_desktop(self, settings: Settings) -> None:
         assert self._observer is not None
