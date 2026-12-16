@@ -47,6 +47,7 @@ class Ime:
     """The Japanese IME of this window, through the classic IMM interface (Windows only)."""
 
     WM_IME_CONTROL, GET_OPEN, SET_OPEN, SET_MODE = 0x0283, 0x0005, 0x0006, 0x0002
+    WM_INPUTLANGCHANGEREQUEST = 0x0050
 
     def __init__(self):
         import ctypes
@@ -62,6 +63,8 @@ class Ime:
         self.user32.GetKeyboardLayout.restype = wintypes.HANDLE
         self.user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         self.user32.SendMessageW.restype = ctypes.c_ssize_t
+        self.user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.HANDLE]  # the layout as lParam
+        self.user32.PostMessageW.restype = wintypes.BOOL
         self.imm32.ImmGetDefaultIMEWnd.argtypes = [wintypes.HWND]
         self.imm32.ImmGetDefaultIMEWnd.restype = wintypes.HWND
 
@@ -72,6 +75,8 @@ class Ime:
         layout = self.user32.LoadKeyboardLayoutW("00000411", 1)
         if layout:
             self.user32.ActivateKeyboardLayout(layout, 0)
+            if self.layout() != "0411":  # one input language for every window: ask the way a user's switch does
+                self.user32.PostMessageW(hwnd, self.WM_INPUTLANGCHANGEREQUEST, 0, layout)
         window = self.imm32.ImmGetDefaultIMEWnd(hwnd)
         if window:
             self.user32.SendMessageW(window, self.WM_IME_CONTROL, self.SET_OPEN, 1)
@@ -180,6 +185,7 @@ class Form(QWidget):
         self.state_path = state_path
         self.ime = Ime() if ime and sys.platform == "win32" else None
         self.ime_requested = ime
+        self.ime_seen_on = False  # set by the first snapshot that shows the Japanese IME on
         self.composing = Composing(self.changed)
         self.setWindowTitle(TITLE)
         self.seq = 0
@@ -314,6 +320,11 @@ class Form(QWidget):
                 geometry[button.objectName()] = self.rect_of(button)
         focus = QApplication.focusWidget()
         active = QApplication.activeWindow()
+        ime = None
+        if self.ime is not None:
+            ime = {"layout": self.ime.layout(), "open": self.ime.is_open(int(self.winId()))}
+            if ime["layout"] == "0411" and ime["open"]:
+                self.ime_seen_on = True
         return {
             "pid": os.getpid(), "title": TITLE, "ratio": ratio,
             "active": active is not None, "focus": focus.objectName() if focus is not None else "",
@@ -324,14 +335,24 @@ class Form(QWidget):
             "scroll": self.rows.verticalScrollBar().value(),
             "events": list(self.pad.events), "keys": list(self.pad.keys),
             "composing": self.composing.text,
-            "ime": {"layout": self.ime.layout(), "open": self.ime.is_open(int(self.winId()))} if self.ime else None,
+            "ime": ime,
             "geometry": geometry,
         }
 
-    def switch_ime_on(self) -> None:
-        if self.ime is not None:
-            self.ime.switch_on(int(self.winId()))
-            self.changed()
+    def switch_ime_on(self, tries_left: int = 40) -> None:
+        """Switches the IME on, asking again every 0.25 s until a snapshot has shown it on once.
+
+        The switch can be lost while the window is not yet in front, or while Windows is still
+        setting up a language that was just added. A test only goes on after reading a state that
+        shows the IME on, and that snapshot stops the asking first, so a test that switches the
+        IME off itself is never undone here.
+        """
+        if self.ime is None or self.ime_seen_on:
+            return
+        self.ime.switch_on(int(self.winId()))
+        self.changed()
+        if tries_left > 1:
+            QTimer.singleShot(250, lambda: self.switch_ime_on(tries_left - 1))
 
     def changed(self, *_):
         QTimer.singleShot(0, self.dump)

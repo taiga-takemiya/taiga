@@ -116,7 +116,7 @@ def ime_problem(tmp_path_factory):
     probe = Target(tmp_path_factory.mktemp("ime-probe"), ime=True)
     try:
         try:
-            state = probe.wait(lambda s: s["ime"] is not None and s["ime"]["open"], what="the IME to switch on", timeout=6)
+            state = probe.wait(lambda s: s["ime"] is not None and s["ime"]["open"], what="the IME to switch on", timeout=12)  # the window asks again for 10 s
         except AssertionError:
             state = probe.state()
         note(f"ime: the practice window reports {state['ime']}")
@@ -149,7 +149,7 @@ def target(tmp_path, ime_problem):
         pytest.skip(ime_problem)
     t = Target(tmp_path, ime=True)
     try:
-        t.wait(lambda s: s["ime"] is not None and s["ime"]["open"], what="the IME to switch on", timeout=6)
+        t.wait(lambda s: s["ime"] is not None and s["ime"]["open"], what="the IME to switch on", timeout=12)  # the window asks again for 10 s
     except AssertionError:
         t.close()
         raise
