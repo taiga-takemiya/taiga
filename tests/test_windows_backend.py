@@ -12,6 +12,7 @@ event loop turning: a widget only receives input while events are processed.
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterator
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QMimeData, QPoint, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
@@ -115,6 +116,12 @@ def screen_rect(widget: QWidget) -> Rect:
 def near(point: tuple[int, int], wanted: tuple[int, int], slack: int = 1) -> bool:
     """Equal up to the rounding between Qt's scaled coordinates and physical pixels."""
     return abs(point[0] - wanted[0]) <= slack and abs(point[1] - wanted[1]) <= slack
+
+
+def note(text: str) -> None:
+    """Record a fact about this desktop for whoever reads the run (CI shows these with the results)."""
+    with Path(os.environ.get("HAYATE_DESKTOP_NOTES", "desktop-notes.txt")).open("a", encoding="utf-8") as notes:
+        notes.write(text.rstrip() + "\n")
 
 
 class Recorder(QWidget):
@@ -295,15 +302,15 @@ def make_window(app: QApplication, backend: Any, worker: Worker) -> Iterator[Cal
 
 @pytest.fixture
 def keep_clipboard(backend: Any, worker: Worker) -> Iterator[None]:
-    """Put back the text that was on the clipboard: on a PC its owner may still want it."""
+    """Put back what was on the clipboard, pictures included: on a PC its owner may still want it."""
     try:
-        before = worker.call(backend.get_clipboard_text)
+        before = worker.call(backend.save_clipboard)
     except BackendError:
         before = None
     yield
     if before is not None:
         try:
-            worker.call(backend.set_clipboard_text, before)
+            worker.call(backend.restore_clipboard, before)
         except BackendError:
             pass
 
@@ -396,12 +403,23 @@ def test_the_pointer_lands_exactly_where_it_is_sent(backend, worker):
 
 def test_moving_the_pointer_is_real_mouse_input(backend, worker, make_window):
     recorder = Recorder()
-    make_window(recorder)
+    window = make_window(recorder)
     area = screen_rect(recorder)
+    # The pointer starts below the window, wherever an earlier check left it: a window that
+    # appears under a resting pointer is told so without any input.
+    outside = (area.left + 12, screen_rect(window).bottom + 30)
+    worker.call(backend.move, *outside)
+    wait_until(lambda: worker.call(backend.cursor_pos) == outside, "the pointer to wait below the window")
+    pump(0.1)
+    recorder.events.clear()
     arrival = (area.left + 12, area.top + 12)
     worker.call(backend.move, *arrival)
     # Qt on Windows reports the move that brings the pointer into its window as "entered" only.
-    wait_until(lambda: any(near(event[2], arrival) for event in recorder.of("enter", "move")), "the pointer to arrive in the window")
+    wait_until(
+        lambda: any(near(event[2], arrival) for event in recorder.of("enter", "move")),
+        "the pointer to arrive in the window",
+        got=lambda: recorder.of("enter", "move")[-3:],
+    )
     for point in (area.center, (area.right - 12, area.bottom - 12)):
         worker.call(backend.move, *point)
         wait_until(
@@ -478,13 +496,22 @@ def test_text_is_typed_exactly_as_given(backend, worker, make_window, text, show
     wait_until(lambda: edit.toPlainText() == shown, "the typed text to arrive", timeout=10, got=edit.toPlainText)
 
 
-def test_characters_outside_the_basic_plane_are_typed_whole(backend, worker, make_window):
-    text = "😀👍 𠮷野家"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "😀👍 𠮷野家",  # arrived as "😀👍𠮷 野家" before the backend waited for the keys in front
+        "a😀b👍c 𠮷x😀",
+        "家族👨‍👩‍👧 旗🇯🇵 心❤️ 終わり",  # joined emoji, a flag, a variation selector
+        "x" * 150 + "😀 tail\n𩸽",  # right after a full SendInput call, and after Enter
+    ],
+    ids=["after-a-space", "between-letters", "sequences", "after-a-full-batch"],
+)
+def test_characters_outside_the_basic_plane_arrive_whole_and_in_order(backend, worker, make_window, text):
     edit = QPlainTextEdit()
     make_window(edit)
     give_focus(edit)
     worker.call(backend.type_text, text)
-    wait_until(lambda: edit.toPlainText() == text, "the emoji to arrive", timeout=10, got=edit.toPlainText)
+    wait_until(lambda: edit.toPlainText() == text, "the text with emoji to arrive", timeout=10, got=edit.toPlainText)
 
 
 def test_shortcuts_select_and_copy(backend, worker, make_window, keep_clipboard):
@@ -543,6 +570,66 @@ def test_harmless_named_keys_arrive_as_the_right_keys(backend, worker, make_wind
         wait_until(lambda: recorder.of("key") == [("key", qt_key, False)], f"the {name} key", got=lambda: recorder.of("key"))
 
 
+class Imm:
+    """The open status of an input method, through the classic IMM interface, from the thread that owns it."""
+
+    WM_IME_CONTROL, IMC_GETOPENSTATUS, IMC_SETOPENSTATUS = 0x0283, 0x0005, 0x0006
+
+    def __init__(self) -> None:
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+        self.user32.LoadKeyboardLayoutW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint)
+        self.user32.LoadKeyboardLayoutW.restype = ctypes.c_void_p
+        self.user32.ActivateKeyboardLayout.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+        self.user32.ActivateKeyboardLayout.restype = ctypes.c_void_p
+        self.user32.GetKeyboardLayout.argtypes = (ctypes.c_uint32,)
+        self.user32.GetKeyboardLayout.restype = ctypes.c_void_p
+        self.user32.SendMessageW.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+        self.user32.SendMessageW.restype = ctypes.c_ssize_t
+        self.imm32.ImmGetDefaultIMEWnd.argtypes = (ctypes.c_void_p,)
+        self.imm32.ImmGetDefaultIMEWnd.restype = ctypes.c_void_p
+
+    def is_open(self, ime: int) -> bool:
+        return bool(self.user32.SendMessageW(ime, self.WM_IME_CONTROL, self.IMC_GETOPENSTATUS, 0))
+
+    def set_open(self, ime: int, on: bool) -> None:
+        self.user32.SendMessageW(ime, self.WM_IME_CONTROL, self.IMC_SETOPENSTATUS, int(on))
+
+
+def test_an_input_method_that_is_on_is_off_while_the_assistant_types_and_on_again_afterwards(backend, worker, make_window):
+    field = QLineEdit()
+    window = make_window(field)
+    give_focus(field)
+    imm = Imm()
+    previous = imm.user32.GetKeyboardLayout(0)
+    japanese = imm.user32.LoadKeyboardLayoutW("00000411", 1)  # KLF_ACTIVATE: for this thread, which owns the window
+    ime = imm.imm32.ImmGetDefaultIMEWnd(int(window.winId())) if japanese else None
+    if not ime:
+        imm.user32.ActivateKeyboardLayout(previous, 0)
+        pytest.skip("no Japanese keyboard layout or input method window on this machine")
+    was_open = imm.is_open(ime)
+    try:
+        imm.set_open(ime, False)
+        could_close = not imm.is_open(ime)
+        imm.set_open(ime, True)
+        if not (could_close and imm.is_open(ime)):
+            pytest.skip("the input method here does not keep an open status")
+        worker.call(backend.prepare_input)
+        assert not imm.is_open(ime), "prepare_input left the input method on"
+        worker.call(backend.type_text, "abc")
+        wait_until(lambda: field.text() == "abc", "the typed text to arrive", got=field.text)
+        with pytest.raises(BackendError):
+            worker.call(backend.key_down, "nosuchkey")  # the request ends with an error
+        assert not imm.is_open(ime)  # off until the request is over
+        worker.call(backend.restore_input)  # what the app does when a request ends, however it ends
+        assert imm.is_open(ime), "restore_input did not switch the input method on again"
+        worker.call(backend.restore_input)
+        assert imm.is_open(ime)
+    finally:
+        imm.set_open(ime, was_open)
+        imm.user32.ActivateKeyboardLayout(previous, 0)
+
+
 # -------------------------------------------------------------------------- user input
 def test_poll_user_input_from_a_second_thread(backend, worker, make_window):
     recorder = Recorder()
@@ -581,6 +668,35 @@ def test_clipboard_text_is_marked_as_not_for_history_or_cloud(backend, worker, k
     for name in PRIVACY_FORMATS:
         assert user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(name)), name
     assert user32.IsClipboardFormatAvailable(win32.CF_UNICODETEXT)
+
+
+def test_a_picture_on_the_clipboard_survives_a_paste_of_the_assistants_text(backend, worker, app, keep_clipboard):
+    colour = QColor(200, 30, 90)
+    picture = QImage(64, 48, QImage.Format.Format_RGB32)
+    picture.fill(colour)
+    copied = QMimeData()
+    copied.setImageData(picture)
+    copied.setHtml("<b>太字</b>の説明")
+    copied.setText("絵の説明")
+    app.clipboard().setMimeData(copied)
+    wait_until(lambda: worker.call(backend.get_clipboard_text) == "絵の説明", "Qt's picture and text on the clipboard")
+
+    saved = worker.call(backend.save_clipboard)
+    assert saved is not None and "説明" not in repr(saved)
+    worker.call(backend.set_clipboard_text, "the assistant's text, pasted")
+    wait_until(lambda: app.clipboard().image().isNull(), "the text to take the picture's place")
+    worker.call(backend.restore_clipboard, saved)
+
+    def picture_back() -> bool:
+        image = app.clipboard().image()
+        return not image.isNull() and image.size() == picture.size() and image.pixelColor(10, 10) == colour
+
+    wait_until(picture_back, "the picture to come back", got=lambda: app.clipboard().image().size())
+    assert worker.call(backend.get_clipboard_text) == "絵の説明"
+    assert "太字" in app.clipboard().mimeData().html()
+    user32 = win32.user32()
+    for name in PRIVACY_FORMATS:  # put back, it must not show up in the clipboard history a second time
+        assert user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(name)), name
 
 
 # ----------------------------------------------------------------------------- windows
@@ -700,6 +816,66 @@ def test_ui_automation_reads_a_field_but_never_a_password(backend, worker, make_
     if focused is None:
         pytest.skip("UI Automation did not report the focused control")
     assert (focused.role, focused.name) == ("Edit", "宛先")
+
+
+BROWSERS = {"chrome": r"Google\Chrome\Application\chrome.exe", "edge": r"Microsoft\Edge\Application\msedge.exe"}
+BUTTON_PAGE = (
+    '<!doctype html><html lang="ja" translate="no"><head><meta charset="utf-8"><meta name="google" content="notranslate">'
+    "<title>{title}</title><style>html, body {{ margin: 0; height: 100%; }} "
+    "button {{ position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; font-size: 40px; }}</style></head>"
+    "<body><button>送信する</button></body></html>"
+)
+
+
+@pytest.mark.parametrize("browser", sorted(BROWSERS))
+def test_the_first_look_at_a_freshly_opened_browser_page_finds_its_button(backend, worker, tmp_path, caplog, browser):
+    """Chromium builds its accessibility tree only once asked; the first look-up must find the button all the same.
+
+    Before a click the app looks up the control under the pointer, and asks before pressing
+    a button called 送信する. A browser that has only just opened is the hard case.
+    """
+    if worker.call(backend._uia_client) is None:
+        pytest.skip("UI Automation is unavailable on this machine")
+    installed = [os.path.join(base, BROWSERS[browser]) for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")) if base]
+    executable = next((path for path in installed if os.path.exists(path)), None)
+    if executable is None:
+        pytest.skip(f"{browser} is not installed")
+    title = f"hayate-uia-{uuid.uuid4().hex[:8]}"
+    page = tmp_path / "page.html"
+    page.write_text(BUTTON_PAGE.format(title=title), encoding="utf-8")
+    process = subprocess.Popen([
+        executable, f"--user-data-dir={tmp_path / 'profile'}", "--no-first-run", "--no-default-browser-check",
+        "--disable-search-engine-choice-screen", "--disable-features=Translate,TranslateUI,PrivacySandboxSettings4,msEdgeWelcomePage",
+        "--hide-crash-restore-bubble", "--new-window", "--window-position=80,60", "--window-size=820,620", page.as_uri(),
+    ])  # fmt: skip
+    try:
+
+        def shown() -> WindowInfo | None:
+            return next((window for window in worker.call(backend.list_windows) if window.title.startswith(title)), None)
+
+        window = wait_until(shown, f"{browser} to show the page", timeout=60)
+        worker.call(backend.focus_window, window.handle)
+        window = shown() or window
+        spot = (window.rect.left + window.rect.width * 2 // 5, window.rect.top + window.rect.height * 7 // 10)
+        caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
+        started = time.monotonic()
+        element = worker.call(backend.element_at, *spot)
+        took = time.monotonic() - started
+        story = "; ".join(record.getMessage() for record in caplog.records if record.name == "hayate.desktop.win_uia")
+        found = (element.role, element.name) if element else None
+        note(f"{browser}: the first look-up at a page that just opened found {found} in {took:.2f} s ({story or 'no second look'})")
+        if found != ("Button", "送信する"):
+            later = None
+            deadline = time.monotonic() + 15
+            while later is None and time.monotonic() < deadline:
+                pump(0.25)
+                again = worker.call(backend.element_at, *spot)
+                if again is not None and (again.role, again.name) == ("Button", "送信する"):
+                    later = time.monotonic() - started
+            note(f"{browser}: asked again and again, the button was found after {later if later is None else round(later, 2)} s")
+            pytest.fail(f"{browser}: the first look-up found {found}; asked again, the button was there after {later} s")
+    finally:
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
 
 
 # -------------------------------------------------------------------------- privileges

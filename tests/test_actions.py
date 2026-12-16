@@ -194,11 +194,146 @@ def test_batch_shapes():
     assert [a.kind for a in parse_actions([{"action": "screenshot"}, {"action": "wait"}])] == ["screenshot", "wait"]
     assert parse_actions({"action": "screenshot"})[0].kind == "screenshot"
     assert parse_actions('[{"action": "screenshot"}]')[0].kind == "screenshot"
-    for bad in ([], None, "nope", 5):
-        with pytest.raises(ActionError):
-            parse_actions(bad)
-    with pytest.raises(ActionError):
-        parse_actions([{"action": "screenshot"}] * (MAX_ACTIONS + 1))
+    for bad in ("nope", 5):
+        assert refused(bad) == "`actions` must be a list of action objects"
+    assert refused(None).startswith('`actions` is missing: send the actions as a list, e.g. {"actions": [')
+    assert refused([]) == "`actions` is empty: send at least one action"
+    too_many = MAX_ACTIONS + 1
+    assert refused([{"action": "screenshot"}] * too_many) == (
+        f"too many actions in one call ({too_many}); send at most {MAX_ACTIONS}"
+    )
+
+
+# ---- left_mouse_down / left_mouse_up -----------------------------------------------------
+def test_a_press_and_its_release_in_one_call_are_accepted():
+    drag = [{"action": "mouse_move", "coordinate": [10, 10]}, {"action": "left_mouse_down"},
+            {"action": "mouse_move", "coordinate": [50, 50]}, {"action": "wait", "duration": 0.5},
+            {"action": "left_mouse_up"}]
+    assert [a.kind for a in parse_actions(drag + drag)] == [a["action"] for a in drag + drag]
+
+
+def test_a_press_without_its_release_in_the_same_call_runs_nothing():
+    """The button is let go when a call ends, so the press would act as a click."""
+    message = refused([{"action": "mouse_move", "coordinate": [10, 10]}, {"action": "left_mouse_down"},
+                       {"action": "mouse_move", "coordinate": [50, 50]}])
+    assert message.startswith(
+        "action 2: left_mouse_down needs a left_mouse_up later in the same call: nothing stays held between calls"
+    )
+    assert message.endswith(
+        "Send mouse_move, left_mouse_down, the mouse_move steps and left_mouse_up together in one call, or use left_click_drag."
+    )
+
+
+def test_a_release_without_a_press_earlier_in_the_same_call_runs_nothing():
+    for batch in ([{"action": "left_mouse_up"}],
+                  [{"action": "left_mouse_up"}, {"action": "left_mouse_down"}, {"action": "left_mouse_up"}]):
+        message = refused(batch)
+        assert message.startswith(
+            "action 1: left_mouse_up needs a left_mouse_down earlier in the same call: nothing stays held"
+        )
+        assert "left_click_drag" in message
+
+
+def test_a_second_press_while_the_button_is_down_runs_nothing():
+    message = refused([{"action": "left_mouse_down"}, {"action": "left_mouse_down"}, {"action": "left_mouse_up"}])
+    assert message == "action 2: the left button is already down (action 1); send left_mouse_up before pressing it again"
+
+
+# ---- positions ---------------------------------------------------------------------------
+SPELLINGS = [
+    {"coordinate": [300, 200]}, {"x": 300, "y": 200}, {"x": "300", "y": "200"}, {"coordinates": [300, 200]},
+    {"position": [300, 200]}, {"point": "300, 200"}, {"location": {"x": 300, "y": 200}},
+    {"coordinate": [300, 200], "x": 300, "y": 200},  # the same position twice is still one position
+]
+
+
+@pytest.mark.parametrize("kind", sorted(POINT_ACTIONS))
+@pytest.mark.parametrize("spelling", SPELLINGS, ids=lambda s: "+".join(s))
+def test_a_position_spelled_differently_is_used_as_coordinate(kind, spelling):
+    extra = {"scroll_direction": "down"} if kind == "scroll" else {}
+    assert parse_action({"action": kind, **spelling, **extra}, 1).coordinate == (300.0, 200.0)
+
+
+@pytest.mark.parametrize(
+    "spelling,message",
+    [
+        ({"location": "the OK button"},
+         "action 1: `location` must be [x, y], a list of 2 numbers; the usual name is `coordinate`"),
+        ({"position": [1, 2, 3]},
+         "action 1: `position` must be [x, y], a list of 2 numbers; the usual name is `coordinate`"),
+        ({"x": 300}, "action 1: give the position as `coordinate`: [x, y] (`x` and `y` must both be numbers)"),
+        ({"x": 300, "y": "top"}, "action 1: give the position as `coordinate`: [x, y] (`x` and `y` must both be numbers)"),
+        ({"coordinate": [1, 2], "position": [3, 4]},
+         "action 1: `coordinate` and `position` give different positions; send one, as `coordinate`: [x, y]"),
+        ({"start_coordinate": [1, 2]},
+         "action 1: `start_coordinate` is only for left_click_drag; left_click takes one position, `coordinate`: [x, y]"),
+    ],
+)
+def test_a_position_is_never_dropped(spelling, message):
+    """Without a usable position a click would land wherever the pointer happens to be."""
+    with pytest.raises(ActionError) as e:
+        one(action="left_click", **spelling)
+    assert str(e.value) == message
+
+
+def test_mouse_move_needs_a_position():
+    with pytest.raises(ActionError, match=r"`mouse_move` needs `coordinate`: \[x, y\]"):
+        one(action="mouse_move")
+
+
+def test_a_drag_takes_another_spelling_only_for_its_end():
+    drag = one(action="left_click_drag", start_coordinate=[10, 20], position=[300, 400])
+    assert (drag.start_coordinate, drag.coordinate) == ((10.0, 20.0), (300.0, 400.0))
+    assert one(action="left_click_drag", start_coordinate="10, 20", x=300, y=400).coordinate == (300.0, 400.0)
+    both = ("action 1: `left_click_drag` needs `start_coordinate` (where the drag starts) "
+            "and `coordinate` (where it ends), each [x, y]")
+    for ambiguous in ({"x": 300, "y": 400}, {"coordinate": [300, 400]}, {"coordinate": [300, 400], "position": [10, 20]},
+                      {"coordinates": [[10, 20], [300, 400]]}, {"start_coordinate": [10, 20]}):
+        with pytest.raises(ActionError) as e:
+            one(action="left_click_drag", **ambiguous)
+        assert str(e.value) == both
+
+
+@pytest.mark.parametrize(
+    "item,message",
+    [
+        ({"action": "left_mouse_down", "coordinate": [300, 200]},
+         "action 1: left_mouse_down acts at the current pointer position, so it takes no `coordinate`: "
+         "send mouse_move to [300, 200] before it in the same call"),
+        ({"action": "left_mouse_up", "x": 300, "y": 200},
+         "action 1: left_mouse_up acts at the current pointer position, so it takes no `x`/`y`: "
+         "send mouse_move to [300, 200] before it in the same call"),
+        ({"action": "left_mouse_down", "start_coordinate": [1, 2]},
+         "action 1: left_mouse_down acts at the current pointer position, so it takes no `start_coordinate`: "
+         "send mouse_move to [x, y] before it in the same call"),
+        ({"action": "type", "text": "abc", "coordinate": [300, 200]},
+         "action 1: type types where the keyboard focus is, so it takes no `coordinate`: click the field first"),
+        ({"action": "key", "text": "Return", "position": [300, 200]},
+         "action 1: key acts where the keyboard focus is, so it takes no `position`: "
+         "click the window or field first if needed"),
+        ({"action": "zoom", "region": [0, 0, 100, 100], "point": [5, 5]},
+         "action 1: zoom enlarges the area given as `region` = [x0, y0, x1, y1], so it takes no `point`"),
+        ({"action": "wait", "location": [5, 5]}, "action 1: wait only waits, so it takes no `location`"),
+    ],
+)
+def test_actions_that_act_where_the_pointer_or_focus_is_refuse_a_position(item, message):
+    with pytest.raises(ActionError) as e:
+        parse_action(item, 1)
+    assert str(e.value) == message
+
+
+@pytest.mark.parametrize("kind", sorted(set(ACTION_NAMES) - POINT_ACTIONS - {"left_click_drag"}))
+@pytest.mark.parametrize("key", ["coordinate", "start_coordinate", "x", "y", "coordinates", "position", "point", "location"])
+def test_every_action_without_a_position_refuses_every_spelling_of_one(kind, key):
+    with pytest.raises(ActionError, match=f"so it takes no `{key}`"):
+        parse_action({"action": kind, "text": "a", "duration": 1, "region": [0, 0, 10, 10], key: [5, 5]}, 1)
+    assert parse_action({"action": kind, "text": "a", "duration": 1, "region": [0, 0, 10, 10], key: None}, 1).kind == kind
+
+
+def test_other_unknown_keys_are_still_ignored():
+    a = one(action="left_click", coordinate=[1, 2], button="left", clicks=1, reason="open the menu")
+    assert (a.kind, a.coordinate) == ("left_click", (1.0, 2.0))
+    assert one(action="type", text="abc", delay=5).text == "abc"
 
 
 def test_whole_batch_is_rejected_when_one_action_is_malformed():
@@ -213,3 +348,5 @@ def test_brief_is_compact():
     assert one(action="type", text="こんにちは").brief() == 'type "こんにちは"'
     assert "…" in one(action="type", text="x" * 100).brief()
     assert one(action="scroll", scroll_direction="down", scroll_amount=4).brief() == "scroll down 4"
+    assert one(action="hold_key", text="shift", duration=2).brief() == "hold_key shift 2s"
+    assert one(action="wait", duration=0.5).brief() == "wait 0.5s"

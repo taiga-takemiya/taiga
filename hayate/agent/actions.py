@@ -330,7 +330,7 @@ def parse_action(item: Any, index: int) -> Action:
         end = _point(item, index)
         if end is None:
             raise both
-        return Action(kind, start_coordinate=start, coordinate=end, modifiers=_modifiers(item.get("text"), index))  # type: ignore[arg-type]
+        return Action(kind, start_coordinate=start, coordinate=end, modifiers=_modifiers(item.get("text"), index))
 
     if kind == "scroll":
         direction = item.get("scroll_direction") or item.get("direction")
@@ -340,7 +340,8 @@ def parse_action(item: Any, index: int) -> Action:
         assert amount is not None
         if amount != int(amount) or amount < 1:
             raise ActionError(
-                f"action {index}: `scroll_amount` must be a whole number of wheel clicks, at least 1 (at most {MAX_SCROLL} per scroll)"
+                f"action {index}: `scroll_amount` must be a whole number of wheel clicks, at least 1 "
+                f"(at most {MAX_SCROLL} per scroll)"
             )
         amount, limited_from = _limited(amount, MAX_SCROLL)
         return Action(
@@ -383,7 +384,9 @@ def parse_action(item: Any, index: int) -> Action:
         duration = _number(item, ("duration", "seconds"), 1.0, index)
         assert duration is not None
         if duration <= 0:
-            raise ActionError(f"action {index}: `duration` must be more than 0 seconds (a single wait lasts at most {MAX_WAIT:g})")
+            raise ActionError(
+                f"action {index}: `duration` must be more than 0 seconds (a single wait lasts at most {MAX_WAIT:g})"
+            )
         duration, limited_from = _limited(duration, MAX_WAIT)
         return Action(kind, duration=duration, limited_from=limited_from)
 

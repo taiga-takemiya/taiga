@@ -54,7 +54,7 @@ Mouse:
 - left_mouse_down, left_mouse_up: press / release the left button where the pointer is (no `coordinate`: move there with mouse_move first), for drags that left_click_drag cannot express. Both go in the same call, because nothing stays held between calls: mouse_move, left_mouse_down, mouse_move..., left_mouse_up.
 - scroll: `scroll_direction` (up, down, left, right), `scroll_amount` (wheel clicks, default 3, at most 50), optional `coordinate` and `text` modifiers.
 
-Keyboard (acts where the keyboard focus is, so no `coordinate`: click the field first):
+Keyboard (goes where the keyboard focus is, so no `coordinate`: to type somewhere else, click there first):
 - type: `text` to enter. A final "\\n" presses Return afterwards.
 - key: `text` = a key or "+"-joined combination, e.g. "Return", "Tab", "Escape", "ctrl+s", "alt+F4", "super" (Windows key); optional `repeat` (at most 100).
 - hold_key: `text`, `duration` in seconds (at most 10).

@@ -405,6 +405,28 @@ def test_wants_parent_only_for_unnamed_passive_elements():
     assert (win_uia.ACTIONABLE_ROLES | win_uia.PASSIVE_ROLES) - {""} <= set(win_uia.CONTROL_TYPE_ROLES.values())
 
 
+@pytest.mark.parametrize(
+    "class_name, chromium",
+    [
+        ("Chrome_RenderWidgetHostHWND", True),  # web content: Chrome, Edge, Electron, WebView2
+        ("Chrome_WidgetWin_1", True),  # their frames
+        ("Chrome_WidgetWin_0", True),
+        ("MozillaWindowClass", False),
+        ("Notepad", False),
+        ("Chrome_Widget", False),
+        ("", False),
+    ],
+)
+def test_chromium_windows_are_recognised_by_their_class(class_name, chromium):
+    assert win_uia.is_chromium_window(class_name) is chromium
+
+
+def test_the_placeholder_roles_never_include_a_control_worth_checking():
+    assert win_uia.CONTAINER_ROLES.isdisjoint(win_uia.ACTIONABLE_ROLES)
+    assert win_uia.CONTAINER_ROLES - {""} <= set(win_uia.CONTROL_TYPE_ROLES.values())
+    assert win_uia.TREE_WAIT_S < 1.0  # the app's self-test reports a look-up of a second or more as slow
+
+
 # ------------------------------------------------------------------- off-Windows guard
 @pytest.mark.skipif(sys.platform == "win32", reason="checks the behaviour off Windows")
 def test_backend_refuses_to_start_off_windows_without_touching_win32():
@@ -615,6 +637,8 @@ class FakeWindows:
         self.scan_codes = {0x10: 0x2A, 0x11: 0x1D, 0x12: 0x38, 0x0D: 0x1C, 0x09: 0x0F, 0x41: 0x1E, 0x25: 0x4B, VK_OEM_2: 0x35}
         self.input_limit: int | None = None  # SendInput accepts at most this many events
         self.queue_delay = 0.0  # a Qt application: it takes in a surrogate pair at once, any other key this much later
+        self.busy_until = 0.0  # the application reads no messages before then
+        self.pings: list[int] = []  # windows that answered WM_NULL
         self.imes: dict[int, FakeIme] = {}
         self.ime_of_window: dict[int, int] = {}
         self.focus = 0
@@ -637,6 +661,9 @@ class FakeWindows:
         self.clipboard_busy = 0  # OpenClipboard fails this many times first
         self.formats: dict[str, int] = {}
         self.refused_formats: set[int] = set()
+        self.clipboard_number = 1  # GetClipboardSequenceNumber: one more for every change
+        self.clipboard_owner = 0  # the window that emptied the clipboard last; NULL for OpenClipboard(NULL)
+        self.after_close: Callable[[], None] | None = None  # another program that writes right after us
         # shell
         self.shell_results: dict[str, int] = {}
         self.opened: list[str] = []
@@ -680,9 +707,12 @@ class FakeWindows:
         return self.imes.get(self.ime_of_window.get(self.focus, 0))
 
     def _type(self, unit: int) -> None:
-        """A character, Enter or Tab reaches the application."""
-        if self.queue_delay and not 0xD800 <= unit <= 0xDFFF:
-            self.clock.after(self.queue_delay, lambda: self.typed.append(unit))
+        """A character, Enter or Tab reaches the application once it reads its messages."""
+        delay = max(self.busy_until - self.clock.now, 0.0)
+        if not 0xD800 <= unit <= 0xDFFF:
+            delay += self.queue_delay
+        if delay:
+            self.clock.after(delay, lambda: self.typed.append(unit))
         else:
             self.typed.append(unit)
 
@@ -698,12 +728,21 @@ class FakeWindows:
     def mouse(self) -> list[tuple]:
         return [event for event in self.timeline if event[0] == "mouse"]
 
-    def put_text(self, text: str) -> None:
+    def put_text(self, text: str, owner: int = 0) -> None:
         """Another program copied ``text``."""
-        data = text.encode("utf-16-le") + b"\0\0"
-        block = self.GlobalAlloc(win32.GMEM_MOVEABLE, len(data))
-        ctypes.memmove(ctypes.addressof(self.heap[block]), data, len(data))
-        self.clipboard = {win32.CF_UNICODETEXT: block}
+        self.put_formats({win32.CF_UNICODETEXT: text.encode("utf-16-le") + b"\0\0"}, owner)
+
+    def put_formats(self, items: dict[int, bytes], owner: int = 0) -> None:
+        """Another program copied this, format by format, in this order; ``owner`` is its window."""
+        for block in self.clipboard.values():
+            del self.heap[block]
+        self.clipboard = {}
+        for number, data in items.items():
+            block = self.GlobalAlloc(win32.GMEM_MOVEABLE, len(data))
+            ctypes.memmove(ctypes.addressof(self.heap[block]), data, len(data))
+            self.clipboard[number] = block
+        self.clipboard_owner = owner
+        self.clipboard_number += 1 + len(items)
 
     def clipboard_bytes(self, clipboard_format: int) -> bytes:
         return bytes(self.heap[self.clipboard[clipboard_format]])
@@ -811,7 +850,14 @@ class FakeWindows:
         assert flags == win32.SMTO_ABORTIFHUNG and timeout > 0
         if message == win32.WM_NULL:
             assert (wparam, lparam) == (0, 0)
-            return 0 if self.windows[window].hung else 1
+            if self.windows[window].hung:
+                return 0
+            busy = max(self.busy_until - self.clock.now, 0.0)
+            self.clock.sleep(min(busy, timeout / 1000))  # the answer comes when the application reads messages
+            if busy > timeout / 1000:
+                return 0
+            self.pings.append(window)
+            return 1
         assert message == win32.WM_IME_CONTROL and timeout == 100
         ime = self.imes.get(window)
         if ime is None:  # its application is gone
@@ -997,6 +1043,8 @@ class FakeWindows:
     def CloseClipboard(self) -> int:
         assert self.clipboard_open
         self.clipboard_open = False
+        if self.after_close is not None:
+            self.after_close()
         return 1
 
     def EmptyClipboard(self) -> int:
@@ -1004,10 +1052,34 @@ class FakeWindows:
         for block in self.clipboard.values():
             del self.heap[block]
         self.clipboard = {}
+        self.clipboard_owner = 0  # opened without a window
+        self.clipboard_number += 1
         return 1
+
+    def GetClipboardSequenceNumber(self) -> int:
+        return self.clipboard_number
+
+    def GetClipboardOwner(self) -> int:
+        return self.clipboard_owner
 
     def IsClipboardFormatAvailable(self, clipboard_format: int) -> int:
         return int(clipboard_format in self.clipboard)
+
+    def EnumClipboardFormats(self, clipboard_format: int) -> int:
+        assert self.clipboard_open
+        listed = list(self.clipboard)  # in the order they were put there
+        if clipboard_format == 0:
+            return listed[0] if listed else self._fail(0)
+        following = listed.index(clipboard_format) + 1
+        return listed[following] if following < len(listed) else self._fail(0)  # the end: ERROR_SUCCESS
+
+    def GetClipboardFormatNameW(self, clipboard_format: int, buffer: Any, size: int) -> int:
+        assert size == len(buffer)
+        names = {number: name for name, number in self.formats.items()}
+        if clipboard_format not in names:
+            return self._fail(87)  # a standard format has no name: ERROR_INVALID_PARAMETER
+        buffer.value = names[clipboard_format][: size - 1]
+        return len(buffer.value)
 
     def GetClipboardData(self, clipboard_format: int) -> int:
         assert self.clipboard_open
@@ -1018,6 +1090,7 @@ class FakeWindows:
         if clipboard_format in self.refused_formats:
             return 0
         self.clipboard[clipboard_format] = memory
+        self.clipboard_number += 1
         return memory
 
     def RegisterClipboardFormatW(self, name: str) -> int:
@@ -1891,6 +1964,27 @@ def test_closing_the_backend_hands_the_ime_back(fake, backend, ime):
     assert ime_switches(fake) == [("off", 0x900), ("on", 0x900)]
 
 
+def test_the_ime_is_switched_on_again_after_input_that_failed(fake, backend, ime):
+    backend.prepare_input()
+    fake.input_limit = 0  # Windows blocks the input: a window of an administrator's program got the focus, say
+    with pytest.raises(BackendError):
+        backend.type_text("abc")
+    with pytest.raises(BackendError):
+        backend.key_down("a")
+    backend.restore_input()  # the request ends with the error
+    assert ime.open and ime_switches(fake) == [("off", 0x900), ("on", 0x900)]
+
+
+def test_the_ime_is_switched_on_again_when_a_request_is_stopped_halfway(fake, backend, ime):
+    backend.key_down("shift")
+    backend.key_down("a")
+    assert not ime.open  # switched off for the key; the user pressed Esc right then
+    for key in ("a", "shift"):  # what the executor does at the end of every request, however it ends
+        backend.key_up(key)
+    backend.restore_input()
+    assert ime.open and not fake.injected_down and fake.typed_text() == ""
+
+
 # ------------------------------------------------------------------------------- text
 def test_type_text_sends_unicode_key_pairs(fake, backend):
     started = fake.clock.now
@@ -1945,6 +2039,31 @@ def test_a_character_outside_the_bmp_does_not_overtake_the_keys_before_it(fake, 
     assert fake.typed_text() == "😀👍 𠮷野家\n𩸽"
     assert fake.batches == [10, 10, 4]
     assert fake.clock.now - started == pytest.approx(3 * 0.05 + 0.01)  # a pause before each call that starts with a pair
+
+
+def test_a_character_outside_the_bmp_waits_until_a_busy_program_reads_the_keys_before_it(fake, backend):
+    fake.add_window(0x101, "", parent=0x100, class_name="Edit")
+    fake.focus = 0x101
+    fake.queue_delay = 0.004
+    fake.busy_until = fake.clock.now + 0.15  # still painting, say: a pause of 50 ms alone would not do
+    backend.type_text("ab 😀c👍")
+    fake.clock.sleep(0.01)
+    assert fake.typed_text() == "ab 😀c👍"
+    assert fake.pings == [0x101, 0x101]  # asked the control with the focus, before each pair that follows other keys
+
+
+def test_a_program_that_stays_busy_delays_a_character_outside_the_bmp_only_briefly(fake, backend):
+    fake.busy_until = fake.clock.now + 30
+    started = fake.clock.now
+    backend.type_text("a😀")
+    assert fake.clock.now - started == pytest.approx(0.2 + 0.05)  # the round trip gives up after 200 ms
+    fake.windows[0x100].hung = True  # Windows considers it hung: no waiting for an answer at all
+    started = fake.clock.now
+    backend.type_text("b😀")
+    assert fake.clock.now - started == pytest.approx(0.05)
+    fake.clock.sleep(30)
+    assert sorted(fake.typed_text()) == sorted("a😀b😀")  # in which order is up to that program; nothing is lost
+    assert fake.pings == []
 
 
 def test_type_text_with_nothing_to_type_does_nothing(fake, backend):
@@ -2005,6 +2124,174 @@ def test_clipboard_is_closed_and_memory_freed_when_windows_refuses_the_data(fake
     fake.refused_formats = {0xC000, 0xC001, 0xC002}  # the privacy markers are best effort
     backend.set_clipboard_text("x")
     assert backend.get_clipboard_text() == "x" and len(fake.heap) == 1
+
+
+def _privacy_markers(fake: FakeWindows) -> dict[str, bytes]:
+    return {name: fake.clipboard_bytes(fake.formats[name]) for name in windows._CLIPBOARD_PRIVACY_FORMATS if fake.formats.get(name) in fake.clipboard}
+
+
+def test_a_saved_clipboard_comes_back_with_pictures_but_without_handles_or_links_to_the_copying_program(fake, backend):
+    png, html, ole = (fake.RegisterClipboardFormatW(name) for name in ("PNG", "HTML Format", "Ole Private Data"))
+    picture = bytes(range(256)) * 40
+    fake.put_formats({
+        win32.CF_DIB: picture, png: b"\x89PNG\r\n\x1a\n...", html: b"Version:0.9\r\n<b>x</b>",
+        win32.CF_UNICODETEXT: "絵と文\0".encode("utf-16-le"),
+        win32.CF_BITMAP: b"\0" * 8,  # a GDI handle: Windows makes it from the DIB again
+        ole: b"\1\2\3\4", 0x0250: b"private",  # OLE's link to the program that copied; a private handle
+    })  # fmt: skip
+    saved = backend.save_clipboard()
+    assert [number for number, _data in saved.items] == [win32.CF_DIB, png, html, win32.CF_UNICODETEXT]
+    assert repr(saved) == f"SavedClipboard(4 formats, {len(picture) + 11 + 21 + 8} bytes)"  # never the contents
+    backend.set_clipboard_text("the assistant's text")
+    backend.restore_clipboard(saved)
+    assert [fake.clipboard_bytes(number) for number in (win32.CF_DIB, png, html)] == [picture, b"\x89PNG\r\n\x1a\n...", b"Version:0.9\r\n<b>x</b>"]
+    assert backend.get_clipboard_text() == "絵と文"
+    assert _privacy_markers(fake) == dict.fromkeys(windows._CLIPBOARD_PRIVACY_FORMATS, b"\0\0\0\0")  # already in the history once
+    assert len(fake.clipboard) == 4 + 3
+
+
+def test_the_users_own_privacy_markers_are_replaced_not_doubled(fake, backend):
+    allowed = fake.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
+    fake.put_formats({win32.CF_UNICODETEXT: "x\0".encode("utf-16-le"), allowed: b"\1\0\0\0"})
+    saved = backend.save_clipboard()
+    backend.restore_clipboard(saved)
+    assert _privacy_markers(fake)["CanIncludeInClipboardHistory"] == b"\0\0\0\0" and len(fake.clipboard) == 1 + 3
+
+
+def test_a_clipboard_with_nothing_to_keep_saves_as_none_and_none_restores_nothing(fake, backend):
+    assert backend.save_clipboard() is None
+    fake.put_formats({win32.CF_BITMAP: b"\0" * 8})
+    assert backend.save_clipboard() is None
+    calls = len(fake.calls)
+    backend.restore_clipboard(None)
+    assert len(fake.calls) == calls and win32.CF_BITMAP in fake.clipboard
+
+
+def test_a_saved_clipboard_leaves_out_what_would_take_too_much_memory(fake, backend, monkeypatch):
+    monkeypatch.setattr(windows, "_CLIPBOARD_KEEP_BYTES", 100)
+    png = fake.RegisterClipboardFormatW("PNG")
+    fake.put_formats({win32.CF_DIB: b"d" * 90, png: b"p" * 30, win32.CF_UNICODETEXT: "ok\0".encode("utf-16-le")})
+    assert [number for number, _data in backend.save_clipboard().items] == [win32.CF_DIB, win32.CF_UNICODETEXT]
+
+
+def test_restoring_puts_back_what_windows_accepts_and_reports_a_clipboard_that_takes_nothing(fake, backend):
+    fake.put_formats({win32.CF_DIB: b"dib", win32.CF_UNICODETEXT: "t\0".encode("utf-16-le")})
+    saved = backend.save_clipboard()
+    fake.refused_formats = {win32.CF_DIB}
+    backend.restore_clipboard(saved)
+    assert backend.get_clipboard_text() == "t" and win32.CF_DIB not in fake.clipboard
+    fake.refused_formats = {win32.CF_DIB, win32.CF_UNICODETEXT}
+    with pytest.raises(BackendError, match="could not be changed"):
+        backend.restore_clipboard(saved)
+    assert not fake.clipboard_open and not fake.clipboard
+
+
+PASSWORD = "hunter2\0".encode("utf-16-le")
+
+
+@pytest.fixture
+def keepass(fake: FakeWindows) -> FakeWindow:
+    """The hidden window a password manager copies with."""
+    fake.processes[7000] = FakeProcess(r"C:\Program Files\KeePass Password Safe 2\KeePass.exe")
+    return fake.add_window(0x700, "", pid=7000, class_name="WindowsForms10.Window.0.app.0.1", visible=False)
+
+
+def _is_keepass(window) -> bool:
+    return window.app == "KeePass.exe"
+
+
+def test_the_assistants_own_text_is_not_private_although_it_carries_the_privacy_markers(fake, backend):
+    backend.set_clipboard_text("from the assistant")
+    assert _privacy_markers(fake) and fake.clipboard_owner == 0
+    assert backend.clipboard_is_private() is False
+    assert backend.clipboard_is_private(lambda window: True) is False
+    calls = len(fake.calls)
+    backend.clipboard_is_private()
+    assert fake.calls[calls:] == ["GetClipboardSequenceNumber"]  # known content: the clipboard is not even opened
+
+
+@pytest.mark.parametrize(
+    "marker, data, private",
+    [
+        ("ExcludeClipboardContentFromMonitorProcessing", b"\0", True),  # whatever it holds
+        ("ExcludeClipboardContentFromMonitorProcessing", b"\1\0\0\0", True),
+        ("CanIncludeInClipboardHistory", b"\0\0\0\0", True),
+        ("CanIncludeInClipboardHistory", b"\0\0", True),  # cannot be read: counts as "not to be recorded"
+        ("CanIncludeInClipboardHistory", b"\1\0\0\0", False),
+        ("CanUploadToCloudClipboard", b"\0\0\0\0", False),  # only kept from the cloud
+    ],
+)
+def test_content_a_password_manager_marks_as_not_to_be_recorded_is_private(fake, backend, marker, data, private):
+    fake.put_formats({win32.CF_UNICODETEXT: PASSWORD, fake.RegisterClipboardFormatW(marker): data})
+    assert backend.clipboard_is_private() is private
+    assert not fake.clipboard_open and not any(fake.locks.values())
+
+
+def test_content_from_another_program_after_the_assistants_own_is_examined_again(fake, backend, keepass):
+    backend.set_clipboard_text("from the assistant")
+    fake.put_formats({win32.CF_UNICODETEXT: PASSWORD, fake.RegisterClipboardFormatW("CanIncludeInClipboardHistory"): b"\0\0\0\0"})
+    assert backend.clipboard_is_private() is True
+    backend.set_clipboard_text("from the assistant")
+    fake.put_text("copied from KeePass", owner=keepass.handle)
+    assert backend.clipboard_is_private() is False
+
+
+def test_content_whose_owner_window_the_caller_protects_is_private(fake, backend, keepass):
+    fake.put_text("copied from KeePass", owner=keepass.handle)
+    seen = []
+    assert backend.clipboard_is_private(lambda window: seen.append(window) or _is_keepass(window)) is True
+    assert [(w.handle, w.app, w.pid, w.class_name, w.foreground) for w in seen] == [
+        (0x700, "KeePass.exe", 7000, "WindowsForms10.Window.0.app.0.1", False)
+    ]
+    assert backend.clipboard_is_private() is False  # the backend knows no block list of its own
+    assert backend.clipboard_is_private(lambda window: False) is False
+    fake.put_text("copied with OpenClipboard(NULL)")
+    assert backend.clipboard_is_private(lambda window: True) is False  # no owner to ask about
+
+
+def test_restored_content_is_exactly_as_private_as_it_was_when_saved(fake, backend, keepass):
+    exclude = fake.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+    fake.put_formats({win32.CF_UNICODETEXT: PASSWORD, exclude: b"\0"})
+    marked = backend.save_clipboard()
+    fake.put_text("copied from KeePass", owner=keepass.handle)
+    owned = backend.save_clipboard()
+    fake.put_text("an ordinary copy", owner=0x9999)
+    ordinary = backend.save_clipboard()
+    assert (marked.private, marked.owner, owned.private, owned.owner.app, ordinary.private, ordinary.owner) == (
+        True, None, False, "KeePass.exe", False, None,  # 0x9999 is no window (any more)
+    )  # fmt: skip
+    for saved, private, protected in ((marked, True, True), (owned, False, True), (ordinary, False, False)):
+        backend.set_clipboard_text("the assistant's text")
+        backend.restore_clipboard(saved)
+        assert _privacy_markers(fake)  # the restored copy carries the markers in every case
+        assert backend.clipboard_is_private() is private
+        assert backend.clipboard_is_private(_is_keepass) is protected
+
+
+def test_a_clipboard_that_cannot_be_examined_counts_as_private(fake, backend):
+    fake.put_text("copied elsewhere")
+    fake.clipboard_busy = 1000
+    assert backend.clipboard_is_private() is True
+    fake.clipboard_busy = 0
+    assert backend.clipboard_is_private() is False
+
+    def broken(window):
+        raise RuntimeError("a bug in the caller")
+
+    fake.put_text("copied elsewhere", owner=0x700)
+    fake.add_window(0x700, "", pid=7000, visible=False)
+    assert backend.clipboard_is_private(broken) is True
+
+
+def test_a_change_by_another_program_right_after_the_assistants_is_not_taken_for_the_assistants(fake, backend, keepass):
+    def keepass_copies() -> None:
+        fake.after_close = None
+        fake.put_text("copied from KeePass", owner=keepass.handle)
+
+    fake.after_close = keepass_copies
+    backend.set_clipboard_text("from the assistant")
+    assert backend.get_clipboard_text() == "copied from KeePass"
+    assert backend.clipboard_is_private(_is_keepass) is True
 
 
 # ---------------------------------------------------------------------------- windows
@@ -2095,6 +2382,35 @@ def test_foreground_window_describes_the_dialog_itself(fake, desktop):
     assert desktop.foreground_window().app == "CalculatorApp.exe"
     fake.foreground = 0
     assert desktop.foreground_window() is None
+
+
+def test_windows_carry_their_class_name(fake, desktop):
+    assert [w.class_name for w in desktop.list_windows()] == ["Notepad", "AppWindow", "ApplicationFrameWindow", "AppWindow", "AppWindow"]
+    assert desktop.foreground_window().class_name == "AppWindow"
+    fake.foreground = 0x1D  # a click on the desktop
+    assert (desktop.foreground_window().class_name, desktop.foreground_window().app) == ("Progman", "explorer.exe")
+
+
+def test_all_windows_adds_dialogs_tool_windows_untitled_and_shell_windows_in_the_same_order(fake, desktop):
+    everything = desktop.all_windows()
+    assert [(w.handle, w.title) for w in everything] == [
+        (0x10, "Save As"),  # owned by Notepad
+        (0x11, "無題 - メモ帳"),
+        (0x12, "Docs - Google Chrome"),
+        (0x13, "電卓"),
+        (0x15, "Minimised"),
+        (0x17, "Tooltip"),  # a tool window
+        (0x18, "Floating panel"),
+        (0x1A, ""),
+        (0x1C, ""),  # the taskbar
+        (0x1D, "Program Manager"),
+        (0x1E, "Suspended app"),  # on the screen after all: not cloaked
+    ]  # hidden, cloaked and empty windows are left out
+    listed = desktop.list_windows()
+    assert [w for w in everything if w.handle in {kept.handle for kept in listed}] == listed  # described alike
+    dialog, taskbar = everything[0], everything[8]
+    assert (dialog.app, dialog.pid, dialog.foreground, dialog.rect) == ("notepad.exe", 6001, True, Rect(300, 200, 400, 300))
+    assert (taskbar.app, taskbar.class_name, taskbar.foreground) == ("explorer.exe", "Shell_TrayWnd", False)
 
 
 def test_long_titles_and_class_names_are_cut_not_overflowed(fake, desktop):
@@ -2435,8 +2751,16 @@ class FakeElement:
             **dict(zip(("left", "top", "right", "bottom"), properties.get("box", (10, 20, 110, 50))))
         )
         self.value = properties.get("value")
+        self.item_type: Any = properties.get("item_type", "")  # an exception: reading it fails
         self.parent: FakeElement | None = properties.get("parent")
+        self.first_child: FakeElement | None = properties.get("child")
         self.value_reads = 0
+
+    @property
+    def CurrentItemType(self) -> Any:
+        if isinstance(self.item_type, Exception):
+            raise self.item_type
+        return self.item_type
 
     def GetCurrentPropertyValue(self, property_id: int) -> Any:
         assert property_id == 30045
@@ -2450,12 +2774,30 @@ class FakeAutomation:
         self.at_point: dict[tuple[int, int], Any] = {}
         self.focused: Any = None
         self.delay = 0.0
+        self.delays: list[float] = []  # for the next answers, before ``delay`` applies again
         self.calls = 0
-        self.ControlViewWalker = SimpleNamespace(GetParentElement=lambda element: element.parent)
+        self.child_queries = 0
+        # Chromium: the first request starts building the accessibility tree, which exists
+        # ``build_time`` later; until then every answer is ``placeholder``.
+        self.build_time: float | None = None
+        self.built_at: float | None = None
+        self.placeholder: Any = FakeElement(50030, "", box=(1000, 80, 1900, 600))  # an empty document
+        self.ControlViewWalker = SimpleNamespace(
+            GetParentElement=lambda element: element.parent, GetFirstChildElement=self._first_child
+        )
+
+    def _first_child(self, element: FakeElement) -> Any:
+        self.child_queries += 1
+        return element.first_child
 
     def _answer(self, found: Any) -> Any:
         self.calls += 1
-        self.clock.sleep(self.delay)
+        self.clock.sleep(self.delays.pop(0) if self.delays else self.delay)
+        if self.build_time is not None:
+            if self.built_at is None:
+                self.built_at = self.clock.now + self.build_time
+            if self.clock.now < self.built_at:
+                found = self.placeholder
         if isinstance(found, Exception):
             raise found
         return found
@@ -2599,6 +2941,41 @@ def test_an_unnamed_passive_element_is_replaced_by_its_actionable_parent(fake, b
     assert backend.element_at(4, 4).role == "Image"
 
 
+def test_the_item_type_is_reported_trimmed_and_cut_and_never_costs_the_answer(fake, backend, uia):
+    uia.at_point[(1, 1)] = FakeElement(50007, "setup", item_type="Windows バッチ ファイル")
+    assert backend.element_at(1, 1).item_type == "Windows バッチ ファイル"
+    uia.at_point[(1, 1)] = FakeElement(50000, "OK", item_type="  " + "型" * 300)
+    assert backend.element_at(1, 1).item_type == "型" * 200
+    for unknown in (None, 7, OSError("property not supported")):
+        uia.at_point[(1, 1)] = FakeElement(50000, "OK", item_type=unknown)
+        found = backend.element_at(1, 1)
+        assert (found.name, found.role, found.item_type) == ("OK", "Button", "")
+
+
+def test_a_point_on_a_part_of_an_explorer_entry_stands_for_the_entry(fake, backend, uia):
+    entry = FakeElement(50007, "setup", item_type="Windows バッチ ファイル", box=(100, 200, 600, 222))
+    uia.at_point[(150, 210)] = FakeElement(50004, "名前", value="setup", parent=entry)  # the name column
+    uia.at_point[(400, 210)] = FakeElement(50004, "種類", value="Windows バッチ ファイル", parent=entry)
+    uia.at_point[(105, 210)] = FakeElement(50006, "", parent=entry)  # the icon
+    for point in ((150, 210), (400, 210), (105, 210)):
+        found = backend.element_at(*point)
+        assert (found.name, found.role, found.item_type, found.rect) == ("setup", "ListItem", "Windows バッチ ファイル", Rect(100, 200, 500, 22))
+    uia.focused = FakeElement(50004, "名前", value="setup", parent=entry)
+    assert backend.focused_element().role == "Edit"  # keys go to the field itself
+
+
+def test_controls_in_a_list_entry_and_parts_of_entries_without_a_type_are_reported_as_they_are(fake, backend, uia):
+    typed = FakeElement(50007, "report", item_type="PDF ドキュメント")
+    uia.at_point[(1, 1)] = FakeElement(50000, "削除", parent=typed)  # a button in the row keeps its own check
+    assert (backend.element_at(1, 1).name, backend.element_at(1, 1).role) == ("削除", "Button")
+    uia.at_point[(2, 2)] = FakeElement(50020, "削除する", parent=FakeElement(50007, "item"))  # a web page's list
+    assert (backend.element_at(2, 2).name, backend.element_at(2, 2).role) == ("削除する", "Text")
+    uia.at_point[(3, 3)] = FakeElement(50020, "label", parent=FakeElement(50033, "panel", item_type="pane"))
+    assert backend.element_at(3, 3).role == "Text"  # only list entries count
+    uia.at_point[(4, 4)] = FakeElement(50020, "own type", item_type="note", parent=typed)
+    assert (backend.element_at(4, 4).role, backend.element_at(4, 4).item_type) == ("Text", "note")
+
+
 def test_focused_element(fake, backend, uia):
     assert backend.focused_element() is None
     uia.focused = FakeElement(50004, "Message", value="hello")
@@ -2684,6 +3061,92 @@ def test_the_log_says_a_process_is_skipped_but_not_what_was_on_screen(fake, back
     assert "process 4000" in caplog.text and "口座番号" not in caplog.text and "1234567" not in caplog.text
     backend.element_at(1500, 300)  # another process: asked, and the failure is noted for debugging
     assert caplog.records[-1].levelname == "DEBUG" and "look-up failed" in caplog.records[-1].message
+
+
+@pytest.fixture
+def chrome(fake: FakeWindows, uia: FakeAutomation) -> FakeWindow:
+    """A browser in front, right of the editor, started a moment ago: no accessibility tree yet."""
+    window = fake.add_window(0x200, "送信フォーム - Google Chrome", class_name="Chrome_WidgetWin_1", pid=6000, rect=(1000, 0, 1900, 600))
+    fake.z_order.insert(0, fake.z_order.pop())
+    uia.at_point[(1500, 300)] = FakeElement(50000, "送信する", box=(1400, 250, 1600, 350))
+    uia.build_time = 0.18
+    return window
+
+
+def test_a_fresh_chromium_window_is_asked_again_until_its_accessibility_tree_is_there(fake, backend, uia, chrome):
+    """Chrome and Edge first answer with an empty document, which the safety check would let pass."""
+    started = fake.clock.now
+    element = backend.element_at(1500, 300)
+    assert (element.name, element.role) == ("送信する", "Button")
+    assert fake.clock.now - started == pytest.approx(0.2) and uia.calls == 5  # asked every 50 ms until the tree was there
+    started = fake.clock.now
+    assert backend.element_at(1500, 300).name == "送信する"
+    assert fake.clock.now == started and uia.calls == 6  # a tree that is there is not waited for
+
+
+def test_the_focus_in_a_fresh_chromium_window_is_looked_up_again_too(fake, backend, uia, chrome):
+    fake.foreground = 0x200
+    uia.focused = FakeElement(50004, "パスワード", password=1)
+    element = backend.focused_element()
+    assert (element.role, element.is_password) == ("Edit", True)
+
+
+def test_answers_of_other_programs_are_final(fake, backend, uia):
+    uia.build_time = 0.2  # whatever the editor answers first is all there is
+    uia.at_point[(300, 300)] = FakeElement(50000, "Save")
+    started = fake.clock.now
+    assert backend.element_at(300, 300).role == "Document"
+    uia.focused = FakeElement(50004, "Name")
+    assert backend.focused_element().role == "Document"
+    assert (uia.calls, uia.child_queries, fake.clock.now) == (2, 0, started)
+
+
+def test_a_chromium_answer_with_content_or_a_control_is_final(fake, backend, uia, chrome):
+    uia.build_time = None
+    uia.at_point[(1100, 500)] = FakeElement(50030, "送信フォーム", child=FakeElement(50020, "ご注意ください"))
+    uia.at_point[(1100, 550)] = FakeElement(50020, "ご注意ください")
+    started = fake.clock.now
+    assert backend.element_at(1100, 500).role == "Document"  # the background of a page that is there
+    assert backend.element_at(1100, 550).role == "Text"
+    assert backend.element_at(1500, 300).role == "Button"
+    assert (uia.calls, uia.child_queries, fake.clock.now) == (3, 1, started)
+
+
+def test_a_chromium_window_that_builds_no_tree_is_waited_for_once_a_minute_at_most(fake, backend, uia, chrome, caplog):
+    caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
+    uia.build_time = 1000.0
+    started = fake.clock.now
+    assert backend.element_at(1500, 300).role == "Document"  # the placeholder is all there is
+    assert 0.7 <= fake.clock.now - started < 0.8
+    started = fake.clock.now
+    assert backend.element_at(1500, 300).role == "Document"
+    assert fake.clock.now == started  # not waited for again
+    fake.clock.sleep(61)
+    started = fake.clock.now
+    backend.element_at(1500, 300)
+    assert fake.clock.now - started >= 0.7  # a minute later it gets another chance
+    assert [record.levelname for record in caplog.records if record.levelname != "DEBUG"] == ["INFO", "INFO"]
+    assert "process 6000" in caplog.text and "送信" not in caplog.text
+
+
+def test_a_chromium_window_that_fails_at_first_is_asked_again(fake, backend, uia, chrome):
+    uia.placeholder = OSError("element not available")  # while its accessibility is being set up
+    assert backend.element_at(1500, 300).name == "送信する"
+
+
+def test_a_chromium_window_that_does_not_answer_is_not_asked_again(fake, backend, uia, chrome):
+    uia.placeholder = OSError("timed out")
+    uia.delay = 1.5
+    assert backend.element_at(1500, 300) is None
+    assert uia.calls == 1
+
+
+def test_a_slow_first_answer_from_chromium_is_followed_up_and_forgiven(fake, backend, uia, chrome):
+    uia.delays = [1.0]  # setting up its accessibility takes the browser a while
+    assert backend.element_at(1500, 300).name == "送信する"
+    uia.delays = [1.0]
+    assert backend.element_at(1500, 300).name == "送信する"  # slow once more, but the last answer was quick
+    assert backend.element_at(1500, 300).name == "送信する"
 
 
 # -------------------------------------------------------------------------- lifecycle

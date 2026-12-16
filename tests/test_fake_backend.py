@@ -1,0 +1,112 @@
+"""The in-memory backend's safety-test helpers: they must play the cases they claim to play."""
+
+from hayate.desktop.base import DesktopBackend, Rect
+from hayate.desktop.fake import FakeBackend
+
+
+def test_owned_windows_are_in_all_windows_only():
+    fb = FakeBackend(800, 600)
+    main = fb.add_window("1Password", Rect(0, 0, 400, 300), "1Password.exe", pid=77)
+    dialog = fb.add_window("Unlock", Rect(100, 100, 200, 100), owner=main)
+    tool = fb.add_window("", Rect(0, 0, 800, 600), "overlay.exe", owned=True, activate=False, color=None)
+    assert [w.handle for w in fb.list_windows()] == [main.handle]
+    assert [w.handle for w in fb.all_windows()] == [tool.handle, dialog.handle, main.handle]
+    assert (dialog.app, dialog.pid) == ("1Password.exe", 77)  # an owned window belongs to its owner's process
+    assert fb.foreground_window().handle == dialog.handle  # the overlay did not take the focus
+    assert fb.capture(Rect(0, 0, 800, 600)).getpixel((700, 500)) == (236, 238, 242)  # color=None paints nothing
+    fb.remove_window(dialog.handle)
+    assert dialog.handle not in [w.handle for w in fb.all_windows()]
+
+
+def test_base_backend_defaults():
+    fb = FakeBackend(800, 600)
+    fb.add_window("メモ帳", Rect(0, 0, 400, 300), "notepad.exe")
+    fb.add_window("Dialog", Rect(0, 0, 100, 100), owned=True)
+    assert DesktopBackend.all_windows(fb) == fb.list_windows()  # base: the filtered list
+    assert DesktopBackend.clipboard_is_private(fb) is False
+    assert DesktopBackend.clipboard_is_private(fb, lambda w: True) is False
+
+
+def test_window_classes_and_item_types_are_kept():
+    fb = FakeBackend(800, 600)
+    console = fb.add_window("cmd", Rect(0, 0, 400, 300), "cmd.exe", class_name="ConsoleWindowClass")
+    assert fb.list_windows()[0].class_name == "ConsoleWindowClass" == console.class_name
+    item = fb.add_button(Rect(10, 10, 100, 20), "setup", role="ListItem", item_type="アプリケーション", value="setup.exe")
+    assert fb.element_at(20, 20) == item
+    assert (item.item_type, item.value, item.role) == ("アプリケーション", "setup.exe", "ListItem")
+
+
+def test_clipboard_privacy():
+    fb = FakeBackend(800, 600)
+    vault = fb.add_window("KeePass", Rect(0, 0, 400, 300), "KeePass.exe")
+    assert not fb.clipboard_is_private()
+    fb.user_copies("hunter2", private=True)
+    assert fb.get_clipboard_text() == "hunter2" and fb.clipboard_is_private()
+    assert fb.events_of("clipboard") == []  # the human's copy is not an agent event
+    fb.user_copies("from the vault", owner=vault)
+    assert not fb.clipboard_is_private()  # the backend alone does not know the block list
+    assert fb.clipboard_is_private(lambda w: w.app == "KeePass.exe")
+    assert not fb.clipboard_is_private(lambda w: False)
+    fb.set_clipboard_text("the agent's own text")
+    assert not fb.clipboard_is_private(lambda w: True) and fb.clipboard_owner is None
+
+
+def test_capture_hooks_run_once_before_or_after_the_pixels_are_taken():
+    fb = FakeBackend(800, 600)
+    fb.on_capture(lambda b: b.fill(Rect(0, 0, 10, 10), (255, 0, 0)))
+    fb.on_capture(lambda b: b.fill(Rect(20, 0, 10, 10), (0, 255, 0)), after=True)
+    first = fb.capture(Rect(0, 0, 800, 600))
+    assert first.getpixel((5, 5)) == (255, 0, 0)  # before: in the picture
+    assert first.getpixel((25, 5)) == (236, 238, 242)  # after: not in this picture ...
+    assert fb.capture(Rect(0, 0, 800, 600)).getpixel((25, 5)) == (0, 255, 0)  # ... but in the next one
+    fb.on_capture(lambda b: b.fill(Rect(40, 0, 10, 10), (0, 0, 255)), region=Rect(0, 0, 100, 100))
+    assert fb.capture(Rect(0, 0, 800, 600)).getpixel((45, 5)) == (236, 238, 242)  # other region: not yet
+    assert fb.capture(Rect(0, 0, 100, 100)).getpixel((45, 5)) == (0, 0, 255)
+    assert fb.capture(Rect(0, 0, 100, 100)).getpixel((45, 5)) == (0, 0, 255)  # once only (pixels stay)
+    assert fb.capture_count == 5
+
+
+def test_moving_minimising_and_the_human_activating_windows():
+    fb = FakeBackend(800, 600)
+    a = fb.add_window("A", Rect(0, 0, 100, 100), color=(255, 0, 0))
+    b = fb.add_window("B", Rect(200, 0, 100, 100), color=(0, 255, 0))
+    moved = fb.move_window(a.handle, Rect(400, 300, 100, 100))
+    assert moved.rect == Rect(400, 300, 100, 100)
+    assert fb.capture(Rect(0, 0, 800, 600)).getpixel((450, 350)) == (255, 0, 0)
+    assert fb.set_minimized(b.handle).minimized
+    fb.fill(Rect(200, 0, 100, 100), (9, 9, 9))
+    assert not fb.set_minimized(b.handle, False).minimized
+    assert fb.capture(Rect(0, 0, 800, 600)).getpixel((250, 50)) == (0, 255, 0)  # restored: painted again
+    fb.user_activates_window(a.handle)
+    assert fb.foreground_window().handle == a.handle and fb.list_windows()[0].handle == a.handle
+    assert fb.events_of("focus") == []  # not an agent event
+
+
+def test_tab_moves_the_focus_along_the_focus_order():
+    fb = FakeBackend(800, 600)
+    user = fb.add_button(Rect(0, 0, 10, 10), "ユーザー名", role="Edit")
+    password = fb.add_button(Rect(0, 20, 10, 10), "パスワード", role="Edit", is_password=True)
+    send = fb.add_button(Rect(0, 40, 10, 10), "ログイン")
+    assert fb.focused_element() is None
+    fb.focus_order = [user, password, send]
+    fb.focused = user
+    fb.key_down("tab")
+    fb.key_up("tab")
+    assert fb.focused_element() == password
+    fb.type_text("secret\t")
+    assert fb.focused_element() == send
+    fb.key_down("shift")
+    fb.key_down("tab")
+    fb.key_up("tab")
+    fb.key_up("shift")
+    assert fb.focused_element() == password
+    fb.focus_order = []
+    fb.type_text("\t")
+    assert fb.focused_element() == password  # without a focus order Tab changes nothing
+
+
+def test_window_list_calls_are_counted():
+    fb = FakeBackend(800, 600)
+    fb.list_windows()
+    fb.all_windows()
+    assert fb.list_calls == 2

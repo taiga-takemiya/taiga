@@ -73,6 +73,15 @@ ACTIONABLE_ROLES = frozenset(
     }
 )  # fmt: skip
 
+#: Roles of the placeholder a Chromium window answers with before its accessibility tree exists.
+CONTAINER_ROLES = frozenset({"", "Pane", "Document", "Window", "Group", "Custom"})
+
+#: List entries, and the roles of what they are made of in Explorer: the icon and the text of
+#: each column ("Edit" elements named after the column in the details view). A point on such a
+#: part stands for the entry when the entry has an item type: that is what opening it opens.
+ITEM_ROLES = frozenset({"ListItem", "DataItem"})
+ITEM_PART_ROLES = frozenset({"", "Text", "Image", "Edit"})
+
 _VALUE_ROLES = frozenset({"Edit", "ComboBox"})
 _UIA_VALUE_VALUE_PROPERTY = 30045  # UIA_ValueValuePropertyId
 _CLSID_CUIAUTOMATION = "{ff48dba4-60ef-4201-aa87-54103eef594e}"
@@ -82,6 +91,10 @@ CONNECTION_TIMEOUT_MS = 1000
 TRANSACTION_TIMEOUT_MS = 1500
 SLOW_QUERY_S = 0.8
 SKIP_SLOW_PROCESS_S = 60.0
+#: How long to keep asking a Chromium window that has no accessibility tree yet, and how often.
+#: Below the second the app's self-test allows for one look-up.
+TREE_WAIT_S = 0.7
+TREE_POLL_S = 0.05
 
 
 def role_for_control_type(control_type: int) -> str:
@@ -94,6 +107,15 @@ def wants_parent(role: str, name: str) -> bool:
     return not name and role in PASSIVE_ROLES
 
 
+def is_chromium_window(class_name: str) -> bool:
+    """A window of a Chromium-based program: Chrome, Edge, Electron applications, WebView2.
+
+    Web content lives in a "Chrome_RenderWidgetHostHWND" child; the frames are
+    "Chrome_WidgetWin_<n>" windows.
+    """
+    return class_name == "Chrome_RenderWidgetHostHWND" or class_name.startswith("Chrome_WidgetWin_")
+
+
 class UiaClient:
     """IUIAutomation for the thread that created it, with a time budget per process.
 
@@ -102,6 +124,13 @@ class UiaClient:
     data on the first request. Skipping it for a minute right away is the likely reason why
     a freshly started browser sometimes went without the check of its buttons on the test
     machines.
+
+    Chromium builds its accessibility tree only once a client asks for it, and the tree
+    arrives a moment later; until then a look-up finds an empty placeholder (the document,
+    or the "Chrome Legacy Window" pane) instead of the button under the pointer. For a
+    Chromium window the client therefore asks again for a little while when the answer is
+    a container without children. A window that never builds a tree is not waited for
+    again for a minute.
     """
 
     def __init__(self, automation: Any, point_type: Any) -> None:
@@ -110,30 +139,33 @@ class UiaClient:
         self._point_type = point_type
         self._slow: set[int] = set()  # processes whose latest answer was slow
         self._skip_until: dict[int, float] = {}
+        self._no_wait_until: dict[int, float] = {}  # Chromium processes that built no tree when asked
 
-    def element_at(self, x: int, y: int, pid: int) -> ElementInfo | None:
-        """Control at a screen point; ``pid`` owns the window there (for the time budget)."""
-        return self._query(pid, lambda: self._automation.ElementFromPoint(self._point_type(x, y)))
+    def element_at(self, x: int, y: int, pid: int, chromium: bool = False) -> ElementInfo | None:
+        """Control at a screen point; ``pid`` owns the window there (for the time budget).
 
-    def focused_element(self, pid: int) -> ElementInfo | None:
+        ``chromium``: that window belongs to a Chromium-based program (``is_chromium_window``).
+        """
+        point = self._point_type(x, y)
+        return self._query(pid, lambda: self._automation.ElementFromPoint(point), chromium, at_point=True)
+
+    def focused_element(self, pid: int, chromium: bool = False) -> ElementInfo | None:
         """Control with the keyboard focus; ``pid`` owns the foreground window."""
-        return self._query(pid, lambda: self._automation.GetFocusedElement())
+        return self._query(pid, lambda: self._automation.GetFocusedElement(), chromium, at_point=False)
 
     def close(self) -> None:
         """Let go of the COM objects. COM itself stays initialised: the thread may still use it."""
         self._automation = self._walker = None
 
-    def _query(self, pid: int, find: Callable[[], Any]) -> ElementInfo | None:
+    def _query(self, pid: int, find: Callable[[], Any], chromium: bool, at_point: bool) -> ElementInfo | None:
         if self._automation is None or self._skip_until.get(pid, 0.0) > time.monotonic():
             return None
-        started = time.monotonic()
-        try:
-            element = find()
-            info = self._describe(element) if element else None
-        except Exception:  # COM errors, timeouts, elements that vanished: all mean "no answer"
-            log.debug("UI Automation look-up failed", exc_info=True)
-            info = None
-        elapsed = time.monotonic() - started
+        wait = chromium and self._no_wait_until.get(pid, 0.0) <= time.monotonic()
+        info, placeholder, elapsed = self._look_up(find, wait, at_point)
+        # A slow first answer is normal while Chromium sets up its accessibility; a slow failure
+        # is a program that does not answer, and asking it again would only add to the delay.
+        if placeholder and (info is not None or elapsed <= SLOW_QUERY_S):
+            info, elapsed = self._wait_for_tree(pid, lambda: self._look_up(find, True, at_point), info)
         if elapsed <= SLOW_QUERY_S:
             self._slow.discard(pid)
         elif pid in self._slow:  # slow twice in a row, and again whenever it is still slow afterwards
@@ -143,13 +175,57 @@ class UiaClient:
             self._slow.add(pid)
         return info
 
-    def _describe(self, element: Any) -> ElementInfo:
+    def _look_up(self, find: Callable[[], Any], chromium: bool, at_point: bool) -> tuple[ElementInfo | None, bool, float]:
+        """One look-up: the answer, whether it looks like Chromium's placeholder, and its duration."""
+        started = time.monotonic()
+        try:
+            element = find()
+            info = self._describe(element, at_point) if element else None
+            placeholder = chromium and (
+                info is None or (info.role in CONTAINER_ROLES and not self._walker.GetFirstChildElement(element))
+            )
+        except Exception:  # COM errors, timeouts, elements that vanished: all mean "no answer"
+            log.debug("UI Automation look-up failed", exc_info=True)
+            info, placeholder = None, chromium
+        return info, placeholder, time.monotonic() - started
+
+    def _wait_for_tree(
+        self, pid: int, look_up: Callable[[], tuple[ElementInfo | None, bool, float]], first: ElementInfo | None
+    ) -> tuple[ElementInfo | None, float]:
+        """Ask again until Chromium's accessibility tree is there; the first look-up asked it to build one.
+
+        Returns the last answer and how long its look-up took (for the time budget).
+        """
+        answer = (first.role or "no role") if first is not None else "none"
+        log.debug("No accessibility tree yet in process %d (answer: %s); asking again", pid, answer)
+        started = time.monotonic()
+        info, elapsed = first, 0.0
+        while time.monotonic() - started < TREE_WAIT_S:
+            time.sleep(TREE_POLL_S)
+            info, placeholder, elapsed = look_up()
+            if not placeholder or elapsed > SLOW_QUERY_S:
+                if not placeholder:
+                    log.debug("The accessibility tree of process %d arrived after %.2f s", pid, time.monotonic() - started)
+                return info, elapsed
+        self._no_wait_until[pid] = time.monotonic() + SKIP_SLOW_PROCESS_S
+        log.info("Process %d built no accessibility tree within %.1f s; not waiting for one for %.0f s", pid, TREE_WAIT_S, SKIP_SLOW_PROCESS_S)
+        return info, elapsed
+
+    def _describe(self, element: Any, at_point: bool) -> ElementInfo:
+        """The element, or its parent when that is what the user sees as the control.
+
+        An unnamed passive element is probably the inside of a button. Under a point, a part
+        of a list entry with an item type stands for the entry (``ITEM_PART_ROLES``).
+        """
         info = _read(element)
-        if wants_parent(info.role, info.name):
+        inside = wants_parent(info.role, info.name)
+        part = at_point and not info.item_type and info.role in ITEM_PART_ROLES
+        if inside or part:
             parent = self._walker.GetParentElement(element)
-            if parent:
+            role = role_for_control_type(int(parent.CurrentControlType)) if parent else ""
+            if (inside and role in ACTIONABLE_ROLES) or (part and role in ITEM_ROLES):
                 parent_info = _read(parent)
-                if parent_info.role in ACTIONABLE_ROLES:
+                if inside or parent_info.item_type:
                     return parent_info
         return info
 
@@ -170,7 +246,20 @@ def _read(element: Any) -> ElementInfo:
         value=value,
         enabled=bool(element.CurrentIsEnabled),
         is_password=is_password,
+        item_type=_item_type(element),
     )
+
+
+def _item_type(element: Any) -> str:
+    """What kind of item the element is, in the program's words ("アプリケーション"); "" if it does not say.
+
+    A property few programs set: its failure must not cost the rest of the answer.
+    """
+    try:
+        item_type = element.CurrentItemType
+    except Exception:
+        return ""
+    return item_type.strip()[:_TEXT_LIMIT] if isinstance(item_type, str) else ""
 
 
 def create_client() -> UiaClient | None:

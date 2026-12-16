@@ -131,8 +131,33 @@ IMC_GETOPENSTATUS = 0x0005
 IMC_SETOPENSTATUS = 0x0006
 SMTO_ABORTIFHUNG = 0x0002
 
+CF_TEXT = 1
+CF_BITMAP = 2
+CF_METAFILEPICT = 3
+CF_DIB = 8
+CF_PALETTE = 9
 CF_UNICODETEXT = 13
+CF_ENHMETAFILE = 14
+CF_OWNERDISPLAY = 0x0080
+CF_DSPBITMAP = 0x0082
+CF_DSPMETAFILEPICT = 0x0083
+CF_DSPENHMETAFILE = 0x008E
+CF_PRIVATEFIRST = 0x0200  # up to CF_PRIVATELAST 0x02FF: the owner frees these handles itself
+CF_GDIOBJLAST = 0x03FF  # from CF_GDIOBJFIRST 0x0300: not freed when the clipboard is emptied
 GMEM_MOVEABLE = 0x0002
+
+#: Standard clipboard formats whose data is a GDI handle rather than a block of memory.
+#: Windows recreates CF_BITMAP from CF_DIB whenever a program asks for it.
+HANDLE_CLIPBOARD_FORMATS = frozenset(
+    {CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE, CF_OWNERDISPLAY, CF_DSPBITMAP, CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE}
+)
+#: Registered formats through which OLE refers to the program that copied; stale once it lets go.
+OLE_CLIPBOARD_FORMATS = frozenset(
+    {
+        "DataObject", "Ole Private Data", "Object Descriptor", "Link Source Descriptor", "Embed Source",
+        "Embedded Object", "Link Source", "OwnerLink", "ObjectLink", "Native",
+    }
+)  # fmt: skip
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
@@ -461,6 +486,19 @@ def batch_text_events(events: Sequence[TextEvent], limit: int) -> Iterator[list[
         yield chunk
 
 
+# --------------------------------------------------------------------------- clipboard
+def keeps_clipboard_format(clipboard_format: int, name: str) -> bool:
+    """Whether a copy of the clipboard keeps this format (``name``: "" for a standard format).
+
+    Kept is data in a block of memory that means the same without the program that copied
+    it: text, DIB and PNG pictures, HTML, RTF, copied files. Not kept are handles, the private
+    and GDI ranges (their handles are not the clipboard's to copy) and OLE's references.
+    """
+    if clipboard_format in HANDLE_CLIPBOARD_FORMATS or CF_PRIVATEFIRST <= clipboard_format <= CF_GDIOBJLAST:
+        return False
+    return name not in OLE_CLIPBOARD_FORMATS
+
+
 # ----------------------------------------------------------------------------- strings
 def utf16_until_nul(data: bytes) -> str:
     """Text of a UTF-16 buffer up to its first NUL (WCHAR arrays, CF_UNICODETEXT blocks).
@@ -605,6 +643,10 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "CloseClipboard": (BOOL, ()),
         "EmptyClipboard": (BOOL, ()),
         "IsClipboardFormatAvailable": (BOOL, (UINT,)),
+        "EnumClipboardFormats": (UINT, (UINT,)),
+        "GetClipboardFormatNameW": (INT, (UINT, LPWSTR, INT)),
+        "GetClipboardSequenceNumber": (DWORD, ()),
+        "GetClipboardOwner": (HANDLE, ()),
         "GetClipboardData": (HANDLE, (UINT,)),
         "SetClipboardData": (HANDLE, (UINT, HANDLE)),
         "RegisterClipboardFormatW": (UINT, (LPWSTR,)),

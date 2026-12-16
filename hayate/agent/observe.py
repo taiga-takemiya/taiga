@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -20,12 +21,21 @@ from ..desktop.scaling import QUALITY_LIMITS, Viewport, fit_size, image_size_for
 from ..safety.policy import Policy
 
 JPEG_QUALITY = 85
+#: Claude Code decodes and compresses again every picture over 512,000 bytes, with its own
+#: quality. Pictures are kept under this size so that they reach the model as encoded here.
+JPEG_BUDGET = 500_000
+_JPEG_FALLBACK_QUALITIES = (75, 65)
 _MASK_COLOR = (38, 38, 42)
 _OWN_COLOR = (120, 124, 132)
 _SIGNATURE_REDUCE = 4  # change detection works on a 1/4-size grey frame
 _SIGNATURE_DELTA = 24  # grey-level difference that counts as "this pixel changed"
+#: Up to this share of changed pixels, a change since the previous screenshot is "small" and
+#: its place is named; above it the picture speaks for itself.
+SMALL_CHANGE = 0.02
 MAX_WINDOWS_LISTED = 12
 MAX_TITLE = 60
+# Characters that reorder the text around them when it is displayed.
+_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
 def subtract_rect(a: Rect, b: Rect) -> list[Rect]:
@@ -96,16 +106,43 @@ def patch_changed(then: Image.Image, now: Image.Image) -> bool:
     return strong > PATCH_FRACTION or mean > PATCH_MEAN
 
 
-def encode_jpeg(image: Image.Image, quality: int = JPEG_QUALITY) -> bytes:
+def _jpeg(image: Image.Image, quality: int) -> bytes:
     buf = io.BytesIO()
     # 4:4:4 chroma keeps thin coloured text and icons crisp for the model.
     image.save(buf, "JPEG", quality=quality, subsampling=0)
     return buf.getvalue()
 
 
-def _short(text: str, limit: int = MAX_TITLE) -> str:
-    flat = " ".join(text.split())
+def encode_jpeg(image: Image.Image, quality: int = JPEG_QUALITY) -> bytes:
+    """The picture as JPEG at ``quality``. When that is over ``JPEG_BUDGET`` bytes (dense
+    content such as a spreadsheet on a large display), it is encoded again at 75 and then at
+    65, so that Claude Code passes it on untouched; if even that is too large, the smallest
+    result is returned (Claude Code then shrinks it itself)."""
+    data = _jpeg(image, quality)
+    for lower in _JPEG_FALLBACK_QUALITIES:
+        if len(data) <= JPEG_BUDGET:
+            break
+        if lower < quality:
+            data = _jpeg(image, lower)
+    return data
+
+
+def short_title(text: str | None, limit: int = MAX_TITLE) -> str:
+    """A window title, app name or other text from the screen, made fit for one line of a
+    message: line breaks and runs of white space become one space, control and text-direction
+    characters are shown as U+FFFD, and the text is cut to ``limit`` characters with "…"."""
+    flat = " ".join((text or "").split())
+    flat = "".join("\ufffd" if ch in _BIDI_CONTROLS or unicodedata.category(ch) == "Cc" else ch for ch in flat)
+    limit = max(int(limit), 1)
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+_short = short_title  # the earlier, private name
+
+
+def _unique(rects: list[Rect]) -> list[Rect]:
+    """``rects`` without exact repeats, in their order."""
+    return list(dict.fromkeys(rects))
 
 
 @dataclass
@@ -187,6 +224,19 @@ class ScreenObserver:
         """Other applications' windows, front-most first."""
         return [w for w in self.backend.list_windows() if not self.is_own(w)]
 
+    def all_windows(self) -> list[WindowInfo]:
+        """Every visible top-level window of other processes, front-most first, including owned
+        windows (dialogs, pop-up menus) and tool windows. For blanking out and point tests
+        only; the model is told about ``windows()``."""
+        return [w for w in self.backend.all_windows() if not self.is_own(w)]
+
+    def _all_windows_or(self, listed: list[WindowInfo]) -> list[WindowInfo]:
+        """``all_windows()``; ``listed`` itself when the backend has no fuller list (then the
+        base implementation would only list the same windows a second time)."""
+        if getattr(self.backend.all_windows, "__func__", None) is DesktopBackend.all_windows:
+            return listed
+        return self.all_windows()
+
     def active_window(self, windows: list[WindowInfo] | None = None) -> WindowInfo | None:
         """The window keyboard input goes to, ignoring our own panel."""
         fg = self.backend.foreground_window()
@@ -242,6 +292,51 @@ class ScreenObserver:
                 in_front.append(w.rect)
         return out
 
+    def _protected(self, clip: Rect, listed: list[WindowInfo], everything: list[WindowInfo]) -> list[Rect]:
+        """Visible parts of protected windows inside ``clip``.
+
+        ``everything`` (``all_windows``) is searched for protected windows, so a dialog or
+        pop-up of a protected app is found even when its main window is minimised. Only the
+        application windows of ``listed`` count as covering one: a tool window can be a
+        transparent overlay across the whole screen. The rule over ``listed`` alone
+        (``hidden_rects``) is applied as well, so this never blanks out less than it did.
+        """
+        out = self.hidden_rects(listed, clip)
+        if everything is not listed:
+            covering = {w.handle for w in listed}
+            in_front: list[Rect] = []
+            for w in everything:  # front-most first
+                if w.minimized:
+                    continue
+                if self.policy.is_blocked_window(w):
+                    out.extend(visible_parts(w.rect, in_front, clip))
+                elif w.handle in covering:
+                    in_front.append(w.rect)
+        return _unique(out)
+
+    def protected_rects(self, region: Rect) -> list[Rect]:
+        """Visible parts of protected windows inside ``region`` (physical pixels), from window
+        lists taken now.
+
+        A caller that captures a frame itself calls this right before the capture and passes
+        the result to ``observe(frame, region, hidden_before=...)``: observe lists the windows
+        again after the capture and blanks out both, so a protected window that appears or
+        moves in between is hidden in either place.
+        """
+        listed = self.windows()
+        return self._protected(region, listed, self._all_windows_or(listed))
+
+    def protected_at(self, x: int, y: int) -> bool:
+        """Whether a screenshot taken now would blank out this physical point as protected.
+
+        That is: the point is in a window of a protected app (its dialogs and pop-ups
+        included) and no application window in front of it covers the point; our own windows
+        are ignored. A tool window or another app's dialog in front does not count as
+        covering, the same as in the screenshot. For the executor's checks of where a click,
+        scroll or drag lands.
+        """
+        return bool(self.protected_rects(Rect(int(x), int(y), 1, 1)))
+
     def own_rects(self, clip: Rect) -> list[Rect]:
         return [r for r in (rect.intersection(clip) for rect in self._own_rects()) if r is not None]
 
@@ -257,15 +352,23 @@ class ScreenObserver:
             )
 
     # ------------------------------------------------------------- looking
-    def observe(self, frame: Image.Image | None = None, region: Rect | None = None) -> Observation:
-        """Take a look. ``frame``/``region`` reuse a capture that was just made."""
+    def observe(
+        self, frame: Image.Image | None = None, region: Rect | None = None, *, hidden_before: list[Rect] | None = None,
+    ) -> Observation:
+        """Take a look. ``frame``/``region`` reuse a capture that was just made; ``hidden_before``
+        is what ``protected_rects(region)`` returned right before that capture."""
         windows = self.windows()
         active = self.active_window(windows)
         monitor = self.pick_monitor(active)
         if frame is None or region != monitor.rect:
             region = monitor.rect
+            before = self._protected(region, windows, self._all_windows_or(windows))
             frame = self.backend.capture(region)
-        hidden = self.hidden_rects(windows, region)
+        else:
+            before = [r for r in (rect.intersection(region) for rect in hidden_before or []) if r is not None]
+        # The windows are listed again after the capture: a protected window that appeared or
+        # moved while the picture was taken is blanked out where it was and where it is now.
+        hidden = _unique(before + self._protected(region, windows, self.all_windows()))
         own = [] if self.backend.supports_capture_exclusion else self.own_rects(region)
         shown = frame
         if hidden or own:
@@ -294,9 +397,11 @@ class ScreenObserver:
         left, right = sorted((float(x1), float(x2)))
         top, bottom = sorted((float(y1), float(y2)))
         rect = obs.viewport.rect_to_screen(left, top, max(right - left, 1.0), max(bottom - top, 1.0))
-        shot = self.backend.capture(rect)
         windows = self.windows()
-        self._paint(shot, rect, self.hidden_rects(windows, rect), _MASK_COLOR)
+        before = self._protected(rect, windows, self._all_windows_or(windows))
+        shot = self.backend.capture(rect)
+        hidden = _unique(before + self._protected(rect, windows, self.all_windows()))
+        self._paint(shot, rect, hidden, _MASK_COLOR)
         if not self.backend.supports_capture_exclusion:
             self._paint(shot, rect, self.own_rects(rect), _OWN_COLOR)
         limits = QUALITY_LIMITS["saver"]
@@ -323,7 +428,7 @@ class ScreenObserver:
         elif self.policy.is_blocked_window(fg):
             lines.append("Active window: a protected app (hidden from you).")
         else:
-            lines.append(f'Active window: "{_short(fg.title)}" ({fg.app or "unknown app"}).')
+            lines.append(f'Active window: "{short_title(fg.title)}" ({short_title(fg.app, 40) or "unknown app"}).')
         if list_windows is None:
             list_windows = previous is None or _window_key(previous.windows) != _window_key(obs.windows)
         if list_windows:
@@ -343,11 +448,9 @@ class ScreenObserver:
                 "never press it and never mention it."
             )
         if previous is not None and previous.monitor.index == obs.monitor.index and previous.frame.size == obs.frame.size:
-            frac = changed_fraction(previous.signature(), obs.signature())
-            if frac < 0.0005:
-                lines.append("Change since your previous screenshot: none visible.")
-            elif frac < 0.02:
-                lines.append("Change since your previous screenshot: small.")
+            change = change_since(previous, obs)
+            if change:
+                lines.append(change)
         return "\n".join(lines)
 
     def _window_list(self, obs: Observation) -> str:
@@ -362,7 +465,7 @@ class ScreenObserver:
             elif obs.region.intersection(w.rect) is None:
                 tags.append("on another display")
             suffix = f" [{', '.join(tags)}]" if tags else ""
-            parts.append(f'{i}. "{_short(w.title, 48)}" ({w.app or "?"}){suffix}')
+            parts.append(f'{i}. "{short_title(w.title, 48)}" ({short_title(w.app, 40) or "?"}){suffix}')
         if len(obs.windows) > MAX_WINDOWS_LISTED:
             parts.append(f"… and {len(obs.windows) - MAX_WINDOWS_LISTED} more")
         return "; ".join(parts) if parts else "none"
@@ -370,3 +473,32 @@ class ScreenObserver:
 
 def _window_key(windows: list[WindowInfo]) -> tuple:
     return tuple((w.handle, w.title, w.minimized) for w in windows)
+
+
+def change_since(previous: Observation, obs: Observation) -> str | None:
+    """The "Change since your previous screenshot" line, or None when there is nothing to say.
+
+    The two pictures the model was shown are compared pixel by pixel, so blanked-out areas
+    compare as the grey blocks the model saw: what happens inside a protected window, or in
+    our own panel, is never reported. "none" means the pictures are identical. When up to
+    ``SMALL_CHANGE`` of the pixels changed, the line names the box (screenshot pixels, both
+    corners inside) around every changed pixel. A larger change gets no line, nor do pictures
+    of different sizes.
+    """
+    a, b = previous.image, obs.image
+    if a.size != b.size:
+        return None
+    if a.mode != b.mode or a.mode not in ("RGB", "L"):
+        a, b = a.convert("RGB"), b.convert("RGB")
+    diff = ImageChops.difference(a, b)
+    box = diff.getbbox()
+    if box is None:
+        return "Change since your previous screenshot: none."
+    x0, y0, x1, y1 = box
+    limit = SMALL_CHANGE * a.size[0] * a.size[1]
+    if (x1 - x0) * (y1 - y0) > limit:  # otherwise the share is small whatever is inside the box
+        changed = diff.crop(box)
+        hist = (changed if changed.mode == "L" else changed.convert("L")).histogram()
+        if sum(hist[_SIGNATURE_DELTA + 1:]) > limit:
+            return None
+    return f"Change since your previous screenshot: small, around ({x0}, {y0})-({x1 - 1}, {y1 - 1})."

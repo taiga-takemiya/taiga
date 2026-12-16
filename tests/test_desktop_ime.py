@@ -124,7 +124,7 @@ def ime_problem(tmp_path_factory):
             return f"the Japanese IME could not be switched on: {state['ime']}"
         press_like_a_keyboard(VK_K, VK_A)
         try:
-            state = probe.wait(lambda s: s["composing"] != "" or s["name"] != "", what="the keys to arrive", timeout=5)
+            state = probe.wait(_settled, what="the keys to arrive", timeout=5)
         except AssertionError:
             state = probe.state()
         note(f"ime: a keyboard's k,a -> composing {state['composing']!r}, field {state['name']!r}")
@@ -133,6 +133,12 @@ def ime_problem(tmp_path_factory):
         return None
     finally:
         probe.close()
+
+
+def _settled(state: dict) -> bool:
+    """Both keys have arrived: "k" alone shows as ｋ in the composition until "a" turns it into か."""
+    composing = state["composing"]
+    return state["name"] != "" or (composing != "" and composing[-1] not in "kｋ")
 
 
 @pytest.fixture
@@ -162,7 +168,7 @@ def test_the_ime_really_composes_what_a_keyboard_sends(target):
     """The premise of the other checks: here "k", "a" does not arrive as "ka"."""
     assert target.state()["focus"] == "name"
     press_like_a_keyboard(VK_K, VK_A)
-    state = target.wait(lambda s: s["composing"] != "" or s["name"] != "", what="the keys to arrive")
+    state = target.wait(_settled, what="the keys to arrive")
     note(f"ime: a keyboard's k,a -> composing {state['composing']!r}, field {state['name']!r}")
     assert state["composing"] == "か" and state["name"] == ""
     press_like_a_keyboard(VK_RETURN)
@@ -189,7 +195,6 @@ def test_the_agent_types_exactly_what_it_was_told_while_the_ime_is_on(rig, targe
     assert after["open"], "the IME was left switched off for the user"
 
 
-@pytest.mark.xfail(reason="an unfinished composition swallows what follows; the handling is being built", strict=False)
 def test_shortcuts_work_and_an_unfinished_composition_is_not_mixed_in(rig, target):
     press_like_a_keyboard(VK_K, VK_A)  # the user was in the middle of typing か
     target.wait(lambda s: s["composing"] == "か", what="the user's composition")

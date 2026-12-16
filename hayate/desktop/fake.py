@@ -98,35 +98,128 @@ class FakeBackend(DesktopBackend):
             self._screen.paste(color, (rect.left - ox, rect.top - oy, rect.right - ox, rect.bottom - oy))
 
     def add_window(
-        self, title: str, rect: Rect, app: str = "app.exe", *, color: tuple[int, int, int] | None = (255, 255, 255),
-        minimized: bool = False, maximized: bool = False, pid: int = 0,
+        self, title: str, rect: Rect, app: str | None = None, *, color: tuple[int, int, int] | None = (255, 255, 255),
+        minimized: bool = False, maximized: bool = False, pid: int = 0, class_name: str = "",
+        owned: bool = False, owner: WindowInfo | None = None, activate: bool = True,
     ) -> WindowInfo:
-        """Add a window on top of the others (it becomes the foreground window)."""
+        """Add a window on top of the others.
+
+        It becomes the foreground window unless ``activate`` is False (a notification or a
+        tooltip that does not take the focus). ``owned`` (implied by ``owner``) makes it a
+        dialog, pop-up menu or tool window: ``all_windows`` reports it, ``list_windows`` does
+        not. An owned window takes the owner's app name and process unless given others.
+        ``app`` defaults to "app.exe".
+        """
         with self._lock:
             self._next_handle += 1
-            win = WindowInfo(self._next_handle, title, app, rect, minimized, maximized, True, pid or self._next_handle)
-            self._windows = [win] + [replace(w, foreground=False) for w in self._windows]
-            if color is not None and not minimized:
-                self.fill(rect, color)
+            handle = self._next_handle
+            if app is None:
+                app = owner.app if owner is not None else "app.exe"
+            if not pid:
+                pid = owner.pid if owner is not None and owner.pid else handle
+            win = WindowInfo(handle, title, app, rect, minimized, maximized, activate, pid, class_name)
+            rest = [replace(w, foreground=False) for w in self._windows] if activate else list(self._windows)
+            self._windows = [win] + rest
+            if owned or owner is not None:
+                self._owned.add(handle)
+            if color is not None:
+                self._colors[handle] = color
+                if not minimized:
+                    self.fill(rect, color)
             return win
 
     def remove_window(self, handle: int) -> None:
         with self._lock:
             self._windows = [w for w in self._windows if w.handle != handle]
+            self._owned.discard(handle)
+            self._colors.pop(handle, None)
             if self._windows and not any(w.foreground for w in self._windows):
                 self._windows[0] = replace(self._windows[0], foreground=True)
+
+    def move_window(self, handle: int, rect: Rect, *, color: tuple[int, int, int] | None = None) -> WindowInfo:
+        """Give a window a new place (the human dragged it); it is painted there in ``color`` or
+        in the colour it was added with. The pixels at the old place are left as they are."""
+        with self._lock:
+            index = self._index(handle)
+            win = replace(self._windows[index], rect=rect)
+            self._windows[index] = win
+            paint = color if color is not None else self._colors.get(handle)
+            if paint is not None and not win.minimized:
+                self.fill(rect, paint)
+            return win
+
+    def set_minimized(self, handle: int, minimized: bool = True) -> WindowInfo:
+        """Minimise or restore a window (restoring paints it again in its colour)."""
+        with self._lock:
+            index = self._index(handle)
+            win = replace(self._windows[index], minimized=minimized)
+            self._windows[index] = win
+            if not minimized and handle in self._colors:
+                self.fill(win.rect, self._colors[handle])
+            return win
+
+    def user_activates_window(self, handle: int) -> None:
+        """Simulate the human clicking a window: it comes to the front and gets the focus
+        (not recorded as an agent event)."""
+        with self._lock:
+            index = self._index(handle)
+            win = replace(self._windows[index], foreground=True, minimized=False)
+            rest = [replace(w, foreground=False) for w in self._windows if w.handle != handle]
+            self._windows = [win] + rest
+
+    def user_copies(self, text: str | None, *, private: bool = False, owner: WindowInfo | None = None) -> None:
+        """Simulate the human (or another application) copying: not recorded as an agent event.
+
+        ``private`` marks the content as not to be recorded (what password managers do);
+        ``owner`` is the window that put it there.
+        """
+        with self._lock:
+            self._clipboard = text
+            self.clipboard_private = private
+            self.clipboard_owner = owner
+
+    def on_capture(self, change: Callable[["FakeBackend"], None], *, after: bool = False, region: Rect | None = None) -> None:
+        """Run ``change(self)`` once, at the next capture (of exactly ``region``, when given):
+        just before the pixels are taken, or with ``after=True`` just after. This plays a window
+        that appears, moves or closes between a window list and a capture."""
+        with self._lock:
+            self._capture_hooks.append(_CaptureHook(change, after, region))
 
     def add_button(
         self, rect: Rect, name: str, on_click: Callable[["FakeBackend"], None] | None = None, *,
         role: str = "Button", color: tuple[int, int, int] = (0, 103, 192), is_password: bool = False,
+        item_type: str = "", value: str | None = None,
     ) -> ElementInfo:
-        element = ElementInfo(name=name, role=role, rect=rect, is_password=is_password)
+        element = ElementInfo(name=name, role=role, rect=rect, value=value, is_password=is_password, item_type=item_type)
         self.fill(rect, color)
         with self._lock:
             self.elements.append(element)
             if on_click is not None:
                 self.hotspots.append(HotSpot(rect, on_click, element))
         return element
+
+    def _index(self, handle: int) -> int:
+        for index, w in enumerate(self._windows):
+            if w.handle == handle:
+                return index
+        raise KeyError(f"no window with handle {handle}")
+
+    def _run_capture_hooks(self, rect: Rect, after: bool) -> None:
+        with self._lock:
+            due = [h for h in self._capture_hooks if h.after == after and (h.region is None or h.region == rect)]
+            self._capture_hooks = [h for h in self._capture_hooks if h not in due]
+        for hook in due:
+            hook.change(self)
+
+    def _move_focus(self, backwards: bool = False) -> None:
+        with self._lock:
+            if not self.focus_order:
+                return
+            if self.focused in self.focus_order:
+                index = self.focus_order.index(self.focused) + (-1 if backwards else 1)
+            else:
+                index = -1 if backwards else 0
+            self.focused = self.focus_order[index % len(self.focus_order)]
 
     def user_moves_mouse(self, x: int, y: int) -> None:
         """Simulate the human moving the pointer (not recorded as an agent event)."""
@@ -157,11 +250,14 @@ class FakeBackend(DesktopBackend):
         return list(self._monitors)
 
     def capture(self, rect: Rect) -> Image.Image:
+        self._run_capture_hooks(rect, after=False)
         with self._lock:
             self.capture_count += 1
             ox, oy = self._origin
             box = (rect.left - ox, rect.top - oy, rect.right - ox, rect.bottom - oy)
-            return self._screen.crop(box).convert("RGB")
+            shot = self._screen.crop(box).convert("RGB")
+        self._run_capture_hooks(rect, after=True)
+        return shot
 
     def cursor_pos(self) -> tuple[int, int]:
         with self._lock:
@@ -203,6 +299,8 @@ class FakeBackend(DesktopBackend):
         with self._lock:
             self.events.append(("key_down", key))
             self.held_keys.append(key)
+            if key == "tab":
+                self._move_focus(backwards="shift" in self.held_keys)
 
     def key_up(self, key: str) -> None:
         with self._lock:
@@ -214,6 +312,8 @@ class FakeBackend(DesktopBackend):
         with self._lock:
             self.events.append(("type", text))
             self.typed.append(text)
+            for _ in range(text.count("\t")):
+                self._move_focus()
 
     def prepare_input(self) -> None:
         with self._lock:
@@ -231,11 +331,26 @@ class FakeBackend(DesktopBackend):
     def set_clipboard_text(self, text: str) -> None:
         with self._lock:
             self._clipboard = text
+            self.clipboard_private = False  # the agent's own text now
+            self.clipboard_owner = None
             self.events.append(("clipboard", text))
+
+    def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
+        with self._lock:
+            owner = self.clipboard_owner
+            if self.clipboard_private:
+                return True
+        return owner is not None and is_protected is not None and bool(is_protected(owner))
 
     # -------------------------------------------------------------- windows
     def list_windows(self) -> list[WindowInfo]:
         with self._lock:
+            self.list_calls += 1
+            return [w for w in self._windows if w.handle not in self._owned]
+
+    def all_windows(self) -> list[WindowInfo]:
+        with self._lock:
+            self.list_calls += 1
             return list(self._windows)
 
     def foreground_window(self) -> WindowInfo | None:
@@ -272,6 +387,10 @@ class FakeBackend(DesktopBackend):
                 if el.rect is not None and el.rect.contains(x, y):
                     return el
             return None
+
+    def focused_element(self) -> ElementInfo | None:
+        with self._lock:
+            return self.focused
 
     def close(self) -> None:
         self.closed = True

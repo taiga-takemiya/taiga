@@ -55,6 +55,8 @@ _USER_MODIFIER_WAIT_S = 1.5
 _NO_FOREGROUND_WAIT_S = 0.3  # a switch between windows reports "no foreground window" briefly
 _CLIPBOARD_WAIT_S = 0.3
 _CLIPBOARD_RETRY_S = 0.03
+_CLIPBOARD_KEEP_BYTES = 96 * 1024 * 1024  # what a saved clipboard holds at most; a 4K screenshot is two 33 MB DIBs
+_CLIPBOARD_MAX_FORMATS = 512
 _TEXT_BATCH = 100  # typing steps per SendInput call; each step is a key-down and a key-up
 _PAIR_PAUSE_S = 0.05  # before a character outside the BMP, so that it cannot overtake the keys sent before it
 _IME_TIMEOUT_MS = 100
@@ -97,6 +99,18 @@ class _TimedCache(Generic[_T]):
         return entry[1]
 
 
+@dataclass(frozen=True)
+class SavedClipboard:
+    """What ``save_clipboard`` found, format by format, for ``restore_clipboard``."""
+
+    items: tuple[tuple[int, bytes], ...]
+    private: bool = False  # marked as not to be recorded (``clipboard_is_private``)
+    owner: WindowInfo | None = None  # the window that had put it there
+
+    def __repr__(self) -> str:  # a log line or a traceback must never show what the user copied
+        return f"SavedClipboard({len(self.items)} formats, {sum(len(data) for _format, data in self.items)} bytes)"
+
+
 @dataclass
 class _Press:
     """What was injected for a held key, so that ``key_up`` mirrors ``key_down`` exactly."""
@@ -134,6 +148,8 @@ class WindowsBackend(DesktopBackend):
         self._last_input = UserInput(self._cursor() or (0, 0))
         self._held: dict[str, _Press] = {}
         self._ime_off: list[int] = []  # IME windows switched off for the agent's input, to switch on again
+        #: (clipboard sequence number, private, owner) of what this backend put on the clipboard last
+        self._clipboard_mark: tuple[int, bool, WindowInfo | None] | None = None
         self._out_of_reach: _TimedCache[bool] = _TimedCache(_PROCESS_CACHE_S)
         self._process_names: _TimedCache[str] = _TimedCache(_PROCESS_CACHE_S)
         self._start_apps: list[tuple[str, str]] | None = None
@@ -390,7 +406,7 @@ class WindowsBackend(DesktopBackend):
         layout = self._keyboard_layout()
         for batch in win32.batch_text_events(steps, _TEXT_BATCH):
             if win32.starts_pair(batch[0]):
-                time.sleep(_PAIR_PAUSE_S)
+                self._let_keys_arrive()
             events: list[win32.INPUT] = []
             for kind, value in batch:
                 if kind == "vk":
@@ -402,6 +418,25 @@ class WindowsBackend(DesktopBackend):
                         win32.key_input(0, value, win32.KEYEVENTF_UNICODE | win32.KEYEVENTF_KEYUP),
                     ]
             self._send(events)
+
+    def _let_keys_arrive(self) -> None:
+        """Before a character outside the BMP: let the receiving program take in the keys sent so far.
+
+        Qt applications hand such a character to the text field the moment they read it from
+        their message queue, while every other key waits in Qt's own queue until the messages
+        read so far are done (qwindowskeymapper.cpp). Read together, the character overtakes
+        the keys before it, as seen on the test machines ("😀👍 𠮷野家" arrived as
+        "😀👍𠮷 野家"). An empty message to the window with the focus comes back once its thread
+        reads messages again, so a program that was busy has started on the waiting keys; the
+        pause gives it time to finish them.
+        """
+        try:
+            target = self._focused_control()
+            if target:
+                self._responds(target)
+        except Exception:  # best effort: the pause alone suffices for a program that is not busy
+            pass
+        time.sleep(_PAIR_PAUSE_S)
 
     def _plan_press(self, key: str) -> _Press:
         layout = self._keyboard_layout()
@@ -492,10 +527,7 @@ class WindowsBackend(DesktopBackend):
         Best effort by design: whatever goes wrong here, the input itself must still happen.
         """
         try:
-            info = win32.GUITHREADINFO()
-            info.cbSize = ctypes.sizeof(info)
-            focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
-            focus = focus or self._user32.GetForegroundWindow()
+            focus = self._focused_control()
             if not focus or (not own_windows and self._window_pid(focus) == self._own_pid):
                 return
             ime = win32.imm32().ImmGetDefaultIMEWnd(focus)
@@ -506,6 +538,13 @@ class WindowsBackend(DesktopBackend):
                 time.sleep(_IME_SETTLE_S)
         except Exception:
             pass
+
+    def _focused_control(self) -> int:
+        """The window with the keyboard focus, or the foreground window when Windows does not say; 0 for none."""
+        info = win32.GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
+        return focus or self._user32.GetForegroundWindow() or 0
 
     def _ime_control(self, ime: int, command: int, value: int) -> int:
         """Answer of the IME window to WM_IME_CONTROL; 0 when it does not answer in time."""
@@ -546,10 +585,130 @@ class WindowsBackend(DesktopBackend):
                 raise BackendError(_CLIPBOARD_FAILED)
             if not self._put_clipboard(win32.CF_UNICODETEXT, text.encode("utf-16-le", "surrogatepass") + b"\0\0"):
                 raise BackendError(_CLIPBOARD_FAILED)
-            for name in _CLIPBOARD_PRIVACY_FORMATS:  # each holds a DWORD 0; best effort
-                registered = self._user32.RegisterClipboardFormatW(name)
-                if registered:
-                    self._put_clipboard(registered, b"\0\0\0\0")
+            self._mark_private()
+        self._remember_clipboard(False, None)
+
+    def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
+        """Whether the clipboard content must not be handed to the model; never raises.
+
+        Private is content marked as not to be recorded, as password managers do, and content
+        whose owner window ``is_protected`` calls protected (the owner is often a hidden window
+        of the program that copied: its process is what tells). The assistant's own text
+        carries the same marks for another reason and is not private; what ``restore_clipboard``
+        put back is as private as it was when saved. Content that cannot be examined, because
+        another program keeps the clipboard open, counts as private.
+        """
+        try:
+            mark = self._clipboard_mark
+            if mark is not None and mark[0] == self._user32.GetClipboardSequenceNumber():
+                _number, private, owner = mark  # put there by this backend and unchanged since
+            else:
+                with self._clipboard():
+                    private = self._marked_private()
+                owner = self._owner_info(self._user32.GetClipboardOwner()) if is_protected and not private else None
+            return private or (owner is not None and is_protected is not None and bool(is_protected(owner)))
+        except Exception:
+            log.debug("The clipboard could not be examined; treating it as private", exc_info=True)
+            return True
+
+    def save_clipboard(self) -> SavedClipboard | None:
+        """A copy of everything on the clipboard that ``restore_clipboard`` can put back; None for nothing.
+
+        For a paste of the assistant's own text, which must not cost the user a picture or the
+        files they copied. Kept are the formats whose data is a block of memory, up to 96 MB in
+        all; see ``win32.keeps_clipboard_format``. Asking for each format makes the program that
+        copied render the ones it promised but has not provided yet.
+        """
+        with self._clipboard():
+            formats: list[int] = []
+            while len(formats) < _CLIPBOARD_MAX_FORMATS:
+                following = self._user32.EnumClipboardFormats(formats[-1] if formats else 0)
+                if not following:
+                    break
+                formats.append(following)
+            items: list[tuple[int, bytes]] = []
+            total = 0
+            name = ctypes.create_unicode_buffer(256)
+            for clipboard_format in formats:
+                named = self._user32.GetClipboardFormatNameW(clipboard_format, name, len(name)) > 0
+                if not win32.keeps_clipboard_format(clipboard_format, name.value if named else ""):
+                    continue
+                memory = self._user32.GetClipboardData(clipboard_format)
+                size = self._kernel32.GlobalSize(memory) if memory else 0
+                if not size or total + size > _CLIPBOARD_KEEP_BYTES:
+                    continue
+                source = self._kernel32.GlobalLock(memory)
+                if not source:
+                    continue
+                try:
+                    items.append((clipboard_format, ctypes.string_at(source, size)))
+                finally:
+                    self._kernel32.GlobalUnlock(memory)
+                total += size
+            if not items:
+                return None
+            private, owner = self._marked_private(), self._user32.GetClipboardOwner()
+        return SavedClipboard(tuple(items), private, self._owner_info(owner))
+
+    def restore_clipboard(self, saved: SavedClipboard | None) -> None:
+        """Put back what ``save_clipboard`` returned, kept out of clipboard history like the assistant's text.
+
+        The user's picture is in the history already, from when they copied it.
+        """
+        if saved is None or not saved.items:
+            return
+        with self._clipboard():
+            if not self._user32.EmptyClipboard():
+                raise BackendError(_CLIPBOARD_FAILED)
+            privacy = {self._user32.RegisterClipboardFormatW(name) for name in _CLIPBOARD_PRIVACY_FORMATS} - {0}
+            outcomes = [self._put_clipboard(number, data) for number, data in saved.items if number not in privacy]
+            if not any(outcomes):
+                raise BackendError(_CLIPBOARD_FAILED)
+            self._mark_private()
+        self._remember_clipboard(saved.private, saved.owner)
+
+    def _mark_private(self) -> None:
+        """Keep what was just put on the clipboard out of clipboard history and cloud sync; best effort."""
+        for name in _CLIPBOARD_PRIVACY_FORMATS:  # each holds a DWORD 0
+            registered = self._user32.RegisterClipboardFormatW(name)
+            if registered:
+                self._put_clipboard(registered, b"\0\0\0\0")
+
+    def _marked_private(self) -> bool:
+        """Whether the open clipboard holds content marked as not to be recorded.
+
+        ``ExcludeClipboardContentFromMonitorProcessing`` counts whatever it holds;
+        ``CanIncludeInClipboardHistory`` counts when its DWORD is 0 or cannot be read.
+        """
+        exclude, history = (self._user32.RegisterClipboardFormatW(name) for name in _CLIPBOARD_PRIVACY_FORMATS[:2])
+        if exclude and self._user32.IsClipboardFormatAvailable(exclude):
+            return True
+        if not history or not self._user32.IsClipboardFormatAvailable(history):
+            return False
+        memory = self._user32.GetClipboardData(history)
+        source = self._kernel32.GlobalLock(memory) if memory and self._kernel32.GlobalSize(memory) >= 4 else None
+        if not source:
+            return True
+        try:
+            return ctypes.string_at(source, 4) == b"\0\0\0\0"
+        finally:
+            self._kernel32.GlobalUnlock(memory)
+
+    def _owner_info(self, owner: int | None) -> WindowInfo | None:
+        """The clipboard owner window (``GetClipboardOwner``) described; None for none or one that is gone."""
+        if not owner or not self._user32.IsWindow(owner):
+            return None
+        return self._describe_window(owner, self._class_name(owner), False)
+
+    def _remember_clipboard(self, private: bool, owner: WindowInfo | None) -> None:
+        """Note what this backend has just put on the clipboard, for ``clipboard_is_private``.
+
+        The sequence number is read after closing the clipboard, in case Windows counts the
+        change only then. A change by another program in between shows as a clipboard owner:
+        after a change by this backend, which opens the clipboard without a window, there is none.
+        """
+        number = self._user32.GetClipboardSequenceNumber()
+        self._clipboard_mark = (number, private, owner) if number and not self._user32.GetClipboardOwner() else None
 
     def _put_clipboard(self, clipboard_format: int, data: bytes) -> bool:
         """Give ``data`` to the open clipboard; False when Windows refuses."""
@@ -567,6 +726,17 @@ class WindowsBackend(DesktopBackend):
 
     # ----------------------------------------------------------------- windows
     def list_windows(self) -> list[WindowInfo]:
+        return [info for info in self._top_level_windows(app_windows_only=True) if info.title]
+
+    def all_windows(self) -> list[WindowInfo]:
+        return self._top_level_windows(app_windows_only=False)
+
+    def _top_level_windows(self, app_windows_only: bool) -> list[WindowInfo]:
+        """Top-level windows on the screen, front-most first; with ``app_windows_only`` the Alt+Tab ones.
+
+        On the screen means visible, not cloaked (another virtual desktop, a suspended UWP
+        application) and not empty; minimised windows are included.
+        """
         handles: list[int] = []
 
         @win32.WNDENUMPROC
@@ -580,19 +750,19 @@ class WindowsBackend(DesktopBackend):
         front_root = self._user32.GetAncestor(front, win32.GA_ROOTOWNER) if front else None
         windows: list[WindowInfo] = []
         for handle in handles:  # EnumWindows reports in z-order, front-most first
-            if not self._user32.IsWindowVisible(handle):
+            if not self._user32.IsWindowVisible(handle) or self._cloaked(handle):
                 continue
             class_name = self._class_name(handle)
-            if not win32.is_app_window(
+            if app_windows_only and not win32.is_app_window(
                 visible=True,
                 owned=bool(self._user32.GetWindow(handle, win32.GW_OWNER)),
                 ex_style=self._user32.GetWindowLongW(handle, win32.GWL_EXSTYLE),
-                cloaked=self._cloaked(handle),
+                cloaked=False,
                 class_name=class_name,
             ):
                 continue
             info = self._describe_window(handle, class_name, handle in (front, front_root))
-            if info.title and info.rect.area:
+            if info.rect.area:
                 windows.append(info)
         return windows
 
@@ -616,6 +786,7 @@ class WindowsBackend(DesktopBackend):
             maximized=bool(self._user32.IsZoomed(window)),
             foreground=foreground,
             pid=pid,
+            class_name=class_name,
         )
 
     def _class_name(self, window: int) -> str:
@@ -806,14 +977,18 @@ class WindowsBackend(DesktopBackend):
         if client is None:
             return None
         window = self._user32.WindowFromPoint(win32.POINT(x, y))
-        return client.element_at(x, y, self._window_pid(window) if window else 0)
+        if not window:
+            return client.element_at(x, y, 0)
+        return client.element_at(x, y, self._window_pid(window), win_uia.is_chromium_window(self._class_name(window)))
 
     def focused_element(self) -> ElementInfo | None:
         client = self._uia_client()
         if client is None:
             return None
         window = self._user32.GetForegroundWindow()
-        return client.focused_element(self._window_pid(window) if window else 0)
+        if not window:
+            return client.focused_element(0)
+        return client.focused_element(self._window_pid(window), win_uia.is_chromium_window(self._class_name(window)))
 
     def _uia_client(self) -> win_uia.UiaClient | None:
         if self._uia is None and not self._uia_unavailable:
