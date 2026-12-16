@@ -144,6 +144,30 @@ jobs:
         shell: cmd
         run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --image-from desktop-failures 2
 
+      - name: Picture 1 from the checks
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --image-from desktop-shots 1
+
+      - name: Picture 2 from the checks
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --image-from desktop-shots 2
+
+      - name: Picture 3 from the checks
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --image-from desktop-shots 3
+
+      - name: Picture 4 from the checks
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --image-from desktop-shots 4
+
   install:
     name: Installer on a fresh machine
     runs-on: windows-2025

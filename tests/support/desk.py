@@ -227,3 +227,25 @@ def note(text: str) -> None:
     path = Path(os.environ.get("HAYATE_DESKTOP_NOTES", "desktop-notes.txt"))
     with path.open("a", encoding="utf-8") as fh:
         fh.write(text.rstrip() + "\n")
+
+
+def shot(name: str, rect: tuple[int, int, int, int] | None = None) -> None:
+    """Keep a picture of the screen (or of ``rect``: x, y, width, height) for the reader of the run."""
+    try:
+        import mss
+
+        folder = Path(os.environ.get("HAYATE_DESKTOP_SHOTS", "desktop-shots"))
+        folder.mkdir(parents=True, exist_ok=True)
+        with (getattr(mss, "MSS", None) or mss.mss)() as grabber:
+            screen = grabber.monitors[1]
+            area = screen
+            if rect is not None:
+                left, top = max(rect[0], screen["left"]), max(rect[1], screen["top"])
+                right = min(rect[0] + rect[2], screen["left"] + screen["width"])
+                bottom = min(rect[1] + rect[3], screen["top"] + screen["height"])
+                area = {"left": left, "top": top, "width": max(right - left, 1), "height": max(bottom - top, 1)}
+            grabbed = grabber.grab(area)
+        index = len(list(folder.glob("*.png"))) + 1
+        Image.frombytes("RGB", grabbed.size, grabbed.bgra, "raw", "BGRX").save(folder / f"{index:02d}_{name[:60]}.png")
+    except Exception as e:  # a missing picture must never fail a check
+        note(f"shot {name}: not taken ({e})")
