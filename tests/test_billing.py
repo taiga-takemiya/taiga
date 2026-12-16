@@ -332,32 +332,65 @@ def test_plan_only_hides_anthropic_profiles_from_claude_code(rig):
 
 
 # ---- the sign-in check --------------------------------------------------------------
-def test_the_sign_in_check_runs_alongside_the_connect(make_rig):
-    rig = make_rig()
-    seen = []
+def test_the_sign_in_check_runs_alongside_the_connect_on_the_same_executable(make_rig, monkeypatch):
+    asked, seen = [], []
 
-    def slow_check():
+    def auth_status(cli_path=None, timeout=20.0):
+        asked.append(cli_path)
         time.sleep(0.3)
         seen.append([c.connected for c in rig.hub.clients])
-        return PLAN_AUTH
+        return AuthStatus(cli_path, logged_in=True, method="claude.ai", provider="firstParty")
 
-    rig.controller._auth_check = slow_check
+    monkeypatch.setattr(session_module, "find_cli", lambda: "/found/claude")
+    monkeypatch.setattr(session_module, "auth_status", auth_status)
+    rig = make_rig()
+    rig.controller._auth_check = None  # as in the app: `claude auth status` of the executable found
     rig.start()
     assert seen == [[True]]  # Claude Code had started while the check ran
+    assert asked == ["/found/claude"] and rig.hub.clients[0].options.cli_path == "/found/claude"
     assert rig.log.of(SessionReady)[-1].plan_login
 
 
-def test_a_refused_sign_in_closes_the_session_started_alongside(make_rig):
-    rig = make_rig()
+def test_the_first_session_runs_the_executable_the_sign_in_check_asked(make_rig, monkeypatch):
+    monkeypatch.setattr(session_module, "find_cli", lambda: "/somewhere/else/claude")
+    checked = AuthStatus("/stand-in/claude", logged_in=True, method="claude.ai", provider="firstParty")
+    rig = make_rig(auth=checked)
+    seen = []
+    check = rig._auth
 
+    def slow_check():
+        time.sleep(0.2)
+        seen.append(len(rig.hub.clients))
+        return check()
+
+    rig.controller._auth_check = slow_check
+    rig.start()
+    assert seen == [0]  # nothing was started before the check had named its executable
+    assert [c.options.cli_path for c in rig.hub.clients] == ["/stand-in/claude"]
+
+
+def test_a_session_started_on_another_executable_than_the_check_asked_is_not_used(rig):
+    rig.auth = AuthStatus("/other/claude", logged_in=True, method="claude.ai", provider="firstParty")
+    rig.controller.new_conversation()
+    rig.wait(lambda: [c for c in rig.hub.clients if c.options.cli_path == "/other/claude" and c.connected], what="the session on the checked executable")
+    rig.wait(lambda: all(not c.connected for c in rig.hub.clients if c.options.cli_path != "/other/claude"), what="the others closed")
+    rig.idle()
+    rig.script(hello)
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "done"
+    assert [c.options.cli_path for c in rig.hub.clients if c.sent] == ["/other/claude"]
+
+
+def test_a_refused_sign_in_closes_the_session_started_alongside(rig):
     def slow_check():
         time.sleep(0.2)
         return AuthStatus("/fake/claude", logged_in=False)
 
     rig.controller._auth_check = slow_check
-    rig.start(Phase.NEEDS_LOGIN)
-    rig.wait(lambda: rig.hub.clients and rig.hub.clients[0].disconnected, what="the session closed")
-    assert unused(rig)
+    rig.controller.new_conversation()  # the executable is known now: it starts alongside the check
+    rig.wait(lambda: rig.controller.phase == Phase.NEEDS_LOGIN, what="signed out")
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].disconnected, what="the session closed")
+    assert rig.hub.clients[1].sent == [] and len(rig.log.of(SessionReady)) == 1
 
 
 def test_every_connection_checks_the_sign_in(rig):

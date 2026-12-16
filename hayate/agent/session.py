@@ -335,7 +335,7 @@ class AgentController:
         self._own_rects = own_rects
         self._timing = timing
         self._client_factory = client_factory or _default_client
-        self._auth_check = auth_check or auth_status
+        self._auth_check = auth_check  # None: ``auth_status`` on the executable the session is started with
         self._work_dir = work_dir or (app_dir() / "work")
         self._prompt_path = self._work_dir / "system_prompt.txt"
         self._tick = housekeeping_interval
@@ -696,7 +696,8 @@ class AgentController:
 
         Every connection asks Claude Code how it is signed in, alongside starting the session
         (so it adds no waiting): both answers are in before the session is used, and a
-        session the answers do not allow is closed unused.
+        session the answers do not allow is closed unused. The session always runs the
+        executable that the check of the same attempt examined.
         """
         if self._client is not None:
             return True
@@ -706,23 +707,34 @@ class AgentController:
         if self._executor is None:
             return False
 
-        cli_path = self._auth.cli_path if self._auth is not None and self._auth.cli_found else find_cli()
+        # Claude Code starts alongside the check only with the executable the check asks. An
+        # injected check names its executable in its answer alone: until it has answered once,
+        # nothing starts before it has.
+        known = self._auth.cli_path if self._auth is not None and self._auth.cli_found else None
+        cli_path = known or (find_cli() if self._auth_check is None else None)
         started = time.monotonic()
-        opening = self._spawn(self._open_client(settings, cli_path))
-        opening.add_done_callback(_retrieve)
+        opening = self._start_opening(settings, cli_path) if cli_path is not None else None
         try:
-            status = await _in_thread(self._auth_check)
+            status = await _in_thread(self._check_sign_in, cli_path)
         except BaseException:
-            self._discard(opening)
+            if opening is not None:
+                self._discard(opening)
             raise
         self._auth = status
         self._last_sign_in_check = time.monotonic()
+        if opening is not None and status.cli_path != cli_path:
+            log.warning("the sign-in check asked %s, not %s: starting that one instead", status.cli_path, cli_path)
+            self._discard(opening)
+            opening = None
         refusal = self._refusal(status)
         if refusal is not None:
             self._set_phase(*refusal)
-            self._discard(opening)
+            if opening is not None:
+                self._discard(opening)
             return False
         self._warn_expiry(status)
+        if opening is None:
+            opening = self._start_opening(settings, status.cli_path)
 
         try:
             client, info = await opening
@@ -757,6 +769,24 @@ class AgentController:
         if self.phase in (Phase.STARTING, Phase.NEEDS_LOGIN, Phase.ERROR):
             self._set_phase(Phase.IDLE)
         return True
+
+    def _cli_path(self) -> str | None:
+        """The Claude Code executable of the sessions: the one the last sign-in check asked."""
+        auth = self._auth
+        return auth.cli_path if auth is not None and auth.cli_found else find_cli()
+
+    def _check_sign_in(self, cli_path: str | None) -> AuthStatus:
+        """Ask how ``cli_path`` is signed in (blocks: runs on a thread of its own).
+
+        An injected check decides by itself which executable it asks, and says so in its answer.
+        """
+        check = self._auth_check
+        return auth_status(cli_path) if check is None else check()
+
+    def _start_opening(self, settings: Settings, cli_path: str | None) -> asyncio.Task:
+        opening = self._spawn(self._open_client(settings, cli_path))
+        opening.add_done_callback(_retrieve)
+        return opening
 
     def _refusal(self, status: AuthStatus) -> tuple[Phase, str] | None:
         """Why the sign-in check alone rules this connection out (None: the session decides)."""
@@ -832,7 +862,7 @@ class AgentController:
     async def _recheck_sign_in(self) -> None:
         """The periodic check while one session stays open: only for the expiry warning."""
         self._last_sign_in_check = time.monotonic()
-        status = await _in_thread(self._auth_check)
+        status = await _in_thread(self._check_sign_in, self._cli_path())
         if status.logged_in and not status.error:
             self._warn_expiry(status)
 
@@ -934,7 +964,7 @@ class AgentController:
             await asyncio.sleep(LOGIN_POLL_INTERVAL)
             if self._client is not None:
                 return
-            status = await _in_thread(self._auth_check)
+            status = await _in_thread(self._check_sign_in, self._cli_path())
             if status.logged_in and (status.plan_login or not self.store.get().plan_only):
                 self._post("recheck")
                 return
