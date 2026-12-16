@@ -1,0 +1,787 @@
+"""The billing guards of the agent controller ("plan only"), against the scripted session."""
+
+import asyncio
+import os
+import threading
+import time
+
+import pytest
+from claude_agent_sdk import SystemMessage
+
+from hayate import strings as S
+from hayate.agent import auth as auth_module
+from hayate.agent import session as session_module
+from hayate.agent.auth import BILLING_ENV_VARS, MODEL_ENV_VARS, AuthStatus
+from hayate.events import Notice, Phase, PhaseChanged, SessionReady, TaskStarted, UsageChanged
+from test_session import MODEL, PLAN_AUTH, PLAN_INFO, Rig, assistant, hello, rate, result, tool_use
+
+
+@pytest.fixture
+def make_rig(tmp_path, monkeypatch):
+    rigs = []
+
+    def make(**kw):
+        made = Rig(tmp_path, monkeypatch, **kw)
+        rigs.append(made)
+        return made
+
+    yield make
+    for made in rigs:
+        made.close()
+
+
+@pytest.fixture
+def rig(make_rig):
+    return make_rig().start()
+
+
+KEY_ACCOUNT = {"apiKeySource": "ANTHROPIC_API_KEY", "apiProvider": "firstParty"}
+PROFILE_ACCOUNT = {"apiProvider": "firstParty"}  # all a session on an Anthropic profile says about itself
+PROFILE_STATUS = AuthStatus("/fake/claude", logged_in=True, method="oauth_token", provider="firstParty")
+
+
+def credits_report(resets_at=None, **kw):
+    """What Claude Code reports once usage credits pay for the requests (the plan's window is used up)."""
+    return rate("rejected", rate_limit_type="five_hour", overage_status="allowed", resets_at=resets_at, raw={"isUsingOverage": True}, **kw)
+
+
+def switch(rig, **settings):
+    rig.store.update(**settings)
+    rig.controller.apply_settings()
+
+
+def until_reset(reset):
+    return S.CREDITS_UNTIL_RESET.format(time=session_module.clock_text(reset))
+
+
+def unused(rig):
+    return rig.log.of(SessionReady) == [] and all(c.sent == [] and not c.connected for c in rig.hub.clients)
+
+
+# ---- usage credits ------------------------------------------------------------------
+def test_after_credits_were_reported_nothing_more_is_sent_until_the_reset(rig):
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        yield assistant("続けます")
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    first = rig.finished(1)
+    assert (first.outcome, first.summary) == ("limit", S.OVERAGE_STOPPED.format(until=until_reset(reset)))
+    rig.idle()
+    rig.controller.submit("二つ目")  # 「続けて」 or anything else: it would be paid from credits
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1  # the second request never reached Claude Code
+    rig.idle()
+    paused = rig.log.of(UsageChanged)[-1]
+    assert (paused.status, paused.limit_type, paused.resets_at, paused.using_overage) == ("rejected", "five_hour", reset, False)
+
+
+def test_a_request_waiting_behind_the_billed_one_is_dropped_at_the_stop(rig):
+    reset = int(time.time()) + 3600
+
+    @rig.script
+    async def billed(client):
+        yield assistant("作業中")
+        await client.wait_interrupt()  # replaced by the second request
+        yield credits_report(reset)  # the response that was already on its way
+
+    rig.controller.submit("一つ目")
+    rig.wait(lambda: rig.log.of(TaskStarted) and rig.hub.sent_texts, what="the first request sent")
+    rig.controller.submit("二つ目")
+    first = rig.finished(1)
+    assert (first.outcome, first.summary) == ("limit", S.OVERAGE_STOPPED.format(until=until_reset(reset)))
+    rig.wait(lambda: [n for n in rig.log.of(Notice) if n.message == S.CREDITS_HOLD.format(until=until_reset(reset))], what="why")
+    rig.idle()
+    assert len(rig.hub.sent_texts) == 1 and [t.text for t in rig.log.of(TaskStarted)] == ["一つ目"]
+
+
+def test_credits_for_the_model_in_use_hold_that_model_only(rig):
+    # overageInUse: credits pay for this model although the plan is not used up (a model the
+    # plan covers only up to a point).
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.2, resets_at=reset, raw={"isUsingOverage": False, "overageInUse": True})
+        yield assistant("終わりました")
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    done = rig.finished()
+    hold = rig.controller._holds["sonnet"]
+    assert abs(hold.until - (time.time() + session_module.CREDITS_HOLD_MODEL_GUESS)) < 60  # not the plan's reset
+    until = S.CREDITS_MODEL_UNTIL_GUESS.format(time=session_module.clock_text(hold.until), model="Sonnet")
+    assert (done.outcome, done.summary) == ("limit", S.OVERAGE_STOPPED_MODEL.format(until=until, model="Sonnet"))
+    assert rig.hub.clients[0].interrupts == 1 and rig.log.of(UsageChanged)[0].using_overage is True
+    rig.idle()
+    # The panel goes on showing the plan's own figures: its limit is not reached.
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.utilization, shown.resets_at, shown.using_overage) == ("allowed", "five_hour", 0.2, reset, False)
+    rig.controller.submit("もう一度")
+    again = rig.finished(2)
+    assert (again.outcome, again.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Sonnet"))
+    rig.idle()
+    switch(rig, model="haiku")  # what the message suggests
+    rig.wait(lambda: rig.hub.clients[0].models == ["haiku"], what="the model switched")
+    rig.script(hello)
+    rig.controller.submit("ハイクで")
+    assert rig.finished(3).outcome == "done"
+    assert len(rig.hub.sent_texts) == 2
+
+
+def open_windows(reset):
+    """The plan's own windows as Claude Code reports them alongside any limit: neither used up."""
+    return {"five_hour": {"utilization": 0.3, "resetsAt": int(time.time()) + 3600}, "seven_day": {"utilization": 0.5, "resetsAt": reset - 86400}}
+
+
+def test_credits_for_a_models_own_weekly_limit_hold_that_model_only(make_rig):
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset,
+                   raw={"isUsingOverage": True, "unifiedWindows": open_windows(reset)})
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    first = rig.finished(1)
+    until = S.CREDITS_MODEL_UNTIL_RESET.format(time=session_module.clock_text(reset), model="Opus")
+    assert (first.outcome, first.summary) == ("limit", S.OVERAGE_STOPPED_MODEL.format(until=until, model="Opus"))
+    rig.idle()
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at, shown.using_overage) == ("rejected", "seven_day_opus", reset, False)
+    switch(rig, model="sonnet")
+    rig.wait(lambda: rig.hub.clients[0].models == ["sonnet"], what="the model switched")
+
+    @rig.script
+    async def on_plan(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.31)
+        yield assistant("ソネットで実行しました")
+
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).summary == "ソネットで実行しました"
+    rig.idle()
+    switch(rig, model="opus")  # back to the model credits pay for
+    rig.wait(lambda: rig.hub.clients[0].models == ["sonnet", "opus"], what="the model switched back")
+    rig.controller.submit("三つ目")
+    third = rig.finished(3)
+    assert (third.outcome, third.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Opus"))
+    assert len(rig.hub.sent_texts) == 2
+
+
+@pytest.mark.parametrize("windows", [None, "five_hour_used_up"])
+def test_a_models_weekly_limit_holds_every_model_unless_the_plan_is_shown_open(make_rig, windows):
+    # Claude Code names the used-up window that resets last: a used-up 5-hour window can
+    # hide behind the weekly Opus one, and then every model would be paid from credits.
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+    raw = {"isUsingOverage": True}
+    if windows:
+        raw["unifiedWindows"] = {**open_windows(reset), "five_hour": {"utilization": 1.0, "resetsAt": int(time.time()) + 3600}}
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset, raw=raw)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).summary == S.OVERAGE_STOPPED.format(until=until_reset(reset))
+    rig.idle()
+    switch(rig, model="sonnet")
+    rig.wait(lambda: rig.hub.clients[0].models == ["sonnet"], what="the model switched")
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_the_plan_serving_another_model_narrows_the_hold_to_the_model_whose_limit_it_was(make_rig):
+    # Held for every model on the weekly Opus limit; without "plan only" Sonnet then runs on
+    # the plan, so the plan's own windows are open. The Opus limit may still be used up.
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset, raw={"isUsingOverage": True})
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).summary == S.OVERAGE_STOPPED.format(until=until_reset(reset))
+    rig.idle()
+    switch(rig, plan_only=False, model="sonnet")
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session without plan only")
+    rig.idle()
+
+    @rig.script
+    async def on_plan(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.3)
+        yield assistant("ソネットで実行しました")
+
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).summary == "ソネットで実行しました"
+    rig.idle()
+    switch(rig, plan_only=True)
+    rig.wait(lambda: len(rig.hub.clients) == 3 and rig.hub.clients[2].connected, what="the session with plan only")
+    rig.idle()
+    switch(rig, model="opus")
+    rig.wait(lambda: rig.hub.clients[2].models == ["opus"], what="the model switched")
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "seven_day_opus", reset)
+    rig.controller.submit("三つ目")
+    third = rig.finished(3)
+    until = S.CREDITS_MODEL_UNTIL_RESET.format(time=session_module.clock_text(reset), model="Opus")
+    assert (third.outcome, third.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Opus"))
+    assert len(rig.hub.sent_texts) == 2
+    switch(rig, model="sonnet")
+    rig.wait(lambda: rig.hub.clients[2].models == ["opus", "sonnet"], what="the model switched back")
+    rig.script(hello)
+    rig.controller.submit("四つ目")
+    assert rig.finished(4).outcome == "done"
+
+
+def test_switching_plan_only_off_and_on_again_keeps_the_hold(rig):
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    switch(rig, plan_only=False)  # the user opens the settings, switches it off ...
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session without plan only")
+    rig.idle()
+    switch(rig, plan_only=True)  # ... and changes their mind before sending anything
+    rig.wait(lambda: len(rig.hub.clients) == 3 and rig.hub.clients[2].connected, what="the session with plan only")
+    rig.idle()
+    shown = rig.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "five_hour", reset)
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_the_hold_outlasts_a_restart(make_rig):
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    rig.close()  # Hayate quits (the PC shut down for the night, say)
+
+    again = make_rig().start()  # the same work folder
+    shown = again.log.of(UsageChanged)[-1]
+    assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "five_hour", reset)
+    again.controller.submit("二つ目")
+    done = again.finished(1)
+    assert (done.outcome, done.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert again.hub.sent_texts == []
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    "[]",
+    '{"until": 1}',
+    '[{"until": 1, "reset_known": true, "model": "", "usage": {"status": "rejected"}}]',  # long over
+    '[{"until": 1e12, "reset_known": true, "model": "", "usage": {"status": "rejected"}}]',  # not believable
+    '[{"until": "soon", "model": "", "usage": {"status": "rejected"}}]',
+])
+def test_a_kept_hold_that_is_over_or_broken_is_dropped(make_rig, tmp_path, content):
+    kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE
+    kept.parent.mkdir(parents=True)
+    kept.write_text(content, encoding="utf-8")
+    rig = make_rig().start()
+    assert not kept.exists()
+    rig.script(hello)
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "done"
+
+
+@pytest.mark.parametrize("jump", [4 * 3600, -4 * 3600])
+def test_moving_the_pcs_clock_does_not_end_the_hold_early(rig, monkeypatch, jump):
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    real = time.time
+    monkeypatch.setattr(session_module.time, "time", lambda: real() + jump)
+    time.sleep(0.3)  # a few housekeeping rounds with the moved clock
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert second.outcome == "limit" and len(rig.hub.sent_texts) == 1
+    hold = rig.controller._holds[""]
+    # Ends when the later of the two clocks says so: the reset by the old clock, and by the new one.
+    assert hold.until >= reset + max(jump, 0) - 60 and hold.deadline - session_module._awake() >= 3 * 3600 + max(-jump, 0) - 60
+
+
+def test_a_hold_ends_at_its_time_while_the_pc_sleeps(rig, monkeypatch):
+    reset = int(time.time()) + 2 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    real_time, real_awake = time.time, session_module._awake
+    monkeypatch.setattr(session_module.time, "time", lambda: real_time() + 3 * 3600)  # three hours asleep:
+    monkeypatch.setattr(session_module, "_awake", lambda: real_awake() + 3 * 3600)  # both clocks went on
+    rig.wait(lambda: rig.log.of(UsageChanged)[-1].status == "allowed", what="the hold to end")
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="a fresh session")
+    rig.idle()
+    rig.script(hello)
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).outcome == "done"
+
+
+def test_the_hold_ends_when_its_time_has_come(rig):
+    reset = int(time.time()) + 2
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.wait(lambda: rig.log.of(UsageChanged)[-1].status == "allowed", timeout=5, what="the hold to end")
+    assert time.time() >= reset
+    # A fresh Claude Code takes the next request: the old one would not report again what it
+    # has reported, were credits still to pay.
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="a fresh session")
+    rig.script(hello)
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).outcome == "done" and len(rig.hub.clients[1].sent) == 1
+
+
+def test_with_plan_only_off_a_task_carried_by_credits_is_done(make_rig):
+    rig = make_rig(plan_only=False).start()
+    reset = int(time.time()) + 3600
+
+    @rig.script
+    async def on_credits(client):
+        yield credits_report(reset)  # the real shape: status "rejected" while credits carry the requests
+        yield tool_use()
+        await rig.hub.runtime.computer({"actions": [{"action": "left_click", "coordinate": [460, 320]}]})
+        yield credits_report(reset)
+        yield assistant("OKを押しました")
+
+    rig.controller.submit("OKを押して")
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("done", "OKを押しました") and rig.pressed == ["OK"]
+    assert rig.hub.clients[0].interrupts == 0
+    rig.script(hello)
+    rig.controller.submit("もう一度")
+    assert rig.finished(2).outcome == "done"
+    (notice,) = [n for n in rig.log.of(Notice) if n.message == S.CREDITS_IN_USE]  # once, not per report
+    assert notice.level == "warn"
+
+
+def test_switching_plan_only_off_lets_credits_pay_and_on_again_holds(rig):
+    reset = int(time.time()) + 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    switch(rig, plan_only=False)  # what OVERAGE_STOPPED tells the user to do
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session without plan only")
+
+    @rig.script
+    async def on_credits(client):
+        yield credits_report(reset)
+        yield assistant("続きをやりました")
+
+    rig.controller.submit("続けて")
+    assert rig.finished(2).summary == "続きをやりました"
+    rig.idle()
+    switch(rig, plan_only=True)
+    rig.wait(lambda: len(rig.hub.clients) == 3 and rig.hub.clients[2].connected, what="the session with plan only")
+    rig.controller.submit("三つ目")
+    third = rig.finished(3)
+    assert (third.outcome, third.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 2
+
+
+def test_a_report_of_the_plan_serving_again_ends_the_hold(make_rig):
+    rig = make_rig(plan_only=False).start()
+
+    @rig.script
+    async def on_credits(client):
+        yield credits_report(int(time.time()) + 3600)
+        yield assistant("一つ目")
+
+    @rig.script
+    async def on_plan(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.05)  # a new window
+        yield assistant("二つ目")
+
+    rig.controller.submit("一")
+    rig.finished(1)
+    rig.controller.submit("二")
+    rig.finished(2)
+    rig.idle()
+    switch(rig, plan_only=True)
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session with plan only")
+    rig.script(hello)
+    rig.controller.submit("三")
+    assert rig.finished(3).outcome == "done"
+
+
+# ---- switching "plan only" on while a request runs ---------------------------------------
+def test_switching_plan_only_on_holds_for_the_running_request(make_rig):
+    rig = make_rig(plan_only=False).start()
+    switched = threading.Event()
+
+    @rig.script
+    async def working(client):
+        yield assistant("作業中")
+        while not switched.is_set():
+            await asyncio.sleep(0.005)
+        yield credits_report(int(time.time()) + 3600)
+        yield assistant("終わりました")
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: rig.hub.sent_texts, what="the request sent")
+    switch(rig, plan_only=True)
+    rig.wait(lambda: rig.controller._settings_dirty, what="the change noted")
+    switched.set()
+    done = rig.finished()
+    assert done.outcome == "limit" and done.summary.startswith(S.OVERAGE_STOPPED.split("{")[0])
+    assert rig.hub.clients[0].interrupts == 1
+
+
+def test_switching_plan_only_on_stops_a_request_running_on_credits_at_once(make_rig):
+    rig = make_rig(plan_only=False).start()
+    reset = int(time.time()) + 3600
+
+    @rig.script
+    async def on_credits(client):
+        yield credits_report(reset)
+        yield assistant("作業中")
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: [n for n in rig.log.of(Notice) if n.message == S.CREDITS_IN_USE], what="credits in use")
+    switch(rig, plan_only=True)  # no further report needed
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("limit", S.CREDITS_STOPPED_FOR_PLAN_ONLY.format(until=until_reset(reset)))
+    assert rig.hub.clients[0].interrupts == 1
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session with plan only")
+    rig.controller.submit("次")
+    nxt = rig.finished(2)
+    assert (nxt.outcome, nxt.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_switching_plan_only_on_in_the_store_alone_holds_at_the_last_moment(make_rig, monkeypatch):
+    # The settings dialog saves before it tells the controller: the store already says
+    # "plan only" while the request takes its first look.
+    rig = make_rig(plan_only=False).start()
+    reset = int(time.time()) + 3600
+
+    @rig.script
+    async def on_credits(client):
+        yield credits_report(reset)
+        yield assistant("済みました")
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "done"
+    rig.idle()
+    executor = rig.controller._executor
+    look = executor.look
+
+    def look_while_saved(*args, **kwargs):
+        rig.store.update(plan_only=True)  # no apply_settings() (yet)
+        return look(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "look", look_while_saved)
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_switching_plan_only_on_in_the_store_alone_holds_for_a_key_the_session_reports(make_rig):
+    rig = make_rig(plan_only=False).start()
+    saved = threading.Event()
+
+    @rig.script
+    async def on_a_key(client):
+        yield assistant("作業中")
+        while not saved.is_set():
+            await asyncio.sleep(0.005)
+        yield SystemMessage(subtype="init", data={"apiKeySource": "ANTHROPIC_API_KEY", "tools": []})
+        yield assistant("続けます")
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: rig.hub.sent_texts, what="the request sent")
+    rig.store.update(plan_only=True)  # no apply_settings()
+    saved.set()
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("error", S.NOT_PLAN_LOGIN.format(found="（環境変数 ANTHROPIC_API_KEY の APIキー）"))
+    assert rig.hub.clients[0].interrupts == 1
+    rig.wait(lambda: rig.controller.phase == Phase.ERROR, what="the session dropped")
+
+
+def test_a_sign_in_check_that_finds_a_key_outweighs_the_plan_the_session_names(make_rig):
+    key = AuthStatus("/fake/claude", logged_in=True, method="claude.ai", provider="firstParty", api_key_source="ANTHROPIC_API_KEY")
+    rig = make_rig(auth=key, plan_only=False).start()  # PLAN_INFO: the session names Claude Max
+    ready = rig.log.of(SessionReady)[-1]
+    assert ready.plan_login is False and ready.plan == ""
+    assert [n for n in rig.log.of(Notice) if n.message == S.NOT_PLAN_WARNING.format(found="（環境変数 ANTHROPIC_API_KEY の APIキー）")]
+
+
+def test_switching_plan_only_on_stops_a_request_on_another_credential(make_rig):
+    rig = make_rig(plan_only=False)
+    rig.hub.server_info = {**PLAN_INFO, "account": KEY_ACCOUNT}
+    rig.start()
+
+    @rig.script
+    async def working(client):
+        yield assistant("作業中")
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: rig.hub.sent_texts, what="the request sent")
+    switch(rig, plan_only=True)
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("stopped", S.STOPPED_FOR_PLAN_ONLY)
+    rig.wait(lambda: rig.controller.phase == Phase.ERROR, what="the next connection refused")
+    assert rig.log.of(PhaseChanged)[-1].detail == S.NOT_PLAN_LOGIN.format(found="（環境変数 ANTHROPIC_API_KEY の APIキー）")
+
+
+# ---- proof of the plan --------------------------------------------------------------
+def test_an_unproven_token_is_refused_when_plan_only(make_rig):
+    rig = make_rig(auth=PROFILE_STATUS)
+    rig.hub.server_info = {**PLAN_INFO, "account": PROFILE_ACCOUNT}
+    rig.start(Phase.ERROR)
+    assert rig.log.of(PhaseChanged)[-1].detail == S.NOT_PLAN_LOGIN.format(found="（種類を確認できないトークン）")
+    rig.wait(lambda: unused(rig), what="the session closed unused")
+    rig.controller.submit("やって")
+    rig.wait(lambda: [n for n in rig.log.of(Notice) if n.level == "error"], what="error notice")
+    assert rig.hub.sent_texts == []
+
+
+def test_an_unproven_token_runs_with_a_warning_without_plan_only(make_rig):
+    rig = make_rig(auth=PROFILE_STATUS, plan_only=False)
+    rig.hub.server_info = {**PLAN_INFO, "account": PROFILE_ACCOUNT}
+    rig.start()
+    ready = rig.log.of(SessionReady)[-1]
+    assert ready.plan_login is False
+    assert [n for n in rig.log.of(Notice) if n.message == S.NOT_PLAN_WARNING.format(found="（種類を確認できないトークン）")]
+
+
+def test_an_unreadable_sign_in_check_leaves_the_proof_to_the_session(make_rig):
+    rig = make_rig(auth=AuthStatus("/fake/claude", error="unreadable"))
+    rig.hub.server_info = {**PLAN_INFO, "account": PROFILE_ACCOUNT}
+    rig.start(Phase.ERROR)
+    assert rig.log.of(PhaseChanged)[-1].detail == S.NOT_PLAN_LOGIN.format(found="")
+    rig.hub.server_info = dict(PLAN_INFO)  # a plan's name in the session's own report
+    rig.controller.recheck_login()
+    rig.idle()
+    assert rig.log.of(SessionReady)[-1] == SessionReady(MODEL, True, "2.1.350", "Claude Max")
+
+
+def test_a_plan_claude_code_has_no_name_for_is_proven_by_the_sign_in_check(make_rig):
+    rig = make_rig()  # the check says: the stored claude.ai sign-in
+    rig.hub.server_info = {**PLAN_INFO, "account": {"subscriptionType": "Claude API", "apiProvider": "firstParty"}}
+    rig.start()
+    ready = rig.log.of(SessionReady)[-1]
+    assert ready.plan_login is True and ready.plan == ""
+
+
+def test_the_setup_token_is_the_plan(make_rig):
+    auth = AuthStatus("/fake/claude", logged_in=True, method="oauth_token", provider="firstParty", oauth_token_env=True)
+    rig = make_rig(auth=auth)
+    rig.hub.server_info = {**PLAN_INFO, "account": {"tokenSource": "CLAUDE_CODE_OAUTH_TOKEN", "apiProvider": "firstParty"}}
+    rig.start()
+    assert rig.log.of(SessionReady)[-1].plan_login is True
+
+
+def test_plan_only_hides_anthropic_profiles_from_claude_code(rig):
+    (call,) = rig.sanitized
+    assert call["profile_dir"] == rig.controller._work_dir / session_module.PROFILE_DIR_NAME
+    assert call["kept"] is rig.controller._kept_env
+
+
+# ---- the sign-in check --------------------------------------------------------------
+def test_the_sign_in_check_runs_alongside_the_connect_on_the_same_executable(make_rig, monkeypatch):
+    asked, seen = [], []
+
+    def auth_status(cli_path=None, timeout=20.0):
+        asked.append(cli_path)
+        time.sleep(0.3)
+        seen.append([c.connected for c in rig.hub.clients])
+        return AuthStatus(cli_path, logged_in=True, method="claude.ai", provider="firstParty")
+
+    monkeypatch.setattr(session_module, "find_cli", lambda: "/found/claude")
+    monkeypatch.setattr(session_module, "auth_status", auth_status)
+    rig = make_rig()
+    rig.controller._auth_check = None  # as in the app: `claude auth status` of the executable found
+    rig.start()
+    assert seen == [[True]]  # Claude Code had started while the check ran
+    assert asked == ["/found/claude"] and rig.hub.clients[0].options.cli_path == "/found/claude"
+    assert rig.log.of(SessionReady)[-1].plan_login
+
+
+def test_the_first_session_runs_the_executable_the_sign_in_check_asked(make_rig, monkeypatch):
+    monkeypatch.setattr(session_module, "find_cli", lambda: "/somewhere/else/claude")
+    checked = AuthStatus("/stand-in/claude", logged_in=True, method="claude.ai", provider="firstParty")
+    rig = make_rig(auth=checked)
+    seen = []
+    check = rig._auth
+
+    def slow_check():
+        time.sleep(0.2)
+        seen.append(len(rig.hub.clients))
+        return check()
+
+    rig.controller._auth_check = slow_check
+    rig.start()
+    assert seen == [0]  # nothing was started before the check had named its executable
+    assert [c.options.cli_path for c in rig.hub.clients] == ["/stand-in/claude"]
+
+
+def test_a_session_started_on_another_executable_than_the_check_asked_is_not_used(rig):
+    rig.auth = AuthStatus("/other/claude", logged_in=True, method="claude.ai", provider="firstParty")
+    rig.controller.new_conversation()
+    rig.wait(lambda: [c for c in rig.hub.clients if c.options.cli_path == "/other/claude" and c.connected], what="the session on the checked executable")
+    rig.wait(lambda: all(not c.connected for c in rig.hub.clients if c.options.cli_path != "/other/claude"), what="the others closed")
+    rig.idle()
+    rig.script(hello)
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "done"
+    assert [c.options.cli_path for c in rig.hub.clients if c.sent] == ["/other/claude"]
+
+
+def test_a_refused_sign_in_closes_the_session_started_alongside(rig):
+    def slow_check():
+        time.sleep(0.2)
+        return AuthStatus("/fake/claude", logged_in=False)
+
+    rig.controller._auth_check = slow_check
+    rig.controller.new_conversation()  # the executable is known now: it starts alongside the check
+    rig.wait(lambda: rig.controller.phase == Phase.NEEDS_LOGIN, what="signed out")
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].disconnected, what="the session closed")
+    assert rig.hub.clients[1].sent == [] and len(rig.log.of(SessionReady)) == 1
+
+
+def test_every_connection_checks_the_sign_in(rig):
+    calls = rig.auth_calls
+    rig.controller.new_conversation()
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the fresh session")
+    assert rig.auth_calls == calls + 1
+
+
+def test_the_expiry_is_checked_again_while_idle(make_rig, monkeypatch):
+    monkeypatch.setattr(session_module, "SIGN_IN_RECHECK_INTERVAL", 0.2)
+    rig = make_rig().start()
+    assert not [n for n in rig.log.of(Notice) if "有効期限" in n.message]
+    rig.auth = AuthStatus("/fake/claude", logged_in=True, method="claude.ai", provider="firstParty", expires_at=time.time() + 3600)
+    rig.wait(lambda: [n for n in rig.log.of(Notice) if n.message == S.LOGIN_EXPIRING_SOON], what="the warning")
+    time.sleep(0.5)
+    assert len([n for n in rig.log.of(Notice) if "有効期限" in n.message]) == 1  # once per stage
+    assert len(rig.hub.clients) == 1  # no new session for it
+
+
+@pytest.mark.parametrize("days, text", [
+    (2.5, S.LOGIN_EXPIRING.format(days=2)),
+    (0.4, S.LOGIN_EXPIRING_SOON),  # not "あと0日ほど"
+    (-0.1, S.LOGIN_EXPIRED),
+])
+def test_expiry_warning_wording(make_rig, days, text):
+    auth = AuthStatus("/fake/claude", logged_in=True, method="claude.ai", provider="firstParty", expires_at=time.time() + days * 86400)
+    rig = make_rig(auth=auth).start()
+    assert [n.message for n in rig.log.of(Notice) if "有効期限" in n.message] == [text]
+
+
+def test_the_sign_in_from_hayate_is_awaited_until_it_is_the_plan(make_rig, monkeypatch):
+    monkeypatch.setattr(session_module, "LOGIN_POLL_INTERVAL", 0.05)
+    monkeypatch.setattr(session_module, "start_login", lambda cli_path=None: True)
+    console = AuthStatus("/fake/claude", logged_in=True, method="api_key", provider="firstParty", api_key_source="/login managed key")
+    rig = make_rig(auth=console).start(Phase.ERROR)
+    rig.controller.open_login()
+    rig.wait(lambda: [n for n in rig.log.of(Notice) if n.message == S.LOGIN_STARTED], what="the sign-in opened")
+    calls = rig.auth_calls
+    rig.wait(lambda: rig.auth_calls >= calls + 3, what="the poll going on")
+    assert rig.controller.phase == Phase.ERROR and rig.log.of(SessionReady) == []
+    rig.auth = PLAN_AUTH  # the browser sign-in to the plan has completed
+    rig.idle()
+    assert rig.log.of(SessionReady)[-1].plan_login
+
+
+# ---- the environment ----------------------------------------------------------------
+def test_switching_plan_only_off_gives_the_environment_back(make_rig, monkeypatch):
+    for name in (*BILLING_ENV_VARS, *MODEL_ENV_VARS, auth_module.PROFILE_DIR_VAR):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
+    rig = make_rig()
+    monkeypatch.setattr(session_module, "sanitize_environment", auth_module.sanitize_environment)  # the real one
+
+    def check():
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            return AuthStatus("/fake/claude", logged_in=True, method="api_key", provider="firstParty", api_key_source="ANTHROPIC_API_KEY")
+        return AuthStatus("/fake/claude", logged_in=False)
+
+    rig.controller._auth_check = check
+    rig.hub.server_info = {**PLAN_INFO, "account": KEY_ACCOUNT}
+    rig.start(Phase.NEEDS_LOGIN)
+    profiles = rig.controller._work_dir / session_module.PROFILE_DIR_NAME
+    assert "ANTHROPIC_API_KEY" not in os.environ and os.environ[auth_module.PROFILE_DIR_VAR] == str(profiles)
+    assert [n for n in rig.log.of(Notice) if n.message == S.API_KEY_REMOVED.format(names="ANTHROPIC_API_KEY")]
+
+    switch(rig, plan_only=False)  # no session exists: the key comes back before the check
+    rig.idle()
+    assert os.environ.get("ANTHROPIC_API_KEY") == "sk-ant-test-not-a-key" and auth_module.PROFILE_DIR_VAR not in os.environ
+    assert rig.log.of(SessionReady)[-1].plan_login is False
+
+    switch(rig, plan_only=True)
+    rig.wait(lambda: rig.controller.phase == Phase.NEEDS_LOGIN, what="signed out without the key")
+    assert "ANTHROPIC_API_KEY" not in os.environ
+
+
+# ---- wording --------------------------------------------------------------------------
+def test_a_rate_limit_outside_the_plan_is_not_called_the_plans_limit(make_rig):
+    rig = make_rig(plan_only=False)
+    rig.hub.server_info = {**PLAN_INFO, "account": KEY_ACCOUNT}
+    rig.start()
+
+    @rig.script
+    async def limited(client):
+        yield assistant("Rate limited", error="rate_limit", model="<synthetic>")
+        yield result(is_error=True)
+
+    rig.controller.submit("やって")
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("limit", S.MODEL_ERROR["rate_limit"])

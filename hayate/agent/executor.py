@@ -5,8 +5,9 @@ This is the part that turns "left_click (812, 440)" into real input, safely:
 * nothing is clicked unless the pixels around the target still look the way they did in
   the screenshot the model based its decision on;
 * every action passes the code-level ``Policy`` and may need the user's approval;
-* the ``RunGuard`` is checked between all primitive steps, so Stop / Esc / grabbing the
-  mouse ends the run within a few milliseconds and no key or button stays held;
+* the ``RunGuard`` is checked between all primitive steps and once more right before
+  anything is injected, so Stop / Esc / grabbing the mouse ends the run within a few
+  milliseconds, nothing more is pressed, moved or typed, and no key or button stays held;
 * after the batch the screen is given a moment to settle and a fresh screenshot is
   attached, so the model never needs a separate "take a screenshot" round trip.
 
@@ -17,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import queue
+import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Iterator, Protocol
@@ -136,13 +139,29 @@ class BatchResult:
 
 
 class DesktopWorker:
-    """Owns the one thread that talks to the desktop backend."""
+    """Owns the one thread that talks to the desktop backend.
+
+    Calls run one after the other in the order they were submitted. The thread is a plain
+    daemon thread, not a thread pool: pool threads are joined when the interpreter exits,
+    so a single desktop call that never returns would keep the application from quitting.
+    """
 
     def __init__(self) -> None:
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hayate-desktop")
+        self._calls: queue.SimpleQueue[tuple[Future, Callable[..., Any], tuple, dict] | None] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._closed = False
 
     def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
-        return self._pool.submit(fn, *args, **kwargs)
+        future: Future = Future()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("the desktop worker has been shut down")
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._work, name="hayate-desktop", daemon=True)
+                self._thread.start()
+            self._calls.put((future, fn, args, kwargs))
+        return future
 
     def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return self.submit(fn, *args, **kwargs).result()
@@ -151,7 +170,34 @@ class DesktopWorker:
         return await asyncio.wrap_future(self.submit(fn, *args, **kwargs))
 
     def shutdown(self) -> None:
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        """Drop the calls that have not started and let the thread end after the current one."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            while True:
+                try:
+                    item = self._calls.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+            self._calls.put(None)
+
+    def _work(self) -> None:
+        while True:
+            item = self._calls.get()
+            if item is None:
+                return
+            future, fn, args, kwargs = item
+            del item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as e:  # handed to whoever waits for the call, as a pool does
+                future.set_exception(e)
+            del future, fn, args, kwargs  # nothing of a finished call is kept alive while idle
 
 
 class ActionExecutor:
@@ -249,12 +295,13 @@ class ActionExecutor:
         target = next((w for handle in wanted if handle for w in candidates if w.handle == handle), None)
         if target is None:
             target = candidates[0] if candidates else None
-        if target is None or not self.backend.focus_window(target.handle):
-            return False
         try:
+            self.guard.check()  # a request that was stopped does not even change the active window
+            if target is None or not self.backend.focus_window(target.handle):
+                return False
             self.guard.sleep(self.timing.focus_wait)
         except RunStopped:
-            pass  # the caller notices the stop itself
+            return False  # the caller notices the stop itself
         return True
 
     # -------------------------------------------------------------- looking
@@ -278,8 +325,10 @@ class ActionExecutor:
             result.failed = True
             result.lines.append(f"Nothing was run: {e}")
             return result
-        if self.guard.stopped:
-            result.stopped = self.guard.reason
+        try:
+            self.guard.check()  # stopped, or the request this batch belongs to is already over
+        except RunStopped as stop:
+            result.stopped = stop.reason
             result.lines.append("Nothing was run: the user stopped the task.")
             return result
         if self._obs is None:
@@ -376,6 +425,7 @@ class ActionExecutor:
         """Ask the user; the takeover watch is paused while they answer."""
         if self.confirm_fn is None:
             return False
+        self.guard.check()  # a request that was stopped has nothing left to ask
         was_armed = self.guard.armed
         self.guard.disarm()
         self.release_all()
@@ -504,6 +554,7 @@ class ActionExecutor:
         if kind == "read_clipboard":
             return self._read_clipboard()
         if kind == "write_clipboard":
+            self.guard.check()
             self._pasted = self._clipboard_before_paste = None  # the model's own text stays
             self.backend.set_clipboard_text(action.text or "")
             return ""
@@ -527,11 +578,17 @@ class ActionExecutor:
             )
         return vp.to_screen(x, y)
 
+    # Everything that injects input asks the guard first. The checks between the steps of
+    # an action are not enough: a stop can arrive while a check that precedes the input
+    # (a hit test, a screenshot comparison) is inside a slow backend call, and the pointer
+    # must not jump or a key go down after that. Releasing never asks: it always happens.
     def _move(self, x: int, y: int) -> None:
+        self.guard.check()
         with self.guard.own_motion():
             self.backend.move(x, y)
 
     def _press_button(self, button: str) -> None:
+        self.guard.check()
         self.backend.mouse_down(button)  # type: ignore[arg-type]
         self._held_buttons.append(button)
 
@@ -541,6 +598,7 @@ class ActionExecutor:
             self._held_buttons.remove(button)
 
     def _key_down(self, key: str) -> None:
+        self.guard.check()
         if key == "esc":
             self.guard.note_escape()
         self.backend.key_down(key)
@@ -593,6 +651,7 @@ class ActionExecutor:
         under it; the panel then moves. If it found no room, pressing there would press the
         panel itself (its Stop button, say), so the action is refused instead.
         """
+        self.guard.check()  # a stopped request does not move the panel around either
         self.bridge.clear_points(points)
         clip = self._obs.region if self._obs is not None else Rect(points[0][0], points[0][1], 1, 1)
         own = self.observer.own_rects(clip)
@@ -640,6 +699,7 @@ class ActionExecutor:
             except Exception:
                 element = None
             self._enforce(self.policy.check_click(element, win), covered_by_batch=True)
+        self.guard.check()  # the calls above can be slow: a stop during them ends the action here
         return element
 
     # -------------------------------------------------------------- mouse
@@ -731,6 +791,7 @@ class ActionExecutor:
         dy = {"up": -1, "down": 1}.get(action.direction or "", 0)
         with self._holding(action.modifiers):
             for _ in range(action.amount):
+                self.guard.check()
                 self.backend.scroll(dx, dy)
                 self.guard.sleep(self.timing.scroll_gap)
         self._dirty = True
@@ -754,11 +815,13 @@ class ActionExecutor:
             target = self.observer.last_foreign_window
             if target is None:
                 target = next((w for w in self._windows() if not w.minimized), None)
+            self.guard.check()
             if target is not None and self.backend.focus_window(target.handle):
                 self.guard.sleep(self.timing.focus_wait)
             fg = self.backend.foreground_window()
             if fg is not None and self.observer.is_own(fg):
                 raise _Stop("keyboard focus is on this assistant's own panel. Click the window you want to type in first.")
+        self.guard.check()
         self.backend.prepare_input()
         return fg
 
@@ -777,6 +840,7 @@ class ActionExecutor:
                 self._paste(body)
             else:
                 for start in range(0, len(body), TYPE_CHUNK):
+                    self.guard.check()
                     self.backend.type_text(body[start:start + TYPE_CHUNK])
                     self.guard.sleep(self.timing.type_chunk_gap)
         if press_enter:
@@ -795,6 +859,7 @@ class ActionExecutor:
         the request ends.
         """
         current = self.backend.get_clipboard_text()
+        self.guard.check()
         if self._pasted is None or current != self._pasted:
             self._clipboard_before_paste = current
         self.backend.set_clipboard_text(text)
@@ -873,6 +938,7 @@ class ActionExecutor:
         self._enforce(self.policy.check_open(target))
         before = self.backend.foreground_window()
         before_handles = {w.handle for w in self._windows()}
+        self.guard.check()
         self.backend.open_target(target)
         self._dirty = True
         deadline = time.monotonic() + self.timing.open_wait
@@ -904,6 +970,7 @@ class ActionExecutor:
         if match is None:
             raise _Stop(f"no open window matches {wanted!r}.")
         self._enforce(self.policy.check_window(match))
+        self.guard.check()
         if not self.backend.focus_window(match.handle):
             raise _Stop(f'could not bring "{match.title[:60]}" to the front.')
         self._dirty = True

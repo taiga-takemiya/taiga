@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import threading
 
 import pytest
 
@@ -123,6 +124,37 @@ async def test_overlapping_calls_are_refused(h):
     assert texts(other) == [T.MSG_OVERLAP]
     assert images(await slow)
     assert h.fb.clicks() == []
+
+
+async def test_an_abandoned_call_counts_as_running_until_its_batch_is_over(h, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    run = h.executor.run
+
+    def slow_run(*args, **kwargs):  # the batch is inside a slow backend call
+        entered.set()
+        release.wait(5)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(h.executor, "run", slow_run)
+    call = asyncio.ensure_future(h.rt.computer({"actions": [{"action": "screenshot"}]}))
+    for _ in range(1000):  # until the worker has taken the batch (cancelled before, it never runs)
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert entered.is_set()
+    call.cancel()  # Claude Code abandons the call when it is interrupted
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert h.rt.busy
+    h.clock.now += 1.0
+    other = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [10, 10]}]})
+    assert texts(other) == [T.MSG_OVERLAP]
+    release.set()
+    for _ in range(200):
+        if not h.rt.busy:
+            break
+        await asyncio.sleep(0.01)
+    assert not h.rt.busy and h.fb.clicks() == []
 
 
 async def test_step_limit_refuses_further_calls_and_reports_a_stuck_model():

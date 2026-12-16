@@ -61,21 +61,85 @@ OUTCOME_ERROR = "エラーで中断しました: {message}"
 
 # ---- session / account ----------------------------------------------------------
 NEED_LOGIN = "Claude にサインインしていません。サインインしてください。"
-API_KEY_REMOVED = "APIキーの環境変数（{names}）を無効にしました。プランのサインインで動作します。"
-NOT_PLAN_LOGIN = "プランのサインイン以外の認証（{source}）が使われています。API課金になる可能性があります。"
+API_KEY_REMOVED = "課金先を切り替える環境変数（{names}）は、「プラン内のみで使う」がオンの間は使いません。使う場合は設定でオフにしてください。"
+# {found} is AUTH_FOUND with the name of what was found, or empty when it has no name in AUTH_SOURCES.
+NOT_PLAN_LOGIN = (
+    "プランのサインインか確認できない認証{found}のため、接続を止めています。"
+    "設定の「サインインし直す」でプランのアカウントにサインインするか、「プラン内のみで使う」をオフにしてください。"
+)
+NOT_PLAN_WARNING = (
+    "プランのサインインか確認できない認証{found}で動作しています。API の利用料金がかかる可能性があります。"
+    "プランの利用枠だけで使うには、設定で「プラン内のみで使う」をオンにしてください。"
+)
+AUTH_FOUND = "（{name}）"
+#: What authenticates, in words: never the internal values Claude Code reports.
+AUTH_SOURCES = {
+    "ANTHROPIC_API_KEY": "環境変数 ANTHROPIC_API_KEY の APIキー",
+    "api_key": "APIキー",
+    "apiKeyHelper": "apiKeyHelper の設定で得る APIキー",
+    "api_key_helper": "apiKeyHelper の設定で得る APIキー",
+    "/login managed key": "Claude Console の APIキー",
+    "ANTHROPIC_AUTH_TOKEN": "環境変数 ANTHROPIC_AUTH_TOKEN のトークン",
+    "oauth_token": "種類を確認できないトークン",
+    "profile": "Anthropic のプロファイル",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "外部から渡されたトークン",
+    "CCR_OAUTH_TOKEN_FILE": "外部から渡されたトークン",
+    "third_party": "他社のクラウドサービス",
+    "bedrock": "Amazon Bedrock",
+    "vertex": "Google Vertex AI",
+    "foundry": "Microsoft Foundry",
+    "anthropicAws": "Claude Platform on AWS",
+    "anthropicGoogleCloud": "Claude Platform on Google Cloud",
+    "mantle": "Amazon Bedrock（Mantle）",
+    "gateway": "クラウドのゲートウェイ",
+}
+AUTH_SOURCE_UNKNOWN = "種類を確認できない認証"
 LIMIT_REACHED = "プランの利用上限に達しました。{reset}"
 LIMIT_RESET_AT = "{time} にリセットされます。"
 LIMIT_WARNING = "プランの利用上限が近づいています（{percent}%）。"
-OVERAGE_STOPPED = "プラン外の追加利用（使用量クレジット）に切り替わるため停止しました。設定で「プラン内のみ」をオフにすると続行できます。"
+# {until} is CREDITS_UNTIL_RESET, or CREDITS_UNTIL_GUESS when Claude Code gave no reset time.
+OVERAGE_STOPPED = (
+    "プランの利用枠ではなく、使用量クレジット（課金）での利用に切り替わったため停止しました。"
+    "直前の1回分のやり取りは、クレジットで支払われた可能性があります。{until}"
+    "すぐに続けるには、設定で「プラン内のみで使う」をオフにしてください。"
+)
+CREDITS_HOLD = (
+    "今は使用量クレジット（課金）での利用になるため、この依頼は実行しませんでした。{until}"
+    "すぐに続けるには、設定で「プラン内のみで使う」をオフにしてください。"
+)
+CREDITS_STOPPED_FOR_PLAN_ONLY = "「プラン内のみで使う」をオンにしたため、使用量クレジット（課金）で動いていた依頼を停止しました。{until}"
+CREDITS_UNTIL_RESET = "{time} にプランの利用枠がリセットされるまで、実行しません。"
+CREDITS_UNTIL_GUESS = "リセットの時刻が分からないため、{time} 頃まで実行しません。"
+# The same when only one model is paid from credits; {model} is a name from MODEL_NAMES.
+OVERAGE_STOPPED_MODEL = (
+    "{model} がプランの利用枠ではなく、使用量クレジット（課金）での利用に切り替わったため停止しました。"
+    "直前の1回分のやり取りは、クレジットで支払われた可能性があります。{until}"
+    "設定の「モデル」で別のモデルを選ぶと、プランの利用枠で続けられる場合があります。"
+)
+CREDITS_HOLD_MODEL = (
+    "今は {model} が使用量クレジット（課金）での利用になるため、この依頼は実行しませんでした。{until}"
+    "設定の「モデル」で別のモデルを選ぶと、プランの利用枠で続けられる場合があります。"
+)
+CREDITS_MODEL_UNTIL_RESET = "{time} に {model} の利用枠がリセットされるまで、{model} では実行しません。"
+CREDITS_MODEL_UNTIL_GUESS = "リセットの時刻が分からないため、{time} 頃まで {model} では実行しません。"
+MODEL_NAMES = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus"}
+CREDITS_IN_USE = "プランの利用枠ではなく、使用量クレジット（課金）で続けています。課金を止めるには、設定で「プラン内のみで使う」をオンにしてください。"
+STOPPED_FOR_PLAN_ONLY = (
+    "「プラン内のみで使う」をオンにしたため、プランのサインインか確認できない認証で動いていた依頼を停止しました。"
+    "プランのサインインで使える状態になったら、もう一度依頼してください。"
+)
 LIMIT_WARNING_PLAIN = "プランの利用上限が近づいています。"
-CREDITS_ENABLED_NOTE = " 使用量クレジットがオンになっているため、上限を超えると課金に切り替わります（「プラン内のみ」がオンなら Hayate は切り替わりを検知した時点で停止します）。"
+CREDITS_ENABLED_NOTE = " 使用量クレジットがオンになっているため、上限を超えると課金に切り替わります（「プラン内のみで使う」がオンならハヤテは切り替わりを検知した時点で停止します）。"
 CLI_NOT_FOUND = "Claude Code が見つかりません。README の手順でインストールしてください。"
 SESSION_LOST = "Claude との接続が切れました。再接続しています…"
 CONNECT_FAILED = "Claude を起動できませんでした: {message}"
 NO_RESPONSE = "Claude から応答がありません。通信環境を確認して、もう一度お試しください。"
 DESKTOP_INIT_FAILED = "画面操作の準備に失敗しました: {message}"
 DESKTOP_ERROR = "画面を取得できませんでした: {message}"
+DESKTOP_NOT_RESPONDING = "画面の操作が応答しません。操作先のアプリが固まっていないか確認して、もう一度お試しください。"
 LOGIN_EXPIRING = "Claude のサインインの有効期限があと{days}日ほどで切れます。設定の「サインインし直す」から更新してください。"
+LOGIN_EXPIRING_SOON = "Claude のサインインの有効期限がまもなく（1日以内に）切れます。設定の「サインインし直す」から更新してください。"
+LOGIN_EXPIRED = "Claude のサインインの有効期限が切れています。設定の「サインインし直す」からサインインし直してください。"
 LOGIN_COMMAND_HINT = "サインイン用の画面を開けませんでした。ターミナルで次のコマンドを実行してください:\n{command}"
 LOGIN_STARTED = "ブラウザーでサインインを完了してください。完了すると自動的に使えるようになります。"
 NOT_READY = "まだ準備ができていません。少し待ってからもう一度お試しください。"

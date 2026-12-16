@@ -12,6 +12,12 @@ Esc is watched for the whole task. The pointer is watched while the agent is act
 position farther than ``tolerance`` from that spot can only be the human, and the run
 stops. The agent's own pointer moves are bracketed by ``own_motion()`` so they are never
 mistaken for the user.
+
+Between ``end_task()`` and the next ``begin_task()`` the guard is *ended*: ``check()``
+raises, so work that is still on the worker thread for a request that is already over
+(the session died under it, say) stops at its next step instead of carrying on unwatched.
+A request that has to wait before it can run (for the session to connect, say) is watched
+with ``stand_by()``: Esc already stops it, and still nothing runs.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ class RunGuard:
         self._lock = threading.Lock()
         self._wake = threading.Event()  # set when a stop was requested (wakes sleepers)
         self._reason: StopReason | None = None
+        self._ended = False  # the last request is over: nothing may run for it any more
 
         self._active = False  # a task is running: Esc stops it
         self._armed = False  # the agent is acting: pointer movement by the human stops it
@@ -72,11 +79,11 @@ class RunGuard:
             self._thread = threading.Thread(target=self._watch, name="hayate-guard", daemon=True)
             self._thread.start()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 1.0) -> None:
         self._quit.set()
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
+            thread.join(timeout=timeout)
 
     # ---------------------------------------------------------------- state
     @property
@@ -88,27 +95,76 @@ class RunGuard:
         return self._reason is not None
 
     @property
+    def ended(self) -> bool:
+        """No request is running: the last one is over and the next has not begun to run."""
+        return self._ended
+
+    @property
     def armed(self) -> bool:
         return self._armed
 
-    def begin_task(self) -> None:
-        """A new request starts: forget any previous stop and watch the Esc key."""
+    @property
+    def watching(self) -> bool:
+        """The Esc key is watched: a request runs, or waits for its turn."""
+        return self._active
+
+    def stand_by(self, *, grace: bool = True) -> None:
+        """A request waits for its turn: watch the Esc key for it, but let nothing run yet.
+
+        Forgets the previous stop. ``check()`` keeps raising until ``begin_task()``, so
+        this never revives work an earlier request left behind. Without ``grace`` the Esc
+        grace is left as it was: the request was submitted a while ago (it is run again
+        after a reconnect), so an Esc now is meant for it.
+        """
         with self._lock:
             self._reason = None
-            self._wake.clear()
+            self._ended = True
+            self._wake.set()
             self._active = True
             self._armed = False
             self._busy = 0
             self._gen += 1
             self._expected = None
-            # An Esc that closed our own panel just now must not stop the new task.
-            self._ignore_escape_until = time.monotonic() + self._escape_grace
+            if grace:
+                # An Esc that closed our own panel just now must not stop the new task.
+                self._ignore_escape_until = time.monotonic() + self._escape_grace
 
-    def end_task(self) -> None:
+    def begin_task(self, *, keep_stop: bool = False) -> None:
+        """A request starts to run: watch the Esc key and let ``check()`` pass.
+
+        Any previous stop is forgotten. With ``keep_stop`` a request that was standing by
+        keeps a stop that arrived while it waited: it then starts as stopped.
+        """
+        with self._lock:
+            if not (keep_stop and self._active):
+                self._reason = None
+                # An Esc that closed our own panel just now must not stop the new task.
+                self._ignore_escape_until = time.monotonic() + self._escape_grace
+            self._ended = False
+            if self._reason is None:
+                self._wake.clear()
+            self._active = True
+            self._armed = False
+            self._busy = 0
+            self._gen += 1
+            self._expected = None
+
+    def end_task(self) -> StopReason | None:
+        """The request is over: Esc and the pointer are no longer watched.
+
+        Whatever still runs for it on the worker thread must not go on without that
+        watch, so from here on ``check()`` raises (and sleepers wake) until the next
+        ``begin_task()``. ``stopped`` and ``reason`` keep describing how the request
+        was stopped by the user, if it was; the reason at this moment is returned, so a
+        stop that comes later cannot be mistaken for this request's.
+        """
         with self._lock:
             self._active = False
             self._armed = False
             self._gen += 1
+            self._ended = True
+            self._wake.set()
+            return self._reason
 
     def cancel(self, reason: StopReason = "stopped") -> None:
         """Request the run to stop. Thread-safe; the first reason wins."""
@@ -126,10 +182,12 @@ class RunGuard:
                 pass
 
     def check(self) -> None:
-        """Raise ``RunStopped`` if the run was stopped."""
+        """Raise ``RunStopped`` if the run was stopped, or is over."""
         reason = self._reason
         if reason is not None:
             raise RunStopped(reason)
+        if self._ended:
+            raise RunStopped("stopped")
 
     def sleep(self, seconds: float) -> None:
         """Sleep that ends at once (raising) when the run is stopped."""
@@ -141,7 +199,7 @@ class RunGuard:
     def arm(self, cursor: tuple[int, int]) -> None:
         """Start watching the pointer. ``cursor`` is where the pointer is now."""
         with self._lock:
-            if self._reason is not None:
+            if self._reason is not None or self._ended:
                 return
             self._expected = cursor
             self._gen += 1

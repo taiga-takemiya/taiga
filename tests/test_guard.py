@@ -134,6 +134,65 @@ def test_escape_outside_a_task_is_ignored(setup):
     assert not guard.stopped
 
 
+def test_nothing_runs_for_a_request_that_is_over(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    assert guard.end_task() is None  # the request was not stopped by the user
+    assert guard.ended and not guard.stopped
+    with pytest.raises(RunStopped):
+        guard.check()
+    started = time.monotonic()
+    with pytest.raises(RunStopped):
+        guard.sleep(5)
+    assert time.monotonic() - started < 1
+    guard.arm(fb.cursor_pos())
+    assert not guard.armed
+    guard.begin_task()
+    assert not guard.ended
+    guard.check()
+
+
+def test_end_task_reports_the_stop_of_that_request_only(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.cancel("escape")
+    assert guard.end_task() == "escape"
+    guard.begin_task()
+    assert guard.end_task() is None
+    guard.cancel("mouse")  # after the request: not its stop
+    assert reasons == ["escape", "mouse"]
+
+
+def test_a_waiting_request_is_stopped_by_escape_and_starts_stopped(setup):
+    fb, guard, reasons = setup
+    guard.stand_by()
+    with pytest.raises(RunStopped):
+        guard.check()  # nothing runs while it waits
+    time.sleep(0.08)  # past the grace period
+    fb.user_holds_escape()
+    assert wait_until(lambda: guard.stopped)
+    assert reasons == ["escape"]
+    guard.begin_task(keep_stop=True)
+    with pytest.raises(RunStopped) as e:
+        guard.check()
+    assert e.value.reason == "escape"
+
+
+def test_a_waiting_request_that_was_not_stopped_starts_normally(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.cancel()
+    guard.end_task()
+    guard.stand_by()  # the stop of the previous request does not carry over
+    assert not guard.stopped
+    guard.begin_task(keep_stop=True)
+    guard.check()
+    guard.cancel()
+    guard.end_task()
+    guard.begin_task(keep_stop=True)  # it did not wait: an ordinary new start
+    assert not guard.stopped
+
+
 def test_own_escape_press_is_ignored_for_a_moment(setup):
     fb, guard, reasons = setup
     guard.begin_task()
