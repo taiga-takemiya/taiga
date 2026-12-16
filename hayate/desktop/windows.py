@@ -64,6 +64,7 @@ _CLIPBOARD_KEEP_BYTES = 96 * 1024 * 1024  # what a saved clipboard holds at most
 _CLIPBOARD_MAX_FORMATS = 512
 _TEXT_BATCH = 100  # typing steps per SendInput call; each step is a key-down and a key-up
 _PAIR_PAUSE_S = 0.05  # before a character outside the BMP, so that it cannot overtake the keys sent before it
+_PAIR_ANSWER_S = 1.0  # how long a busy program gets to come back to its messages before such a character
 _IME_TIMEOUT_MS = 100
 _IME_SETTLE_S = 0.2  # after switching an IME off; on the test machines its suggestion window was gone after 0.1 s
 _RESTORE_WAIT_S = 0.5
@@ -431,20 +432,42 @@ class WindowsBackend(DesktopBackend):
         """Before a character outside the BMP: let the receiving program take in the keys sent so far.
 
         Qt applications hand such a character to the text field the moment they read it from
-        their message queue, while every other key waits in Qt's own queue until the messages
-        read so far are done (qwindowskeymapper.cpp). Read together, the character overtakes
-        the keys before it, as seen on the test machines ("😀👍 𠮷野家" arrived as
-        "😀👍𠮷 野家"). An empty message to the window with the focus comes back once its thread
-        reads messages again, so a program that was busy has started on the waiting keys; the
-        pause gives it time to finish them.
+        their message queue (a synchronous input method event), while every other key waits in
+        Qt's own queue until the next round of its event loop begins (qwindowskeymapper.cpp,
+        qeventdispatcher_win.cpp). Read in the same round, the character overtakes the keys
+        before it, as seen on the test machines ("😀👍 𠮷野家" arrived as "😀👍𠮷 野家").
+
+        An empty message to the window with the focus comes back once its thread reads messages
+        again, and the pause after it lets that round end. This is done twice, because the first
+        answer can come before the program starts on the keys: taking in the previous character
+        can keep it busy for a while (loading the emoji font the first time), and only the
+        second answer comes after that. A program that is merely slow gets _PAIR_ANSWER_S to
+        answer; with a fixed 200 ms, a test machine showed "家族👨‍👩‍👧 旗🇯🇵" as
+        "家族👨‍👩‍👧🇯🇵 旗". A program that does not answer in time, or that Windows considers
+        hung, is not waited for any further.
         """
         try:
             target = self._focused_control()
-            if target:
-                self._responds(target)
         except Exception:  # best effort: the pause alone suffices for a program that is not busy
-            pass
-        time.sleep(_PAIR_PAUSE_S)
+            target = 0
+        for _round in range(2):
+            answered = bool(target) and self._answers_soon(target)
+            time.sleep(_PAIR_PAUSE_S)
+            if not answered:
+                return
+
+    def _answers_soon(self, window: int) -> bool:
+        """Whether the thread of ``window`` reads its messages again within _PAIR_ANSWER_S."""
+        for _probe in range(max(1, round(_PAIR_ANSWER_S * 1000 / _HUNG_PROBE_MS))):
+            started = time.monotonic()
+            try:
+                if self._responds(window):
+                    return True
+            except Exception:
+                return False
+            if time.monotonic() - started < _HUNG_PROBE_MS / 2000:
+                return False  # Windows considers it hung: the message was not even delivered
+        return False
 
     def _plan_press(self, key: str) -> _Press:
         layout = self._keyboard_layout()

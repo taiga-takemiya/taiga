@@ -349,7 +349,7 @@ def test_the_panel_is_not_in_the_pictures_claude_gets(make_app, target):
         # Claude saw what is behind the panel: the same spot looks the same with the panel gone
         rig.panel.hide()
         rig.settle(0.3)
-        behind = rig.controller._worker.call(rig.backend.capture, Rect(point[0] - 1, point[1] - 1, 3, 3)).convert("RGB").getpixel((1, 1))
+        behind = rig.on_desktop(rig.backend.capture, Rect(point[0] - 1, point[1] - 1, 3, 3)).convert("RGB").getpixel((1, 1))
         assert colour_close(seen, behind, 40), (seen, behind)
 
 
@@ -386,7 +386,7 @@ def test_a_click_underneath_the_panel(make_app, target):
 # ---- asking first -------------------------------------------------------------------------------
 def test_a_risky_step_waits_for_a_real_click_on_allow(make_app, target):
     rig = make_app()
-    element = rig.controller._worker.call(rig.backend.element_at, *target.center("delete"))
+    element = rig.on_desktop(rig.backend.element_at, *target.center("delete"))
     named = element is not None and "削除" in element.name  # then the safety net asks on its own
     if sys.platform == "win32":
         assert named, f"UI Automation did not name the button: {element}"

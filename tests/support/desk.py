@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -122,7 +123,25 @@ class Rig:
         return {"action": action, "coordinate": self.at(self.target.center(name, dx, dy)), **extra}
 
     def windows(self) -> list:
-        return self.controller._worker.call(self.backend.list_windows)
+        return self.on_desktop(self.backend.list_windows)
+
+    def on_desktop(self, fn, *args, timeout: float = 30.0):
+        """Run ``fn`` on the app's desktop thread, as the app does, and return its result.
+
+        The wait keeps this thread's window messages flowing. A UI Automation look-up that
+        lands on a window of this process (a panel, or one left over from an earlier test) is
+        answered by the thread that owns that window, which is this one, so a plain blocking
+        wait deadlocks; on Windows CI one did, until the job's time limit. A call that hangs
+        fails the check instead.
+        """
+        future = self.controller._worker.submit(fn, *args)
+        deadline = time.monotonic() + timeout
+        while not future.done():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"the desktop thread did not finish {getattr(fn, '__qualname__', fn)!r} within {timeout:g} s")
+            _pump_window_messages()
+            concurrent.futures.wait([future], timeout=0.02)
+        return future.result()
 
     def auto_confirm(self, approve: bool = True) -> None:
         """Answer every confirmation the way a user who always agrees (or never does) would."""
@@ -185,6 +204,14 @@ async def _pause(seconds: float) -> None:
     import asyncio
 
     await asyncio.sleep(seconds)
+
+
+def _pump_window_messages() -> None:
+    """Let Qt handle what is waiting for this thread, if this is the GUI thread of a Qt app."""
+    qt = sys.modules.get("PySide6.QtCore")
+    app = qt.QCoreApplication.instance() if qt is not None else None
+    if app is not None and app.thread() is qt.QThread.currentThread():
+        app.processEvents()
 
 
 def close_to(a, b, tolerance=1) -> bool:

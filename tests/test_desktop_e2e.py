@@ -235,7 +235,7 @@ def test_a_destructive_button_is_confirmed_before_it_is_pressed(rig, target):
 
 def test_a_risky_button_is_caught_even_when_the_model_does_not_ask(rig, target):
     """The control under the pointer is called "すべて削除": the safety net asks on its own."""
-    element = rig.controller._worker.call(rig.backend.element_at, *target.center("delete"))
+    element = rig.on_desktop(rig.backend.element_at, *target.center("delete"))
     named = element is not None and "削除" in element.name
     if sys.platform == "win32":
         assert named, f"UI Automation did not name the button: {element}"

@@ -2075,7 +2075,9 @@ def test_a_character_outside_the_bmp_does_not_overtake_the_keys_before_it(fake, 
     fake.clock.sleep(0.01)
     assert fake.typed_text() == "😀👍 𠮷野家\n𩸽"
     assert fake.batches == [10, 10, 4]
-    assert fake.clock.now - started == pytest.approx(3 * 0.05 + 0.01)  # a pause before each call that starts with a pair
+    # before each call that starts with a pair: two rounds of a message to the program and a pause,
+    # since it answers (a program that stalled during the first pause gets a second one)
+    assert fake.clock.now - started == pytest.approx(3 * 2 * 0.05 + 0.01)
 
 
 def test_a_character_outside_the_bmp_waits_until_a_busy_program_reads_the_keys_before_it(fake, backend):
@@ -2086,14 +2088,30 @@ def test_a_character_outside_the_bmp_waits_until_a_busy_program_reads_the_keys_b
     backend.type_text("ab 😀c👍")
     fake.clock.sleep(0.01)
     assert fake.typed_text() == "ab 😀c👍"
-    assert fake.pings == [0x101, 0x101]  # asked the control with the focus, before each pair that follows other keys
+    assert fake.pings == [0x101] * 4  # asked the control with the focus twice, before each pair that follows other keys
+
+
+def test_a_character_outside_the_bmp_waits_for_a_program_that_is_slow_for_longer_than_one_probe(fake, backend):
+    """Taking in the previous character can keep a Qt program busy for a while (loading the
+    emoji font the first time); a probe of 200 ms alone then gave up, and on a test machine
+    "家族👨‍👩‍👧 旗🇯🇵" arrived as "家族👨‍👩‍👧🇯🇵 旗"."""
+    fake.add_window(0x101, "", parent=0x100, class_name="Edit")
+    fake.focus = 0x101
+    fake.queue_delay = 0.004
+    fake.busy_until = fake.clock.now + 0.45
+    started = fake.clock.now
+    backend.type_text("ab 😀")
+    fake.clock.sleep(0.01)
+    assert fake.typed_text() == "ab 😀"
+    assert fake.pings == [0x101, 0x101]
+    assert fake.clock.now - started < 0.65  # 0.45 busy, then two short pauses
 
 
 def test_a_program_that_stays_busy_delays_a_character_outside_the_bmp_only_briefly(fake, backend):
     fake.busy_until = fake.clock.now + 30
     started = fake.clock.now
     backend.type_text("a😀")
-    assert fake.clock.now - started == pytest.approx(0.2 + 0.05)  # the round trip gives up after 200 ms
+    assert fake.clock.now - started == pytest.approx(1.0 + 0.05)  # it gets a second to come back to its messages
     fake.windows[0x100].hung = True  # Windows considers it hung: no waiting for an answer at all
     started = fake.clock.now
     backend.type_text("b😀")

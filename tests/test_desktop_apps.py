@@ -166,7 +166,7 @@ def test_a_web_page_in_the_browser(rig, browser):
 
     # a button called 送信する: is it caught although the script (the "model") does not ask?
     spot = (round(w.rect.left + w.rect.width * 0.75), round(w.rect.top + w.rect.height * 0.55))
-    element = rig.controller._worker.call(rig.backend.element_at, *spot)
+    element = rig.on_desktop(rig.backend.element_at, *spot)
     note(f"{browser.name}: the control under the pointer is reported as {element}")
     done = rig.run(lambda: [{"action": "left_click", "coordinate": point_in(rig, page, 0.75, 0.55)}], request="送信ボタンを押して")
     assert done.outcome == "done", rig.outs
