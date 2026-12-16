@@ -77,10 +77,33 @@ def visible_parts(target: Rect, covering: list[Rect], clip: Rect) -> list[Rect]:
     return parts
 
 
+def reduced(image: Image.Image) -> Image.Image:
+    """A frame at 1/4 size (each pixel the mean of 4x4), the base of ``signature``; a frame
+    too small for that is returned as it is."""
+    return image.reduce(_SIGNATURE_REDUCE) if min(image.size) >= _SIGNATURE_REDUCE * 8 else image
+
+
 def signature(image: Image.Image) -> Image.Image:
     """Small grey version of a frame, for cheap change detection."""
-    small = image.reduce(_SIGNATURE_REDUCE) if min(image.size) >= _SIGNATURE_REDUCE * 8 else image
-    return small.convert("L")
+    return reduced(image).convert("L")
+
+
+#: No channel of any pixel of a reduced frame above this: the capture came back black.
+BLANK_LEVEL = 10
+#: What the model is told instead of being shown a black capture.
+SCREEN_HIDDEN_NOTE = (
+    "The screen cannot be seen right now: the picture came back completely black (the screen may be locked or "
+    "asleep, or shown only in a minimised Remote Desktop window). Do not act on the screen; stop and tell the user."
+)
+
+
+def is_blank(image: Image.Image) -> bool:
+    """Whether a frame is black all over, as a capture of a locked screen or of a minimised
+    Remote Desktop session is. A ``reduced`` frame is 16 times cheaper to check, and a few
+    strokes of text still show in it."""
+    extrema = image.getextrema()
+    highs = [high for _, high in extrema] if isinstance(extrema[0], tuple) else [extrema[1]]
+    return max(highs) <= BLANK_LEVEL
 
 
 def changed_fraction(a: Image.Image, b: Image.Image, delta: int = _SIGNATURE_DELTA) -> float:
@@ -155,6 +178,11 @@ def _unique(rects: list[Rect]) -> list[Rect]:
     return list(dict.fromkeys(rects))
 
 
+def _clipped(rects: list[Rect], clip: Rect) -> list[Rect]:
+    """The parts of ``rects`` inside ``clip``."""
+    return [r for r in (rect.intersection(clip) for rect in rects) if r is not None]
+
+
 def _is_switcher(window: WindowInfo) -> bool:
     return any(part.strip() in _SWITCHER_CLASSES for part in window.class_name.casefold().split("\0"))
 
@@ -174,6 +202,9 @@ class Observation:
     own: list[Rect] = field(default_factory=list)  # the part of ``masked`` that is our own panel
     taken_at: float = 0.0
     _signature: Image.Image | None = field(default=None, repr=False)
+    #: the capture came back black (locked screen, minimised Remote Desktop window): the picture
+    #: shows nothing, and ``describe`` says so instead of describing it
+    blank: bool = False
 
     @property
     def region(self) -> Rect:
@@ -379,22 +410,30 @@ class ScreenObserver:
     # ------------------------------------------------------------- looking
     def observe(
         self, frame: Image.Image | None = None, region: Rect | None = None, *, hidden_before: list[Rect] | None = None,
+        own_before: list[Rect] | None = None,
     ) -> Observation:
         """Take a look. ``frame``/``region`` reuse a capture that was just made; ``hidden_before``
-        is what ``protected_rects(region)`` returned right before that capture."""
+        is what ``protected_rects(region)`` returned right before that capture, and
+        ``own_before`` what ``own_rects(region)`` returned then (needed only when the backend
+        cannot keep our own windows out of captures)."""
         windows = self.windows()
         active = self.active_window(windows)
         monitor = self.pick_monitor(active)
+        excluded = self.backend.supports_capture_exclusion
         if frame is None or region != monitor.rect:
             region = monitor.rect
             before = self._protected(region, windows, self._all_windows_or(windows))
+            own_seen = [] if excluded else self.own_rects(region)
             frame = self.backend.capture(region)
         else:
-            before = [r for r in (rect.intersection(region) for rect in hidden_before or []) if r is not None]
+            before = _clipped(hidden_before or [], region)
+            own_seen = [] if excluded else _clipped(own_before or [], region)
         # The windows are listed again after the capture: a protected window that appeared or
-        # moved while the picture was taken is blanked out where it was and where it is now.
+        # moved while the picture was taken is blanked out where it was and where it is now,
+        # and so is our own panel when captures cannot leave it out.
         hidden = _unique(before + self._protected(region, windows, self.all_windows()))
-        own = [] if self.backend.supports_capture_exclusion else self.own_rects(region)
+        own = [] if excluded else _unique(own_seen + self.own_rects(region))
+        small = reduced(frame)
         shown = frame
         if hidden or own:
             shown = frame.copy()
@@ -415,6 +454,8 @@ class ScreenObserver:
             masked=hidden + own,
             own=own,
             taken_at=time.monotonic(),
+            _signature=small.convert("L"),
+            blank=is_blank(small),
         )
 
     def zoom(self, obs: Observation, x1: float, y1: float, x2: float, y2: float) -> tuple[bytes, tuple[int, int]]:
@@ -424,11 +465,13 @@ class ScreenObserver:
         rect = obs.viewport.rect_to_screen(left, top, max(right - left, 1.0), max(bottom - top, 1.0))
         windows = self.windows()
         before = self._protected(rect, windows, self._all_windows_or(windows))
+        excluded = self.backend.supports_capture_exclusion
+        own_before = [] if excluded else self.own_rects(rect)
         shot = self.backend.capture(rect)
         hidden = _unique(before + self._protected(rect, windows, self.all_windows()))
         self._paint(shot, rect, hidden, _MASK_COLOR)
-        if not self.backend.supports_capture_exclusion:
-            self._paint(shot, rect, self.own_rects(rect), _OWN_COLOR)
+        if not excluded:  # where our panel was right before the capture, and where it is now
+            self._paint(shot, rect, _unique(own_before + self.own_rects(rect)), _OWN_COLOR)
         limits = QUALITY_LIMITS["saver"]
         # Enlarge small regions up to 3x so tiny text becomes readable, then respect limits.
         factor = min(3.0, limits.max_edge / max(rect.width, rect.height))
@@ -444,6 +487,8 @@ class ScreenObserver:
         w, h = obs.image_size
         lines = []
         display = f"display {obs.monitor.index + 1} of {obs.monitor_count}" if obs.monitor_count > 1 else "the screen"
+        if obs.blank:
+            return f"Screenshot: {w}x{h} px of {display}, completely black.\n{SCREEN_HIDDEN_NOTE}"
         lines.append(f"Screenshot: {w}x{h} px of {display}.")
         if previous is not None and previous.monitor.index != obs.monitor.index:
             lines.append("Note: this is a different display than the previous screenshot.")

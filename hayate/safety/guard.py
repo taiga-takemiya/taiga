@@ -18,6 +18,13 @@ raises, so work that is still on the worker thread for a request that is already
 (the session died under it, say) stops at its next step instead of carrying on unwatched.
 A request that has to wait before it can run (for the session to connect, say) is watched
 with ``stand_by()``: Esc already stops it, and still nothing runs.
+
+While the user holds the talk key (``hold_for_user()`` .. ``release_user_hold()``) the
+agent's input waits: ``check()``, which the worker calls before every key and button press
+and every pointer move, blocks until the key comes up, so no agent click arrives together
+with the held Ctrl+Alt. A stop or the end of the request still ends the wait at once, and
+Esc and the pointer stay watched. A press already under way finishes (``sleep()`` does not
+wait), and a release that was never reported ends the hold after ``USER_HOLD_LONGEST``.
 """
 
 from __future__ import annotations
@@ -30,6 +37,10 @@ from typing import Callable, Iterator, Literal
 from ..desktop.base import DesktopBackend
 
 StopReason = Literal["stopped", "mouse", "escape"]
+
+#: A hold for the talk key ends by itself after this long, in case its release was never
+#: reported (a recording is at most 30 s; the agent must not stay paused for good).
+USER_HOLD_LONGEST = 60.0
 
 
 class RunStopped(Exception):
@@ -58,8 +69,10 @@ class RunGuard:
 
         self._lock = threading.Lock()
         self._wake = threading.Event()  # set when a stop was requested (wakes sleepers)
+        self._changed = threading.Condition(self._lock)  # wakes check() during a hold: released, stopped or ended
         self._reason: StopReason | None = None
         self._ended = False  # the last request is over: nothing may run for it any more
+        self._held_until: float | None = None  # the user holds the talk key: input waits until then at most
 
         self._active = False  # a task is running: Esc stops it
         self._armed = False  # the agent is acting: pointer movement by the human stops it
@@ -108,6 +121,27 @@ class RunGuard:
         """The Esc key is watched: a request runs, or waits for its turn."""
         return self._active
 
+    @property
+    def user_hold(self) -> bool:
+        """The user holds the talk key: the agent's input waits."""
+        until = self._held_until
+        return until is not None and time.monotonic() < until
+
+    def hold_for_user(self, longest: float = USER_HOLD_LONGEST) -> None:
+        """The user pressed the talk key: the agent's next input waits until it comes up.
+
+        Belongs to the key, not to a request: it lasts across the start and end of
+        requests, until ``release_user_hold()`` or, if that never comes, ``longest`` seconds.
+        """
+        with self._lock:
+            self._held_until = time.monotonic() + max(longest, 0.0)
+
+    def release_user_hold(self) -> None:
+        """The talk key came up: the agent's input goes on."""
+        with self._lock:
+            self._held_until = None
+            self._changed.notify_all()
+
     def stand_by(self, *, grace: bool = True) -> None:
         """A request waits for its turn: watch the Esc key for it, but let nothing run yet.
 
@@ -120,6 +154,7 @@ class RunGuard:
             self._reason = None
             self._ended = True
             self._wake.set()
+            self._changed.notify_all()
             self._active = True
             self._armed = False
             self._busy = 0
@@ -164,6 +199,7 @@ class RunGuard:
             self._gen += 1
             self._ended = True
             self._wake.set()
+            self._changed.notify_all()
             return self._reason
 
     def cancel(self, reason: StopReason = "stopped") -> None:
@@ -174,6 +210,7 @@ class RunGuard:
             self._reason = reason
             self._armed = False
             self._wake.set()
+            self._changed.notify_all()
         callback = self.on_stop
         if callback is not None:
             try:
@@ -182,18 +219,40 @@ class RunGuard:
                 pass
 
     def check(self) -> None:
-        """Raise ``RunStopped`` if the run was stopped, or is over."""
+        """Raise ``RunStopped`` if the run was stopped, or is over.
+
+        While the user holds the talk key, wait for it to come up first (see the module notes).
+        """
+        self._raise_if_over()
+        if self._held_until is not None:
+            self._wait_for_user()
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep that ends at once (raising) when the run is stopped.
+
+        Not lengthened by the user's hold: a press under way (button down, pause, button up)
+        finishes, and the next input waits in ``check()`` instead.
+        """
+        if seconds > 0:
+            self._wake.wait(seconds)
+        self._raise_if_over()
+
+    def _raise_if_over(self) -> None:
         reason = self._reason
         if reason is not None:
             raise RunStopped(reason)
         if self._ended:
             raise RunStopped("stopped")
 
-    def sleep(self, seconds: float) -> None:
-        """Sleep that ends at once (raising) when the run is stopped."""
-        if seconds > 0:
-            self._wake.wait(seconds)
-        self.check()
+    def _wait_for_user(self) -> None:
+        with self._lock:
+            while self._reason is None and not self._ended and self._held_until is not None:
+                left = self._held_until - time.monotonic()
+                if left <= 0:
+                    self._held_until = None  # its release was never reported
+                    break
+                self._changed.wait(left)
+        self._raise_if_over()
 
     # ------------------------------------------------------------- takeover
     def arm(self, cursor: tuple[int, int]) -> None:

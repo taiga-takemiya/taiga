@@ -2,12 +2,14 @@
 
 usage: voice_model.py key                            print key=... for $GITHUB_OUTPUT
        voice_model.py fetch FOLDER [--from ARCHIVE]   extract the model into FOLDER
+       voice_model.py check FOLDER                    verify a folder restored from the cache
 
 The tests read the folder named by HAYATE_VOICE_TEST_MODEL: the four model files the app
 downloads (FILES in hayate/voice/models.py) and the archive's test_wavs (five recorded clips
 and their transcript). The 713 MB archive at ARCHIVE_URL is streamed and never stored, as in
 the app, and every model file is checked against its SHA-256 before the folder is used.
-``--from`` reads a local copy of the archive instead (for trying this out).
+``--from`` reads a local copy of the archive instead (for trying this out). ``check`` verifies
+a folder again (the same SHA-256 and clips), for one restored from the cache.
 
 The cache key names the archive URL and the expected files, so a change of model in
 models.py fetches anew while unchanged runs restore the folder from the cache.
@@ -67,6 +69,41 @@ def _extract(source, folder: Path) -> dict[str, str]:
     return hashes
 
 
+def _problems(hashes: dict[str, str]) -> list[str]:
+    """What is wrong with a model folder, given name -> SHA-256 of its files (nothing when it is complete)."""
+    problems = [
+        f"{f.name}: {'missing' if f.name not in hashes else 'SHA-256 ' + hashes[f.name] + ', expected ' + f.sha256}"
+        for f in models.FILES if hashes.get(f.name) != f.sha256
+    ]
+    clips = sorted(name for name in hashes if name.startswith("test_wavs/"))
+    if "test_wavs/transcript.txt" not in hashes or sum(name.endswith(".wav") for name in clips) < 5:
+        problems.append(f"test_wavs are not as expected (a transcript and five clips): {clips}")
+    return problems
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check(folder: Path) -> int:
+    started = time.monotonic()
+    names = [f.name for f in models.FILES]
+    clips = sorted(p.relative_to(folder).as_posix() for p in (folder / "test_wavs").glob("*") if p.is_file())
+    hashes = {name: _sha256(folder / name) for name in [*names, *clips] if (folder / name).is_file()}
+    problems = _problems(hashes)
+    if problems:
+        print(f"{folder} does not hold the model the app expects:\n  " + "\n  ".join(problems))
+        return 1
+    size = sum((folder / name).stat().st_size for name in hashes)
+    print(f"model in {folder} verified in {time.monotonic() - started:.0f} s (restored from the cache): "
+          f"{len(names)} model files, {len(clips)} files of test_wavs, {size:,} bytes")
+    return 0
+
+
 def fetch(folder: Path, local: Path | None) -> int:
     part = folder.with_name(folder.name + ".part")
     started = time.monotonic()
@@ -89,13 +126,8 @@ def fetch(folder: Path, local: Path | None) -> int:
             if attempt == ATTEMPTS or local is not None:
                 return 1
             time.sleep(PAUSE)
-    problems = [
-        f"{f.name}: {'missing from the archive' if f.name not in hashes else 'SHA-256 ' + hashes[f.name] + ', expected ' + f.sha256}"
-        for f in models.FILES if hashes.get(f.name) != f.sha256
-    ]
+    problems = _problems(hashes)
     clips = sorted(name for name in hashes if name.startswith("test_wavs/"))
-    if "test_wavs/transcript.txt" not in hashes or sum(name.endswith(".wav") for name in clips) < 5:
-        problems.append(f"the archive's test_wavs are not as expected: {clips}")
     if problems:
         print("the archive does not hold the model the app expects:\n  " + "\n  ".join(problems))
         return 1
@@ -112,6 +144,8 @@ def main(argv: list[str]) -> int:
         return 0
     if argv[:1] == ["fetch"] and len(argv) in (2, 4) and (len(argv) == 2 or argv[2] == "--from"):
         return fetch(Path(argv[1]).resolve(), Path(argv[3]) if len(argv) == 4 else None)
+    if argv[:1] == ["check"] and len(argv) == 2:
+        return check(Path(argv[1]).resolve())
     print(__doc__)
     return 2
 

@@ -72,6 +72,7 @@ _WHOLE_PROPERTY = 0x1FFFFFFF  # GetProperty length (in 4-byte units) that always
 _ALL_DESKTOPS = 0xFFFFFFFF  # _NET_WM_DESKTOP of a window shown on every desktop
 _OPAQUE = 0xFFFFFFFF  # _NET_WM_WINDOW_OPACITY of a window that hides what is behind it
 _ARGB_DEPTH = 32  # a window of this depth has an alpha channel that a compositor blends
+_FRAME_DEPTH = 4  # levels between a client window and the root looked through for its frame
 _XSETTINGS_KEEP = 10.0  # s the double-click settings are kept before they are read again
 # The double click where no settings manager tells (Xvfb, a bare window manager): GTK and Qt
 # then use 400 ms and 5 px each way, which a 10 x 10 px box covers; 0.5 s is Windows' time.
@@ -207,6 +208,16 @@ def _window_manager_present(display: Any) -> bool:
     check = display.get_atom("_NET_SUPPORTING_WM_CHECK")
     handle = _cardinals(display.screen().root, check)[:1]
     return bool(handle) and _cardinals(display.create_resource_object("window", handle[0]), check)[:1] == handle
+
+
+def _unquote(target: str) -> str:
+    """A target of ``open_target`` without the blanks and quotes around it, as the safety policy
+    reads it: a pair of double or single quotes around it is removed, as often as there is one.
+    Quotes inside stay."""
+    text = target.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text
 
 
 def _keycodes_for(display: Any, keysym: int) -> list[int]:
@@ -1823,7 +1834,12 @@ class X11Backend(DesktopBackend):
         classes = _text(_read_property(window, Xatom.WM_CLASS)).rstrip("\0")  # instance and class, "\0" between
         # A compositor lets what is behind show through a window that asks for less than full
         # opacity, or that has an alpha channel (many draw shadows or rounded corners in one).
-        opacity = (_cardinals(window, d.get_atom("_NET_WM_WINDOW_OPACITY"))[:1] or [_OPAQUE])[0]
+        # The opacity may also sit on the window manager's frame around it, where compositors
+        # read it, window managers copy a client's and transset puts it.
+        translucent = self._opacity(window) < _OPAQUE or geometry.depth == _ARGB_DEPTH
+        if not translucent and managed:
+            frame = self._frame(window)
+            translucent = frame is not None and self._opacity(frame) < _OPAQUE
         return WindowInfo(
             handle=handle,
             title=title.rstrip("\0"),
@@ -1836,8 +1852,32 @@ class X11Backend(DesktopBackend):
             foreground=handle in desk.foreground,
             pid=pid,
             class_name=classes,
-            translucent=opacity < _OPAQUE or geometry.depth == _ARGB_DEPTH,
+            translucent=translucent,
         )
+
+    def _opacity(self, window: Any) -> int:
+        """``_NET_WM_WINDOW_OPACITY`` of a window, full when it has none."""
+        return (_cardinals(window, self._display.get_atom("_NET_WM_WINDOW_OPACITY"))[:1] or [_OPAQUE])[0]
+
+    def _frame(self, window: Any) -> Any | None:
+        """The window manager's frame around ``window``: the ancestor that is a child of the root
+        window. None where ``window`` is one itself (no frame), where the frame lies deeper than
+        ``_FRAME_DEPTH`` levels, and where the window has gone meanwhile.
+
+        A frame's depth is no sign: window managers give frames an alpha channel for rounded
+        corners and shadows. And a compositor that applies opacity by rules of its own (picom's
+        opacity-rule, a window manager's window rules) sets no property: such opacity is not seen.
+        """
+        current = window
+        try:
+            for _ in range(_FRAME_DEPTH):
+                parent = current.query_tree().parent
+                if isinstance(parent, int) or parent == self._root:  # 0 above the root itself
+                    return current if current is not window else None
+                current = parent
+        except xerror.XError:
+            pass  # closed meanwhile
+        return None
 
     @staticmethod
     def _app_name(pid: int, classes: str) -> str:
@@ -1860,14 +1900,18 @@ class X11Backend(DesktopBackend):
         (``os.path.realpath``), so that "link/.." cannot point the check and the opener at
         different places. What starts with a scheme is a link even where a file of that name
         exists, since the safety policy judged it as one ("https:x.desktop" must not open a
-        local launcher); "./memo:12月.txt" opens such a file."""
-        target = target.strip()
+        local launcher); "./memo:12月.txt" opens such a file. Quotes around the target go, as the
+        policy drops them; a double quote left inside anything but a link is refused, since the
+        policy judged the target without it and a file of the quoted name could exist."""
+        target = _unquote(target)
         if not target:
             raise BackendError("Nothing to open: the target is empty.")
         if "\0" in target:  # no file name or URL holds one; what reads it as a C string would stop there
             raise BackendError("Nothing to open: the target contains a NUL character.")
         path = os.path.expanduser(target)
         uri = bool(_URI.match(target))
+        if not uri and '"' in target:
+            raise BackendError(f"Nothing was opened: {target!r} has quotes inside it. Give the name or path without quotes.")
         if not uri and (os.sep in target or target.startswith("~")):  # written as a path: opened, never executed
             if not os.path.exists(path):
                 raise BackendError(f"Nothing exists at {target!r}.")

@@ -93,9 +93,14 @@ class WindowInfo:
     #: Window class: the Win32 class name on Windows ("ConsoleWindowClass"), WM_CLASS on X11
     #: (instance and class, separated by "\0" when a backend reports both); "" if unknown.
     class_name: str = ""
-    #: The window lets what is behind it show through (Windows: a layered window with an alpha
-    #: below 255 or a DWM-transparent one; X11: _NET_WM_WINDOW_OPACITY below full). Such a window
-    #: does not hide a protected window behind it. False when unknown.
+    #: The window lets what is behind it show through, so it does not hide a protected window
+    #: behind it. Windows: a layered window, unless its alpha is 255 with no colour key; a
+    #: layered window whose attributes cannot be read counts as True; a Windows Terminal window
+    #: (class CASCADIA_HOSTING_WINDOW_CLASS) is always True; other transparency that only DWM
+    #: applies (acrylic, blur behind, DirectComposition content with alpha) is not detected and
+    #: counts as False. X11: _NET_WM_WINDOW_OPACITY below full on the window or on its window
+    #: manager's frame, or a 32-bit (ARGB) visual; opacity a compositor applies by its own rules
+    #: is not seen. Best effort.
     translucent: bool = False
 
 
@@ -265,8 +270,12 @@ class DesktopBackend(ABC):
     def open_target(self, target: str) -> None:
         """Open an app name, file, folder, URL or URI with the OS shell.
 
-        ``target`` (stripped of surrounding blanks) is one item, never a command line: it is
-        not split into a program and arguments. What it is decides what may be opened:
+        ``target`` is one item, never a command line: it is not split into a program and
+        arguments. It is read as the safety policy reads it: the blanks around it go, and so
+        does a pair of double or single quotes around it, as often as there is one ('"a b.txt"'
+        is a b.txt). A double quote left inside anything but a URL or URI is refused with
+        ``BackendError`` and nothing is opened: the policy judged the target without it, and a
+        file of the quoted name could exist. What it is decides what may be opened:
 
         - A path: a separator anywhere or a leading "~"; on Windows also a drive letter ("C:")
           and a UNC or "//host" path (on X11 only "/" separates). Only what exists there after
@@ -300,11 +309,15 @@ class DesktopBackend(ABC):
         """Accessibility info for the control that has keyboard focus, or None."""
         return None
 
-    def access_key_controls(self) -> list[ElementInfo]:
+    def access_key_controls(self) -> list[ElementInfo] | None:
         """The controls a letter or Alt+letter can press right now: the buttons, check boxes and
         menu items of an open menu, or else of the foreground window, each with its name and
         ``access_key``. For the safety check of access keys; best effort, must return quickly.
-        The base implementation knows none."""
+
+        A list is complete: ``[]`` means there is nothing such a key can press. None means
+        "not known" (a search that ran out of time or failed, too many controls); the policy
+        then asks before a key press that may choose an access key. The base implementation,
+        for backends without accessibility (X11), returns ``[]``."""
         return []
 
     def double_click_limits(self) -> tuple[float, int, int]:

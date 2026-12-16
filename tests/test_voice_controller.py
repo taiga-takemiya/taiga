@@ -124,14 +124,18 @@ class FakeModels:
         self.runs: list[str] = []  # how each download ended
         self.running = 0
         self.most_running = 0
+        self.retry_pauses: list[float] = []  # network failures before the attempt that works
 
     def is_installed(self) -> bool:
         return self.installed
 
-    def download(self, progress, cancelled) -> None:
+    def download(self, progress, cancelled, retrying=None) -> None:
         self.running += 1
         self.most_running = max(self.most_running, self.running)
         try:
+            for pause in self.retry_pauses:  # as models.download does before each retry
+                progress(0.0)
+                retrying(pause)
             for index, step in enumerate(self.steps):
                 if cancelled():
                     self.runs.append("cancelled")
@@ -304,6 +308,25 @@ def test_download_failure_shows_the_reason_and_can_be_retried(make, qtbot):
     rig.voice.download_model()
     rig.wait_state("ready")
     assert rig.files.runs == ["failed", "failed", "done"]
+
+
+def test_a_download_that_starts_over_says_so(make, qtbot):
+    """V-DL-PAUSE: before a retry the bar would stand still for up to 20 s with nothing to explain it."""
+    rig = make(installed=False)
+    rig.voice.prepare()
+    rig.files.retry_pauses = [5.0, 20.0]
+    rig.voice.download_model()
+    rig.wait_state("ready")
+    told = [models.MSG_RETRY, models.MSG_RETRY]  # the same text each time: the panel shows it once
+    assert rig.seen.of("error") == told
+    # Told while it is still downloading (the cancel button stays), each time after the bar went back to 0.
+    events = [(kind, value) for kind, value in rig.seen.events if kind in ("error", "progress", "state_changed")]
+    start = events.index(("state_changed", "downloading"))
+    assert events[start:start + 6] == [
+        ("state_changed", "downloading"), ("progress", 0.0),
+        ("progress", 0.0), ("error", told[0]), ("progress", 0.0), ("error", told[1]),
+    ]
+    assert rig.seen.states == ["needs_model", "downloading", "loading", "ready"]
 
 
 def test_cancel_download(make, qtbot):

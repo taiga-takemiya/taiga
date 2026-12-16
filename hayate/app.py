@@ -9,9 +9,11 @@ start Claude.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import logging
 import os
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -41,6 +43,11 @@ APP_ID = "Hayate.Assistant"  # groups the app's windows and notifications on the
 LOCK_NAME = "hayate.lock"
 SUMMON_MESSAGE, SUMMON_ANSWER = b"show", b"ok"  # a second start asks the running one for its panel
 SUMMON_TIMEOUT_MS = 3000
+#: How long a second start keeps trying while the other Hayate holds the lock: building the
+#: app takes a few seconds (longer on a slow PC at sign-in), and so does closing it.
+SUMMON_WAIT = 15.0
+SUMMON_RETRY = 0.2  # s between tries while nothing listens yet
+LOW_DISK_BYTES = 1 << 20  # less free space than this: a write that failed did so for a full disk
 FOCUS_POLL_MS = 300
 SUMMON, TALK = "summon", "talk"  # hot key names
 _HOTKEY_NAMES = {"hotkey_summon": SUMMON, "hotkey_talk": TALK}
@@ -197,6 +204,8 @@ class HayateApp(QObject):
         self._last_session: SessionReady | None = None
         self._selftest_thread: threading.Thread | None = None
         self._voice_problem: Exception | None = None  # why voice input could not be created although wanted
+        self._talk_release_pending = False  # the talk key came up during the decode of a cut recording
+        self._summon_pending = False  # started a second time before this one had started
         self.settings_dialog: Any = None  # created when first opened
 
         settings = store.get()
@@ -211,6 +220,8 @@ class HayateApp(QObject):
         self.border = self._parts.border(store)
         self.tray = self._parts.tray(self, self._panel_visible)
         self.hotkeys = self._parts.hotkeys(self)
+        # The empty request field names only the hot keys that really reach the app.
+        self.panel.hotkey_in_use = self.hotkey_registered
         self.ui_bridge = QtUiBridge(self.calls, self.panel, self.effects, self.own)
         self.controller = self._parts.controller(
             store, self.bridge,
@@ -250,7 +261,9 @@ class HayateApp(QObject):
         self._focus_timer.start()
         settings = self.store.get()
         reachable = self.tray.available or self.hotkeys.registered(SUMMON) is not None
-        if self._hidden and reachable and settings.first_run_done:
+        if self._summon_pending:
+            self.panel.summon()  # started again while this one was starting: the user wants the panel
+        elif self._hidden and reachable and settings.first_run_done:
             pass  # started with Windows: stay out of the way until called
         elif self._hidden or settings.first_run_done:
             self.panel.show()  # without activating: the user's own work keeps the keyboard
@@ -269,10 +282,19 @@ class HayateApp(QObject):
         self.shutdown()
         self._app.quit()
 
-    def summon(self) -> None:
-        """Hayate was started a second time: bring the panel forward instead."""
-        if self._started and not self._closed:
+    def summon(self) -> bool:
+        """Hayate was started a second time: bring the panel forward instead.
+
+        While this one is still starting, the panel comes once it has started. False when it
+        is closing: the second start then waits and takes over.
+        """
+        if self._closed:
+            return False
+        if self._started:
             self.panel.summon()
+        else:
+            self._summon_pending = True
+        return True
 
     def shutdown(self) -> None:
         """Stop the agent and release everything. Safe to call more than once."""
@@ -372,8 +394,35 @@ class HayateApp(QObject):
             self.panel.start_talk()
 
     def _on_hotkey_released(self, name: str) -> None:
-        if name == TALK:
+        if name != TALK:
+            return
+        voice = self.voice
+        if voice is not None and voice.state == "transcribing" and getattr(voice, "cut_short", False):
+            # Listening was cut (time limit, silent microphone) while the key was still down, and
+            # the user, who does not know that yet, lets go during the decode. The key coming up
+            # ends nothing now: the panel hears of it once the words are in the field, so that
+            # they wait there for Enter instead of being sent without the rest of the sentence.
+            self._end_talk_once_decoded(voice)
+        else:
             self.panel.end_talk()
+
+    def _end_talk_once_decoded(self, voice: Any) -> None:
+        if self._talk_release_pending:
+            return
+        self._talk_release_pending = True
+
+        def state_changed(state: str) -> None:
+            if state == "transcribing":
+                return
+            try:
+                voice.state_changed.disconnect(state_changed)
+            except (RuntimeError, TypeError):
+                pass
+            self._talk_release_pending = False
+            if not self._closed:
+                self.panel.end_talk()  # after the final text (and before the reason why it was cut)
+
+        voice.state_changed.connect(state_changed)
 
     def _register_hotkeys(self) -> dict[str, str]:
         """Register the keys the app needs now; returns the ones that failed (name: combination)."""
@@ -655,12 +704,31 @@ def _about_tab() -> int:
 
 # ========================================================================= main
 class InstanceLockError(Exception):
-    """The single-instance lock could not be written (a full disk, no permission): not another Hayate."""
+    """The single-instance lock could not be written (a full disk, no permission): not another Hayate.
 
-    def __init__(self, folder: Path, reason: str):
+    ``kind``: "denied" (no permission to write there), "full" (the disk is full) or "other".
+    """
+
+    def __init__(self, folder: Path, reason: str, kind: str = "other"):
         super().__init__(f"{reason} in {folder}")
         self.folder = folder
         self.reason = reason
+        self.kind = kind
+
+
+_DENIED_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+_FULL_ERRNOS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+
+
+def _disk_full(folder: Path) -> bool:
+    """Is the disk that holds ``folder`` (or its nearest existing parent) as good as full?"""
+    for place in (folder, *folder.parents):
+        try:
+            if place.exists():
+                return shutil.disk_usage(place).free < LOW_DISK_BYTES
+        except OSError:
+            return False
+    return False
 
 
 def instance_lock(path: Path | None = None) -> QLockFile | None:
@@ -673,7 +741,9 @@ def instance_lock(path: Path | None = None) -> QLockFile | None:
         try:
             path = app_dir() / LOCK_NAME
         except OSError as e:
-            raise InstanceLockError(Path(e.filename or ""), e.strerror or type(e).__name__) from e
+            folder = Path(e.filename or "")
+            kind = "denied" if e.errno in _DENIED_ERRNOS else "full" if e.errno in _FULL_ERRNOS or _disk_full(folder) else "other"
+            raise InstanceLockError(folder, e.strerror or type(e).__name__, kind) from e
     lock = QLockFile(str(path))
     lock.setStaleLockTime(0)  # only a lock whose process is gone counts as stale
     if lock.tryLock(0):
@@ -681,7 +751,9 @@ def instance_lock(path: Path | None = None) -> QLockFile | None:
     error = lock.error()
     if error == QLockFile.LockError.LockFailedError:
         return None
-    raise InstanceLockError(path.parent, error.name)
+    # Qt tells "no permission" apart; a full disk is one of its unknown errors.
+    kind = "denied" if error == QLockFile.LockError.PermissionError else "full" if _disk_full(path.parent) else "other"
+    raise InstanceLockError(path.parent, error.name, kind)
 
 
 def instance_name() -> str:
@@ -691,12 +763,16 @@ def instance_name() -> str:
 
 
 class InstanceServer(QObject):
-    """Listens, in the running Hayate, for a second start of the same user and turns it into ``summoned``."""
+    """Listens, in the running Hayate, for a second start of the same user and passes it to ``serve``'s handler.
 
-    summoned = Signal()
+    It listens from before the app is built: a second start in the seconds that takes is
+    answered once the event loop runs, and the panel comes when the app has started.
+    """
 
     def __init__(self, name: str, parent: QObject | None = None):
         super().__init__(parent)
+        self._handler: Callable[[], bool] | None = None
+        self._waiting = False  # a second start came before there was a handler
         self._server = QLocalServer(self)
         self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)  # this user only
         self._server.newConnection.connect(self._accept)
@@ -708,6 +784,13 @@ class InstanceServer(QObject):
             self.listening = self._server.listen(name)
         if not self.listening:
             log.warning("a second start cannot reach this one: %s", self._server.errorString())
+
+    def serve(self, handler: Callable[[], bool]) -> None:
+        """From now on a second start calls ``handler`` (False: this Hayate is closing); one that came earlier does now."""
+        self._handler = handler
+        if self._waiting:
+            self._waiting = False
+            handler()
 
     def close(self) -> None:
         self._server.close()
@@ -722,16 +805,25 @@ class InstanceServer(QObject):
             if socket.bytesAvailable() > 64:  # not one of ours
                 socket.abort()
             return
-        if bytes(socket.readLine().data()).strip() == SUMMON_MESSAGE:
+        if bytes(socket.readLine().data()).strip() == SUMMON_MESSAGE and self._take_request():
             socket.write(SUMMON_ANSWER + b"\n")
             socket.flush()
             log.info("started again: showing the panel")
-            self.summoned.emit()
-        socket.disconnectFromServer()
+        socket.disconnectFromServer()  # without an answer, the second start waits and takes over
+
+    def _take_request(self) -> bool:
+        handler = self._handler
+        if handler is None:
+            self._waiting = True
+            return True
+        return bool(handler())
 
 
 def summon_running_instance(name: str, timeout_ms: int = SUMMON_TIMEOUT_MS) -> bool:
-    """Ask the Hayate that already runs to show its panel; True once it has answered."""
+    """Ask the Hayate that already runs to show its panel; True once it has answered.
+
+    False at once when nothing listens (yet), and when it hangs up without an answer.
+    """
     socket = QLocalSocket()
     try:
         socket.connectToServer(name)
@@ -789,7 +881,9 @@ def main(argv: list[str] | None = None) -> int:
     except InstanceLockError as e:
         return _lock_failed(e)
     if lock is None:
-        return _started_again(hidden=args.hidden)
+        lock = _started_again(hidden=args.hidden)
+        if lock is None:
+            return 0
 
     shell: HayateApp | None = None
     server: InstanceServer | None = None
@@ -798,9 +892,11 @@ def main(argv: list[str] | None = None) -> int:
         path = setup_logging()
         native.set_app_id(APP_ID)
         app = _prepare_application()
+        # Listening before the app is built (that takes a few seconds): a second start meanwhile
+        # waits for this one's answer instead of being told that Hayate is already running.
+        server = InstanceServer(instance_name())
         shell = HayateApp(app, SettingsStore(), parts=default_parts(), hidden=args.hidden)
-        server = InstanceServer(instance_name(), shell)
-        server.summoned.connect(shell.summon)
+        server.serve(shell.summon)
         shell.start()
         return int(app.exec())
     except Exception:
@@ -826,27 +922,46 @@ def main(argv: list[str] | None = None) -> int:
 
 def _lock_failed(error: InstanceLockError) -> int:
     """The lock file cannot be written: say so (it is not another Hayate). No log file here either."""
-    log.error("cannot start: the single-instance lock failed (%s)", error)
+    log.error("cannot start: the single-instance lock failed (%s, %s)", error, error.kind)
+    hint = {"denied": T.LOCK_FAILED_DENIED, "full": T.LOCK_FAILED_FULL}.get(error.kind, T.LOCK_FAILED_HINT)
     try:
         native.set_app_id(APP_ID)
         _prepare_application()
-        _message_box(T.START_FAILED, T.LOCK_FAILED_HINT.format(path=error.folder))
+        _message_box(T.START_FAILED, hint.format(path=error.folder))
     except Exception:
         log.exception("the message could not be shown")
     return 1
 
 
-def _started_again(*, hidden: bool) -> int:
-    """Another Hayate of this user runs: ask it to show its panel; a box only if it does not answer."""
+def _started_again(*, hidden: bool) -> QLockFile | None:
+    """Another Hayate of this user holds the lock: ask it to show its panel.
+
+    It may still be starting or already closing, so this keeps trying for up to
+    ``SUMMON_WAIT`` seconds. Returns the lock when the other one has ended meanwhile (this
+    one then starts in its place); a box only if it never answers.
+    """
     if hidden:
-        return 0  # started with Windows while Hayate already runs: nothing to show
+        return None  # started with Windows while Hayate already runs: nothing to show
     try:
         native.set_app_id(APP_ID)
         _prepare_application()
-        if summon_running_instance(instance_name()):
-            return 0
+        name = instance_name()
+        deadline = time.monotonic() + SUMMON_WAIT
+        while True:
+            try:
+                lock = instance_lock()
+            except InstanceLockError:
+                lock = None
+            if lock is not None:
+                return lock
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if summon_running_instance(name, timeout_ms=max(1, int(left * 1000))):
+                return None
+            time.sleep(max(0.0, min(SUMMON_RETRY, deadline - time.monotonic())))
         key = _hotkey_label(SettingsStore().get().hotkey_summon)
         _message_box(T.ALREADY_RUNNING, T.ALREADY_RUNNING_HINT.format(key=key))
     except Exception:
         log.exception("the running Hayate could not be reached")
-    return 0
+    return None

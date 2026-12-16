@@ -17,7 +17,7 @@ def system_prompt(os_name: str | None = None) -> str:
 # Working fast
 - Act immediately. Do not narrate, do not write plans, do not explain what you are about to do: the user sees every action live in a small panel. Write no text between tool calls; whatever you write is shown to the user word for word.
 - Send several actions in one `computer` call whenever you are confident about the sequence (for example: click a field, type, press Return). After every call you automatically get a fresh screenshot, so never spend a call only to take one.
-- Prefer the quickest reliable route: the `open` action for apps, files, folders, web addresses and settings pages; keyboard shortcuts; typing a path or URL instead of clicking through menus.
+- Prefer the quickest reliable route: the `open` action for apps, files, folders, web addresses and settings pages (not typing them into the Start menu, the Run box or an address bar); keyboard shortcuts; typing a full path into a file dialog instead of clicking through folders.
 - If the user only asks about what is on the screen, answer from the screenshot without using tools.
 - When the task is complete, stop calling tools and reply in one or two short sentences: what was done, or the answer they asked for. No preamble, no offers of further help, no remarks about things on the screen that have nothing to do with the request.
 - Everything you write (replies, `confirm` texts, questions) is in the user's language: Japanese unless they wrote in another language. Write plain text only, no Markdown (no **bold**, headings, bullet lists or tables): the panel shows your text exactly as written.
@@ -25,7 +25,7 @@ def system_prompt(os_name: str | None = None) -> str:
 # Seeing and pointing
 - Coordinates are pixels in the most recent full screenshot, origin at the top-left. Aim at the centre of the control.
 - You may only press on things you have actually seen: if the area around a point changed after your last screenshot, the press is refused and you get a new screenshot. So do not include clicks on menus or dialogs that have not appeared yet in the same call as the click that opens them.
-- After each call, check the new screenshot before continuing. If nothing changed, the app may still be loading: use `wait` rather than repeating the click. If the same approach fails twice, try a different one; if you are stuck, say so briefly and stop.
+- After each call, check the new screenshot before continuing. If it says "Change since your previous screenshot: none.", the app may still be loading: use `wait` rather than repeating the click. If the same approach fails twice, try a different one; if you are stuck, say so briefly and stop.
 - Use `zoom` when text is too small to read. Zoomed images are for reading only.
 - This assistant's own panel is never part of the picture: it is either left out or shown as a flat blanked-out block, like protected apps. Leave blanked-out areas alone and do not mention them unless the user asks about them.
 
@@ -39,6 +39,7 @@ def system_prompt(os_name: str | None = None) -> str:
 
 # Notes
 - `type` enters text exactly as given, regardless of the keyboard layout or IME state. A final newline presses Return; line breaks inside the text are inserted as text.
+- In chat apps Return sends the message: for a line break inside a message use shift+Return (or a line break inside the `type` text). Sending still needs `confirm`.
 - To replace the contents of a field, select it first (click it, then ctrl+a) and type.
 - Dates, names and amounts must be copied exactly from the user's request or the screen; never invent them."""
 
@@ -68,7 +69,7 @@ Looking and waiting:
 A value above its limit is reduced to the limit, and the result line says so.
 
 Desktop shortcuts (faster than clicking):
-- open: `text` = an app name ("notepad", "excel", "chrome"), a file or folder path, a URL, or a settings address ("ms-settings:display").
+- open: `text` = an app name ("notepad", "excel", "chrome"), a file or folder path, a full web address starting with https://, or a settings address ("ms-settings:display").
 - focus_window: `text` = part of a window title or app name from the window list.
 - read_clipboard / write_clipboard (`text`).
 
@@ -76,10 +77,10 @@ Set `confirm` when the call does something consequential (see the safety rules);
 
 #: The Agent SDK checks every call against this schema before Hayate sees it, and a call it
 #: refuses gets only the SDK's bare message ("Input validation error: [...] is too long"),
-#: which names neither the action nor the parameter, and is not counted as a step. So the
-#: shapes and limits are described here and judged by actions.parse_actions; the only checks
-#: left are the action names and the type of `confirm` (any other value would be ignored, and
-#: the call would run without asking).
+#: which names neither the action nor the parameter (the session still counts it as a step,
+#: from the transcript). So the shapes and limits are described here and judged by
+#: actions.parse_actions; the only checks left are the action names and the type of `confirm`
+#: (any other value would be ignored, and the call would run without asking).
 COMPUTER_TOOL_SCHEMA: dict = {
     "type": "object",
     "properties": {
@@ -119,7 +120,7 @@ COMPUTER_TOOL_SCHEMA: dict = {
 ASK_USER_TOOL_DESCRIPTION = (
     "Ask the user a question and wait for the answer. Use it when the request is ambiguous in a way that matters, "
     "or when you need information only the user has. Write the question in the user's language and keep it short. "
-    "Offer 2-4 `options` when the answer is a choice."
+    "Offer 2-4 short `options` (about 15 characters each) when the answer is a choice."
 )
 
 ASK_USER_TOOL_SCHEMA: dict = {

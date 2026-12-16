@@ -306,6 +306,15 @@ def test_target_kind_tells_paths_from_names_and_uris(target, kind):
     assert win32.target_kind(target) == kind
 
 
+@pytest.mark.parametrize("target, unquoted", [
+    ('"C:\\My Documents\\a.docx"', "C:\\My Documents\\a.docx"), ("'C:\\x'", "C:\\x"), (' " notepad " ', "notepad"),
+    ("\"'C:\\x'\"", "C:\\x"), ('""C:\\x""', "C:\\x"), ('"', '"'), ('""', ""), ("'it's'", "it's"),
+    ('C:\\x\\"setup"', 'C:\\x\\"setup"'), ('"C:\\a" "C:\\b"', 'C:\\a" "C:\\b'), ("\"C:\\x'", "\"C:\\x'"), ("  C:\\x  ", "C:\\x"),
+])  # fmt: skip
+def test_quotes_around_a_target_are_dropped_as_the_policy_drops_them(target, unquoted):
+    assert win32.unquote_target(target) == unquoted
+
+
 @pytest.mark.parametrize("path, extension", [
     ("C:\\x\\report.docx", True), ("C:\\x\\archive.tar.gz", True), ("C:\\x\\.profile", True), ("C:\\x\\a.b c.txt", True),
     ("C:\\x\\setup", False), ("C:\\x\\2024.12.16 旅行", False), ("C:\\x.y\\setup", False), ("C:\\x.y/setup", False),
@@ -2726,6 +2735,22 @@ def test_layered_windows_are_translucent_unless_set_fully_opaque(fake, desktop):
     assert desktop.foreground_window().translucent is True
 
 
+def test_windows_terminal_is_translucent_whatever_its_opacity_but_other_windows_without_a_redirection_bitmap_are_not(fake, desktop):
+    """Windows Terminal is not layered; its opacity setting works through DirectComposition."""
+    no_bitmap = 0x00200000  # WS_EX_NOREDIRECTIONBITMAP
+    fake.add_window(0x20, "Windows PowerShell", pid=6006, class_name="CASCADIA_HOSTING_WINDOW_CLASS", ex_style=no_bitmap)
+    fake.z_order.insert(2, fake.z_order.pop())  # right behind Notepad and its dialog
+    fake.windows[0x12].class_name = "Chrome_WidgetWin_1"  # Chromium on Windows 11 22H2 and later
+    fake.windows[0x12].ex_style |= no_bitmap
+    fake.windows[0x13].ex_style |= no_bitmap  # a UWP frame
+    assert [(w.handle, w.translucent) for w in desktop.list_windows()] == [
+        (0x11, False), (0x20, True), (0x12, False), (0x13, False), (0x15, False), (0x18, False),
+    ]  # fmt: skip
+    assert {w.handle for w in desktop.all_windows() if w.translucent} == {0x20}
+    fake.activate(0x20)
+    assert desktop.foreground_window().translucent is True
+
+
 def test_clipboard_sequence_follows_windows_and_means_none_without_clipboard_access(fake, backend):
     first = backend.clipboard_sequence()
     assert first == 7
@@ -2743,6 +2768,8 @@ def test_double_click_limits_come_from_windows(fake, backend):
     assert backend.double_click_limits() == (0.9, 6, 8)
     fake.double_click = (500, 0, 0)  # GetSystemMetrics failed
     assert backend.double_click_limits() == (0.5, 4, 4)
+    fake.double_click = (0, 6, 8)  # GetDoubleClickTime told nothing: its default holds
+    assert backend.double_click_limits() == (0.5, 6, 8)
 
 
 # ------------------------------------------------------------------------------ focus
@@ -2926,6 +2953,12 @@ def test_open_target_opens_a_file_without_an_extension_by_its_item_id_list(fake,
         backend.open_target(target)
     assert fake.opened_items == [r"C:\x\setup", r"C:\x\2024.12.16 旅行"]
     assert fake.opened == [r"C:\x\notes.txt", r"C:\x\.profile"]  # an extension: the shell takes the name as it is
+    # Written with a dot or a blank at the end, the target looks as if it had an extension;
+    # the full path Windows makes of it decides, and that one has none
+    for target in (r"C:\x\setup.", r"C:\x\setup ", r"C:\x\setup. ."):
+        backend.open_target(target)
+    assert fake.opened_items[2:] == [r"C:\x\setup"] * 3
+    assert fake.opened == [r"C:\x\notes.txt", r"C:\x\.profile"]
 
 
 @pytest.mark.parametrize("target", [
@@ -2968,9 +3001,12 @@ def test_open_target_explains_why_an_existing_item_did_not_open(fake, backend, m
     with pytest.raises(BackendError, match="Nothing exists at"):
         backend.open_target(r"C:\x\setup")
     monkeypatch.setattr(fake, "ILCreateFromPathW", lambda path: 0)  # the shell cannot name it any more
+    fake.add_file(r"C:\x\setup.exe")
+    fake.shell_results[r"C:\x\setup"] = 0  # by its name the shell would run setup.exe
     with pytest.raises(BackendError, match="Nothing exists at"):
         backend.open_target(r"C:\x\setup")
     assert fake.opened == [] and fake.opened_items == []
+    assert ("ShellExecuteExW", r"C:\x\setup") not in fake.timeline  # never handed over by its name instead
 
 
 def test_open_target_gives_up_on_a_path_the_file_system_does_not_answer_for(fake, backend, monkeypatch):
@@ -2999,11 +3035,51 @@ def test_open_target_never_splits_a_command_line(fake, backend, start_menu, powe
     fake.add_file(r"C:\secret.txt")
     with pytest.raises(BackendError, match="Could not find anything named"):
         backend.open_target("notepad secret.txt")  # a name: one lpFile, exactly as given
-    for path_like in ("notepad C:\\secret.txt", 'cmd /c "del x"'):  # each holds a separator: a path, and none exists
-        with pytest.raises(BackendError, match="Nothing exists at"):
-            backend.open_target(path_like)
+    with pytest.raises(BackendError, match="Nothing exists at"):
+        backend.open_target("notepad C:\\secret.txt")  # holds a separator: a path, and none exists
+    with pytest.raises(BackendError, match="has quotes inside it"):
+        backend.open_target('cmd /c "del x"')
     assert fake.opened == [] and fake.opened_items == []
     assert [event[1] for event in fake.timeline if event[0] == "ShellExecuteExW"] == ["notepad secret.txt"]
+
+
+def test_open_target_reads_quotes_around_the_target_as_the_policy_does(fake, backend, start_menu, powershell):
+    """The policy judges '"C:\\...\\report 1.docx"' without its quotes (and the shell itself drops
+    a pair of them), so the quoted target opens what was judged; quotes left inside are refused."""
+    report = r"C:\Users\me\My Documents\report 1.docx"
+    fake.add_file(report)
+    fake.add_file(r"C:\x\setup", folder=True)
+    fake.add_file(r"C:\x\setup.exe")
+    link = 'https://example.com/search?q="a b"'
+    fake.shell_results.update({report: 0, r"C:\x\setup": 0, r"C:\x\setup.exe": 0, "notepad": 0, link: 0})
+    for target in (f'"{report}"', f"'{report}'", f' " {report} " ', f"\"'{report}'\""):
+        backend.open_target(target)
+    backend.open_target(r'"C:\x\setup"')  # the folder by its item ID list, never setup.exe next to it
+    backend.open_target('"notepad"')
+    backend.open_target(f'"{link}"')  # a link keeps the quotes inside it
+    assert fake.opened == [report] * 4 + ["notepad", link]
+    assert fake.opened_items == [r"C:\x\setup"]
+    shell_calls = len([event for event in fake.timeline if event[0] == "ShellExecuteExW"])
+    for inside in (r'C:\x\"setup"', r'"C:\x\setup" "C:\y"', 'note"pad', '""notepad', '"ms-settings":display'):
+        with pytest.raises(BackendError) as error:
+            backend.open_target(inside)
+        assert "has quotes inside it" in str(error.value), inside
+    with pytest.raises(BackendError, match="the target is empty"):
+        backend.open_target('" "')
+    assert len([event for event in fake.timeline if event[0] == "ShellExecuteExW"]) == shell_calls
+    assert powershell.calls == []
+
+
+def test_open_target_refuses_a_nul_character_before_windows_reads_the_target(fake, backend, start_menu, powershell):
+    """Windows would read the text only up to the NUL, so "C:\\x\\setup\\0.txt" would name C:\\x\\setup."""
+    fake.add_file(r"C:\x\setup", folder=True)
+    fake.add_file(r"C:\x\setup.exe")
+    fake.shell_results.update({"notepad": 0, r"C:\x\setup": 0, "https://example.com/": 0})
+    for target in ("notepad\0.txt", r"C:\x\setup" + "\0.txt", "https://example.com/\0"):
+        with pytest.raises(BackendError, match="contains a NUL character"):
+            backend.open_target(target)
+    assert not {"GetFullPathNameW", "GetFileAttributesW", "ILCreateFromPathW", "ShellExecuteExW"} & set(fake.calls)
+    assert powershell.calls == [] and fake.opened == fake.opened_items == []
 
 
 def test_open_target_finds_a_start_menu_shortcut_by_name(fake, backend, start_menu, powershell):
@@ -3326,6 +3402,7 @@ class FakeAutomation:
         self.by_handle: dict[int, Any] = {}  # window -> its element (or an exception)
         self.from_handle: list[int] = []
         self.focus_queries = 0
+        self.parent_queries = 0
         self.searches: list[SimpleNamespace] = []
         self.search_result: Any = None  # an exception, or "null" for no array at all, instead of the matches
         self.find_gate: threading.Event | None = None  # the search waits for it, in real time
@@ -3397,7 +3474,10 @@ class FakeAutomation:
         return FakeCached(self.focused, request, self) if self.focused is not None else None
 
     def _parent_cached(self, element: FakeCached, request: FakeCacheRequest) -> Any:
+        self.parent_queries += 1
         parent = element.element.parent
+        if isinstance(parent, Exception):
+            raise parent
         return FakeCached(parent, request, self) if parent is not None else None
 
     def find_all(self, root: FakeElement, scope: int, condition: FakeCondition, request: FakeCacheRequest) -> Any:
@@ -4017,6 +4097,68 @@ def test_access_keys_of_a_menu_that_has_the_focus_take_the_place_of_the_window(f
         uia.focused = focused
         assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS, focused
     assert uia.from_handle == [0x100] * 5
+
+
+def _nested(control: FakeElement, *containers: FakeElement) -> FakeElement:
+    """``control`` inside ``containers``, the innermost first; returns the outermost."""
+    outer = control
+    for container in containers:
+        outer = tree(container, outer)
+    return outer
+
+
+def test_access_keys_of_a_menu_are_found_above_its_groups_and_entries_or_none_are_reported(fake, backend, uia, caplog):
+    """Office puts its paste options in a group of the context menu, Edge its zoom buttons in an
+    entry of its menu. The letters go to that menu; the window's controls would pass for its entries."""
+    caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
+    uia.by_handle[0x100] = save_dialog()
+    keep, text_only = FakeElement(50011, "元の書式を保持(K)", access_key="K"), FakeElement(50000, "テキストのみ保持(T)", access_key="T")
+    context = tree(
+        FakeElement(50009, "コンテキスト"),
+        FakeElement(50011, "切り取り(X)", access_key="X"),
+        tree(FakeElement(50026, "貼り付けのオプション:"), keep, text_only),
+        FakeElement(50011, "削除(D)", access_key="D"),
+    )
+    for focused in (keep, text_only):  # an entry or a button in the group
+        uia.focused = focused
+        assert [control.name for control in backend.access_key_controls()] == ["切り取り(X)", "元の書式を保持(K)", "テキストのみ保持(T)", "削除(D)"]
+        assert uia.searches[-1].root is context
+    larger = FakeElement(50000, "拡大")
+    edge = tree(FakeElement(50009, "設定など"), tree(FakeElement(50011, "ズーム"), larger), FakeElement(50011, "印刷(P)", access_key="P"))
+    uia.focused = larger
+    assert [control.name for control in backend.access_key_controls()] == ["ズーム", "拡大", "印刷(P)"]
+    assert uia.searches[-1].root is edge
+    deepest = FakeElement(50011, "奥の項目(O)", access_key="O")  # the menu four levels above the entry: still found
+    far = _nested(deepest, *(FakeElement(50026, f"グループ {level}") for level in range(3)), FakeElement(50009, "メニュー"))
+    uia.focused, uia.parent_queries = deepest, 0
+    assert [control.name for control in backend.access_key_controls()] == ["奥の項目(O)"]
+    assert uia.searches[-1].root is far and uia.parent_queries == 4
+    assert uia.from_handle == []
+    # In a menu entry, but the menu is not reached: none, never the window's controls
+    too_deep = FakeElement(50011, "奥の項目(O)", access_key="O")
+    _nested(too_deep, *(FakeElement(50026, f"グループ {level}") for level in range(4)), FakeElement(50009, "メニュー"))
+    broken = FakeElement(50000, "拡大")
+    tree(FakeElement(50011, "ズーム"), broken).parent = OSError("UIA_E_ELEMENTNOTAVAILABLE")  # the step to the menu fails
+    for focused in (too_deep, broken):
+        uia.focused, searches = focused, len(uia.searches)
+        assert backend.access_key_controls() == []
+        assert len(uia.searches) == searches and uia.from_handle == []
+    assert caplog.text.count("the focus lies in a menu that was not found; reporting none") == 2
+    # Outside a menu the window's controls stay the answer, also through groups and when a step fails
+    applied = FakeElement(50000, "適用(A)")
+    _nested(applied, FakeElement(50026, "オプション"), FakeElement(50032, "メモ帳"))
+    buried = FakeElement(50000, "送信")
+    _nested(buried, *(FakeElement(50026, f"div {level}") for level in range(6)), FakeElement(50030, "ページ"))
+    lost = FakeElement(50000, "OK")
+    lost.parent = OSError("UIA_E_ELEMENTNOTAVAILABLE")
+    for focused, steps in ((applied, 2), (buried, 4), (lost, 1)):
+        uia.focused, uia.parent_queries = focused, 0
+        assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS, focused.CurrentName
+        assert uia.parent_queries == steps, focused.CurrentName
+    dialog_button = save_dialog().first_child.next_sibling.first_child  # 保存する(S) in its pane: one step, as before
+    uia.focused, uia.parent_queries = dialog_button, 0
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS and uia.parent_queries == 1
+    assert uia.from_handle == [0x100] * 4
 
 
 def test_access_keys_are_given_up_on_after_the_budget_and_searches_do_not_pile_up(fake, backend, uia, caplog):

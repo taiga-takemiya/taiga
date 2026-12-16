@@ -48,11 +48,14 @@ STOP = "停止"
 
 # ---- request editor ----------------------------------------------------------------
 PLACEHOLDER = "やってほしいことを入力（Enterで送信）"
+PLACEHOLDER_SHORT = "やってほしいことを入力"  # where the field has too few lines for all of its hint
 PLACEHOLDER_STARTING = "起動しています…"
 PLACEHOLDER_LOGIN = "サインインすると使えます"
 PLACEHOLDER_ERROR = "いまは使えません"
 PLACEHOLDER_BUSY = "クリックで止めて、指示を変更できます"
+PLACEHOLDER_BUSY_SHORTER = ("クリックで指示を変更", "クリックで変更")  # for a narrow field with few lines
 PLACEHOLDER_QUESTION = "答えはここにも入力できます"
+PLACEHOLDER_QUESTION_SHORTER = ("ここにも答えを入力",)
 PLACEHOLDER_LISTENING = "聞いています…"
 PLACEHOLDER_TRANSCRIBING = "文字にしています…"
 HOTKEY_HINT_SUMMON = "呼び出し {keys}"
@@ -222,8 +225,11 @@ def reset_tip(resets_at: int | None, now: _dt.datetime | None = None) -> str:
 
 # ---- settings window (texts the panel's team keeps; the rest is in shell_strings) -----
 HOTKEY_CAPTURE = "キーを押してください"
-HOTKEY_CAPTURE_NOTE = "使いたいキーを同時に押してください（Ctrl か Alt と、文字・数字・F キーなど）。名前を入力して Enter でも変えられます。"
-HOTKEY_CAPTURE_REGISTERED = "いまのキー（{keys}）は使用中のため、ここでは押せません。変えるときは新しいキーを押してください。"
+HOTKEY_CAPTURE_NOTE = "Ctrl と Alt を押しながら、使いたいキー（文字・数字・F キーなど）を押してください。名前を入力して Enter でも変えられます。"
+HOTKEY_CAPTURE_REGISTERED = (
+    "いまのキー（{keys}）は使用中のため、ここでは押せません。変えるときは、Ctrl と Alt を押しながら新しいキーを押してください。"
+)
+HOTKEY_CAPTURE_COMMON = "{keys} は、ほかのアプリでよく使われる組み合わせです。Ctrl と Alt を押しながら、文字などのキーを押してください（例: Ctrl+Alt+K）。"
 VOICE_CANNOT_LOAD = (
     "音声入力の部品は入っていますが、読み込めませんでした。このパソコンでは、いまは音声入力を使えません。"
     "ハヤテを入れ直すと直ることがあります。"

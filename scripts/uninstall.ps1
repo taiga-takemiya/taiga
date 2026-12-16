@@ -117,6 +117,18 @@ function Get-RegistryValue {
     }
 }
 
+function Test-HayateFolder {
+    # Does $Folder hold a copy of Hayate (its pyproject.toml and its install and uninstall scripts)?
+    param([string]$Folder)
+    if (-not $Folder) { return $false }
+    foreach ($name in @('pyproject.toml', 'scripts\install.ps1', 'scripts\uninstall.ps1')) {
+        $path = $null
+        try { $path = Join-Path $Folder $name -ErrorAction Stop } catch { return $false }  # e.g. a drive that is not there
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    }
+    return $true
+}
+
 function Get-ShortcutTarget {
     param([string]$Path)
     try {
@@ -127,13 +139,79 @@ function Get-ShortcutTarget {
     }
 }
 
+# ---- whose is it? -------------------------------------------------------------
+
+function Test-FolderGone {
+    # Is the copy of Hayate that was in $Folder gone (the folder deleted or moved without its uninstaller)?
+    # Not when its drive cannot be reached now (a USB drive or a network share): it may come back.
+    param([string]$Folder)
+    if (-not $Folder) { return $false }
+    $plain = ConvertTo-PlainPath $Folder
+    $root = $null
+    if ($plain -match '^([A-Za-z]:)(\\|$)') { $root = $Matches[1] + '\' }
+    elseif ($plain -match '^(\\\\[^\\]+\\[^\\]+)') { $root = $Matches[1] + '\' }
+    if ($root -and -not (Test-Path -LiteralPath $root)) { return $false }
+    return -not (Test-HayateFolder $Folder)
+}
+
+function Get-ProgramVerdict {
+    # Whose program does a shortcut or the Run value start?
+    #   'mine'  this folder's Hayate (exactly this folder: not a copy extracted inside it);
+    #   'gone'  a Hayate whose folder no longer exists, so nothing can start it any more;
+    #   'other' another copy of Hayate, or something else.
+    param([string]$Program)
+    $folder = Get-InstallFolder $Program
+    if (-not $folder) {
+        if (Test-PathUnder $Program $RepoRoot) { return 'mine' }  # not in an environment (never made by install.ps1)
+        return 'other'
+    }
+    if (Test-SamePath $folder $RepoRoot) { return 'mine' }
+    $isHayate = (ConvertTo-PlainPath $Program) -match '(?i)\\(hayatew?|pythonw?)\.exe$'
+    if ($isHayate -and -not (Test-Path -LiteralPath $Program) -and (Test-FolderGone $folder)) { return 'gone' }
+    return 'other'
+}
+
+function Get-UninstallBat {
+    # The uninstall.bat that the command of a Settings → Apps entry runs ('' when it names none).
+    param([string]$Command)
+    if ("$Command".Replace('/', '\') -match '(?i)"([^"]*\\scripts\\uninstall\.bat)"') { return $Matches[1] }
+    return ''
+}
+
+function Get-InnerHayateFolder {
+    # Copies of Hayate inside this folder (a newer ZIP extracted into it): the ones found through a shortcut,
+    # the Run value or the entry, and any up to two levels down. Deleting this folder would delete them too.
+    param([string[]]$Known)
+    $found = @()
+    foreach ($folder in @($Known)) {
+        if ($folder -and (Test-PathUnder $folder $RepoRoot) -and -not (Test-SamePath $folder $RepoRoot)) { $found += $folder }
+    }
+    try {
+        foreach ($child in @(Get-ChildItem -LiteralPath $RepoRoot -Directory -ErrorAction Stop)) {
+            if (@('.venv', '.git') -contains $child.Name) { continue }
+            if (Test-HayateFolder $child.FullName) {
+                $found += $child.FullName
+                continue
+            }
+            foreach ($grandchild in @(Get-ChildItem -LiteralPath $child.FullName -Directory -ErrorAction SilentlyContinue)) {
+                if (Test-HayateFolder $grandchild.FullName) { $found += $grandchild.FullName }
+            }
+        }
+    } catch { }
+    $unique = @()
+    foreach ($folder in $found) {
+        if (@($unique | Where-Object { Test-SamePath $_ $folder }).Count -eq 0) { $unique += (ConvertTo-PlainPath $folder) }
+    }
+    return $unique
+}
+
 # ---- a running Hayate (the same helpers as in install.ps1) --------------------
 
 function Get-HayateFolderFromCommandLine {
     # A Python started by the launcher names it: "...\pythonw.exe" "C:\x\.venv\Scripts\hayatew.exe" --hidden.
     param([string]$CommandLine)
-    if ($CommandLine -match '(?i)"([^"]+?)\\\.venv\\Scripts\\hayatew?\.exe"') { return $Matches[1] }
-    if ($CommandLine -match '(?i)(?:^|\s)([^\s"]+?)\\\.venv\\Scripts\\hayatew?\.exe(?:\s|$)') { return $Matches[1] }
+    if ($CommandLine -match '(?i)"([^"]+?)[\\/]\.venv[\\/]Scripts[\\/]hayatew?\.exe"') { return (ConvertTo-PlainPath $Matches[1]) }
+    if ($CommandLine -match '(?i)(?:^|\s)([^\s"]+?)[\\/]\.venv[\\/]Scripts[\\/]hayatew?\.exe(?:\s|$)') { return (ConvertTo-PlainPath $Matches[1]) }
     return $null
 }
 
@@ -198,7 +276,7 @@ function Get-HayateProcess {
 
 $exitCode = 0
 try {
-    Write-Host 'ハヤテ（Hayate）のショートカットと自動起動を削除します。' -ForegroundColor Green
+    Write-Host 'ハヤテ（Hayate）のショートカット・自動起動・「設定」→「アプリ」の登録を削除します。' -ForegroundColor Green
 
     # This folder's Hayate would keep its files open and put the autostart entry back.
     $hayate = @(Get-HayateProcess)
@@ -217,16 +295,21 @@ try {
     }
     $othersRunning = @($hayate | Where-Object { -not (Test-SamePath $_.Folder $RepoRoot) })
 
-    # Only what points into this folder goes. After an update into a new folder, the new copy's
-    # shortcuts, autostart entry and Settings → Apps entry stay.
+    # Only what belongs to this folder's Hayate goes, and what belongs to a copy whose folder is gone. After
+    # an update into a new folder (also one extracted inside this folder), the new copy's shortcuts,
+    # autostart entry and Settings → Apps entry stay.
+    $goneNote = '（指していたハヤテのフォルダーは、もうありません）'
     foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
         if (-not $folder) { continue }
         $shortcut = Join-Path $folder $ShortcutName
         if (-not (Test-Path -LiteralPath $shortcut)) { continue }
         $target = Get-ShortcutTarget $shortcut
-        if (Test-PathUnder $target $RepoRoot) {
+        $verdict = Get-ProgramVerdict $target
+        if ($verdict -eq 'mine' -or $verdict -eq 'gone') {
             Remove-Item -LiteralPath $shortcut -Force
-            Write-Note "削除しました: $shortcut"
+            if ($verdict -eq 'gone') { Write-Note "削除しました$($goneNote): $shortcut" } else { Write-Note "削除しました: $shortcut" }
+        } elseif (-not $target) {
+            Write-Note "指している先を確認できないため、残しました: $shortcut"
         } else {
             Add-OtherFolder (Get-InstallFolder $target)
             Write-Note "別のフォルダーのハヤテを指しているため、残しました: $shortcut"
@@ -234,11 +317,12 @@ try {
     }
 
     $command = Get-RegistryValue $RunKey $RunValue
-    if ($null -ne $command) {
+    if ($null -ne $command -and "$command".Trim() -ne '') {
         $program = Get-CommandProgram $command
-        if (Test-PathUnder $program $RepoRoot) {
+        $verdict = Get-ProgramVerdict $program
+        if ($verdict -eq 'mine' -or $verdict -eq 'gone') {
             Remove-ItemProperty -LiteralPath $RunKey -Name $RunValue
-            Write-Note '自動起動の設定を削除しました。'
+            if ($verdict -eq 'gone') { Write-Note "自動起動の設定を削除しました$($goneNote)。" } else { Write-Note '自動起動の設定を削除しました。' }
         } else {
             Add-OtherFolder (Get-InstallFolder $program)
             Write-Note '自動起動の設定は、別のフォルダーのハヤテを指しているため、残しました。'
@@ -246,14 +330,19 @@ try {
     }
 
     if (Test-Path -LiteralPath $UninstallKey) {
-        $location = Get-RegistryValue $UninstallKey 'InstallLocation'
-        $uninstallString = [string](Get-RegistryValue $UninstallKey 'UninstallString')
-        $ownBat = Join-Path $PSScriptRoot 'uninstall.bat'
-        if ((Test-SamePath $location $RepoRoot) -or $uninstallString.IndexOf($ownBat, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        $location = [string](Get-RegistryValue $UninstallKey 'InstallLocation')
+        $bat = Get-UninstallBat ([string](Get-RegistryValue $UninstallKey 'UninstallString'))
+        $owner = $location
+        if (-not $owner -and $bat -match '(?i)^(.+)\\scripts\\uninstall\.bat$') { $owner = $Matches[1] }
+        $batThere = $bat -and (Test-Path -LiteralPath $bat)
+        if ((Test-SamePath $location $RepoRoot) -or (Test-SamePath $bat (Join-Path $PSScriptRoot 'uninstall.bat'))) {
             Remove-Item -LiteralPath $UninstallKey -Recurse -Force
             Write-Note 'Windows の「設定」→「アプリ」から登録を削除しました。'
+        } elseif ($owner -and -not $batThere -and (Test-FolderGone $owner)) {
+            Remove-Item -LiteralPath $UninstallKey -Recurse -Force
+            Write-Note "Windows の「設定」→「アプリ」から登録を削除しました$($goneNote)。"
         } else {
-            Add-OtherFolder $location
+            Add-OtherFolder $owner
             Write-Note '「設定」→「アプリ」の登録は、別のフォルダーのハヤテを指しているため、残しました。'
         }
     }
@@ -288,7 +377,14 @@ try {
 
     Write-Host ''
     Write-Host '完了しました。' -ForegroundColor Green
-    Write-Note "ハヤテのフォルダーは、このあと削除してかまいません: $RepoRoot"
+    $inner = @(Get-InnerHayateFolder $others)
+    if ($inner.Count -gt 0) {
+        Write-Note ('このフォルダーの中に、別のハヤテのフォルダーがあります: ' + ($inner -join '、'))
+        Write-Note "このフォルダー（$RepoRoot）を削除すると、そちらのハヤテも消えてしまいます。"
+        Write-Note '削除する場合は、先に中のフォルダーを外に移動し、移動したあとのフォルダーで scripts\install.bat をもう一度実行してください（ショートカットなどが直ります）。'
+    } else {
+        Write-Note "ハヤテのフォルダーは、このあと削除してかまいません: $RepoRoot"
+    }
     if ($others.Count -gt 0) {
         Write-Note ('別のフォルダーのハヤテは、そのまま使えます: ' + ($others -join '、'))
     }

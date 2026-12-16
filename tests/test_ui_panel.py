@@ -7,7 +7,7 @@ import sys
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QFocusEvent, QHelpEvent, QInputMethodEvent, QMouseEvent
+from PySide6.QtGui import QColor, QEnterEvent, QFocusEvent, QFontMetricsF, QHelpEvent, QInputMethodEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
 from hayate import strings as S_CORE
@@ -1011,8 +1011,66 @@ def test_on_a_narrow_panel_the_hint_in_the_empty_field_gives_way_before_the_answ
     row = [w for w in panel._feed.widgets if isinstance(w, feed._TextRow)][-1]
     top = row.mapTo(panel._feed.viewport(), QPoint(0, 0)).y()
     assert 0 <= top < panel._feed.viewport().height()  # ... from its first line
-    assert panel._edit.height() < editor_height(panel, panel._edit._placeholder_lines())  # the hint gave way
+    edit = panel._edit
+    full_hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n押している間 音声入力 Ctrl+Alt+V"
+    assert edit.shown_lines() < edit._hint_lines(full_hint)  # the hint gave way ...
+    assert edit._placeholder_lines() <= edit.shown_lines()  # ... to a shorter form of it, shown whole
+    assert edit.height() == editor_height(panel, edit.shown_lines())
     assert not panel._edit.verticalScrollBar().isVisible()  # (a hint is not something to scroll)
+
+
+@pytest.mark.parametrize(
+    "keys, named",
+    [
+        ({}, ["呼び出し Ctrl+Alt+Space", "押している間 音声入力 Ctrl+Alt+V"]),
+        ({"hotkey_summon": "ctrl+shift+alt+f12", "hotkey_talk": "ctrl+alt+pagedown"}, ["呼び出し Ctrl+Shift+Alt+F12"]),
+    ],
+    ids=["usual keys", "long keys"],
+)
+def test_on_a_narrow_panel_the_hint_is_never_cut_off(make, screens, monkeypatch, keys, named):
+    monkeypatch.setattr(Panel, "hotkeys_shown", True)
+    panel, _actions, _store = make(voice=FakeVoice("ready"), **keys)
+    idle(panel)
+    settle()
+    edit = panel._edit
+    wide_hint = edit.placeholderText()
+    assert all(line in wide_hint.split("\n") for line in named)
+    screens(ScreenBox(0, 0, 683, 384, 2.0, (0, 0, 683, 336), True))  # to 1366x768 at 200 %: a panel 273 px wide
+    panel._screens_changed()
+    settle()
+    assert panel.width() == 273
+    # Every line of the hint is seen: a shorter form of it rather than one cut off at the bottom
+    # (which showed "押している間 音声入力" without its keys).
+    assert edit._placeholder_lines() <= edit.shown_lines()
+    assert edit.height() == editor_height(panel, edit._placeholder_lines())
+    assert all(line in edit.placeholderText().split("\n") for line in named)  # each hot key with its keys
+    screens(FULL_HD)  # and back
+    panel._screens_changed()
+    settle()
+    assert edit.placeholderText() == wide_hint and edit._placeholder_lines() <= edit.shown_lines()
+
+
+@pytest.mark.parametrize("while_", ["question", "working"])
+def test_on_a_narrow_panel_the_hint_of_a_crowded_field_is_never_cut_off(make, screens, while_):
+    screens(ScreenBox(0, 0, 683, 384, 2.0, (0, 0, 683, 336), True))  # 1366x768 at 200 %: a panel 273 px wide
+    panel, _actions, _store = make(voice=FakeVoice("ready"))  # (with the microphone button beside the field)
+    idle(panel)
+    start(panel)
+    if while_ == "question":
+        question(panel, options=("ドキュメントフォルダーに保存する", "デスクトップに保存する", "保存しないで閉じる"))
+        forms = (S.PLACEHOLDER_QUESTION, *S.PLACEHOLDER_QUESTION_SHORTER)
+    else:
+        panel._choose_view("full")
+        panel.handle_event(Notice("warn", "プランの利用上限が近づいています（91%）。\nこのまま続けると、しばらく使えなくなります。"))
+        for step in range(1, 9):
+            panel.handle_event(StepStarted(1, step, "click", "クリック", f"「ボタン{step}」"))
+            panel.handle_event(StepFinished(1, step, True))
+        forms = (S.PLACEHOLDER_BUSY, *S.PLACEHOLDER_BUSY_SHORTER)
+    settle()
+    edit = panel._edit
+    assert edit.shown_lines() == 1  # the field gave way for the card (or the notice and the steps) ...
+    assert edit.placeholderText() in forms[1:]  # ... and shows a shorter form of its hint ...
+    assert edit._placeholder_lines() <= edit.shown_lines()  # ... whole, not its first line cut off
 
 
 def test_the_hot_keys_are_not_named_where_there_are_none(make):
@@ -1216,6 +1274,30 @@ def test_an_option_too_long_for_three_lines_is_cut_in_the_middle(make):
     assert whole(panel, choice) and choice.width() <= panel._card_area.viewport().width()
     choice.click()
     assert actions.calls == [("answer_question", 9, longer)]
+
+
+def test_a_long_path_option_fills_its_lines_from_the_first_one(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    path = r"C:\Users\Public\Documents\quarterly_report_2026_final_revision_reviewed_by_finance_department_draft.docx"
+    question(panel, options=(path, "やめておく"))
+    settle()
+    choice = panel._card.option_buttons[0]
+    lines = choice.shown_text().split("\n")
+    assert len(lines) <= 3
+    # Not "C:" alone on the first line (the rest of a path has no place to break, so it went to the next line).
+    room = choice._room(choice.width())
+    metrics = QFontMetricsF(choice.font())
+    assert path.startswith(lines[0]) and metrics.horizontalAdvance(lines[0]) > 0.75 * room
+    shown = "".join(lines)
+    if "…" in shown:  # (with a wider font it may still be cut, in the middle)
+        head, tail = shown.split("…")
+        assert path.startswith(head) and path.endswith(tail) and tail.endswith(".docx")
+    else:
+        assert shown == path
+    choice.click()
+    assert actions.calls[-1] == ("answer_question", 9, path)
 
 
 def test_options_that_differ_at_the_end_look_different(make):
@@ -1571,14 +1653,49 @@ def test_notices_wait_behind_each_other_and_an_info_notice_never_replaces_a_warn
     assert banner.messages() == [("error", "B"), ("warn", "A")]
     for name in "CDE":
         banner.show_notice("warn", name)
-    assert banner.messages() == [("warn", "C"), ("warn", "D"), ("warn", "E")]  # at most three wait
+    # At most three wait; to make room the oldest warning goes (an error only when no warning is left).
+    assert banner.messages() == [("error", "B"), ("warn", "D"), ("warn", "E")]
     closed = []
     banner.closed.connect(lambda: closed.append(True))
     banner.dismiss()
     banner.dismiss()
-    assert banner.messages() == [("warn", "C")] and not banner.isHidden() and closed == []
+    assert banner.messages() == [("error", "B")] and not banner.isHidden() and closed == []
     banner.dismiss()
     assert banner.isHidden() and closed == [True]
+    for name in "FGHI":
+        banner.show_notice("error", name)
+    assert banner.messages() == [("error", "G"), ("error", "H"), ("error", "I")]  # the newest is always shown
+
+
+@pytest.mark.parametrize("first", ["warn", "error"])
+def test_an_info_notice_never_pushes_a_waiting_warning_out(qtbot, first):
+    """Three warnings (or errors) wait; an info notice comes and goes by itself: all three are still there."""
+    banner = NoticeBanner()
+    qtbot.addWidget(banner)
+    waiting = [
+        (first, "ショートカットキーを登録できませんでした。"),
+        ("warn", "プランの利用上限が近づいています。"),
+        ("warn", "マイクを使えません。"),
+    ]
+    for level, text in waiting:
+        banner.show_notice(level, text)
+    banner.show_notice("info", "操作中は設定を開けません。")  # e.g. the settings were asked for while Claude works
+    assert banner.messages() == [*waiting, ("info", "操作中は設定を開けません。")]
+    banner._timer.timeout.emit()  # its time runs out
+    assert banner.messages() == waiting
+    for level, text in reversed(waiting):  # each one is seen once the one in front of it is closed
+        assert (banner.level, banner.message()) == (level, text)
+        banner.dismiss()
+    assert banner.isHidden()
+
+
+def test_a_warning_posted_again_as_info_stays_until_it_is_closed(qtbot):
+    banner = NoticeBanner()
+    qtbot.addWidget(banner)
+    banner.show_notice("warn", "マイクを使えません。")
+    banner.show_notice("info", "マイクを使えません。")  # the same text again, now as a passing note
+    assert banner.messages() == [("warn", "マイクを使えません。")]
+    assert not banner._timer.isActive()  # no time runs that could take the warning away
 
 
 def test_an_info_notice_waits_while_it_is_read(make):
@@ -3795,20 +3912,115 @@ def test_a_hot_key_is_set_by_pressing_it(settings_window, qtbot):
     focus_change(edit, True)
     assert edit.text() == "" and edit.placeholderText() == "キーを押してください"
     # The key in use reaches the app, not the field: the field says so.
-    assert note.text() == "いまのキー（Ctrl+Alt+Space）は使用中のため、ここでは押せません。変えるときは新しいキーを押してください。"
+    assert note.text() == (
+        "いまのキー（Ctrl+Alt+Space）は使用中のため、ここでは押せません。変えるときは、Ctrl と Alt を押しながら新しいキーを押してください。"
+    )
     qtbot.keyClick(edit, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
     assert host.hotkey_requests == [("hotkey_summon", "ctrl+alt+k")]
     assert edit.text() == "Ctrl+Alt+K" and note.text() == T.HOTKEY_OK and store.get().hotkey_summon == "ctrl+alt+k"
-    qtbot.keyClick(edit, Qt.Key.Key_A)  # a key alone is typing (the fallback), not a hot key
-    assert host.hotkey_requests == [("hotkey_summon", "ctrl+alt+k")] and edit.text() == "Ctrl+Alt+Ka"
+    qtbot.keyClick(edit, Qt.Key.Key_A)  # a key alone is typing (the fallback), not a hot key ...
+    assert host.hotkey_requests == [("hotkey_summon", "ctrl+alt+k")]
+    assert edit.text() == "a"  # ... and it replaces the key shown instead of being added to it
 
     talk, talk_note = window.hotkey_edits["hotkey_talk"], window.hotkey_notes["hotkey_talk"]
     focus_change(edit, False)
     focus_change(talk, True)
-    assert talk_note.text() == "いまのキー（Ctrl+Alt+V）は使用中のため、ここでは押せません。変えるときは新しいキーを押してください。"
+    assert talk_note.text() == (
+        "いまのキー（Ctrl+Alt+V）は使用中のため、ここでは押せません。変えるときは、Ctrl と Alt を押しながら新しいキーを押してください。"
+    )
     qtbot.keyClicks(talk, "ctrl+shift+t")  # typing the name, then Enter
     qtbot.keyClick(talk, Qt.Key.Key_Return)
     assert host.hotkey_requests[-1] == ("hotkey_talk", "ctrl+shift+t") and talk.text() == "Ctrl+Shift+T"
+    qtbot.keyClicks(talk, "ctrl+alt+j")  # typed again right away: it replaces the name shown
+    qtbot.keyClick(talk, Qt.Key.Key_Return)
+    assert host.hotkey_requests[-1] == ("hotkey_talk", "ctrl+alt+j") and talk.text() == "Ctrl+Alt+J"
+
+
+CTRL, ALT, SHIFT = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.AltModifier, Qt.KeyboardModifier.ShiftModifier
+
+
+@pytest.mark.parametrize(
+    "key, modifiers, refused, shown",
+    [
+        (Qt.Key.Key_Backspace, CTRL, "", ""),  # deletes, as in any text field
+        (Qt.Key.Key_Return, CTRL, "", "Ctrl+Alt+Space"),  # Enter: nothing was pressed yet, so the key stays
+        (Qt.Key.Key_Left, CTRL | SHIFT, "", ""),  # selects, as in any text field
+        (Qt.Key.Key_Home, CTRL, "Ctrl+Home", ""),
+        (Qt.Key.Key_W, CTRL, "Ctrl+W", ""),
+        (Qt.Key.Key_F12, CTRL, "Ctrl+F12", ""),
+        (Qt.Key.Key_Space, ALT, "Alt+Space", ""),
+        (Qt.Key.Key_W, ALT, "Alt+W", ""),  # (and no "w" is typed)
+        (Qt.Key.Key_T, CTRL | SHIFT, "Ctrl+Shift+T", ""),
+    ],
+    ids=[
+        "ctrl+backspace", "ctrl+enter", "ctrl+shift+left", "ctrl+home", "ctrl+w", "ctrl+f12", "alt+space", "alt+w",
+        "ctrl+shift+t",
+    ],
+)
+def test_an_everyday_shortcut_pressed_in_the_hot_key_field_never_becomes_the_hot_key(
+    settings_window, qtbot, key, modifiers, refused, shown,
+):
+    build, host, store = settings_window
+    window = build()
+    edit, note = window.hotkey_edits["hotkey_summon"], window.hotkey_notes["hotkey_summon"]
+    focus_change(edit, True)
+    qtbot.keyClick(edit, key, modifiers)  # pressed out of habit (Ctrl alone or Alt alone)
+    assert host.hotkey_requests == [] and store.get().hotkey_summon == "ctrl+alt+space"
+    assert edit.text() == shown
+    if refused:  # a combination the field has no use for: it says what works instead
+        assert note.text() == S.HOTKEY_CAPTURE_COMMON.format(keys=refused) and note.property("tone") == "warn"
+    else:
+        assert note.property("tone") != "warn"
+    qtbot.keyClick(edit, Qt.Key.Key_K, CTRL | ALT)  # Ctrl and Alt together: that is taken
+    assert host.hotkey_requests == [("hotkey_summon", "ctrl+alt+k")] and store.get().hotkey_summon == "ctrl+alt+k"
+    focus_change(edit, False)
+    assert note.property("tone") == "ok"  # (the result stays; a note about a refused key would not)
+
+
+def test_a_refused_key_is_taken_by_the_field_and_does_not_reach_the_window(qtbot):
+    from PySide6.QtGui import QKeyEvent
+
+    from hayate.ui.settings_dialog import HotkeyField
+
+    field = HotkeyField("Ctrl+Alt+Space")
+    qtbot.addWidget(field)
+    refused = []
+    field.refused.connect(refused.append)
+    for key, modifiers, text, taken, said in (
+        (Qt.Key.Key_Space, ALT, " ", True, "alt+space"),  # (else Windows opens the window menu)
+        (Qt.Key.Key_W, CTRL, "", True, "ctrl+w"),
+        (Qt.Key.Key_Backspace, CTRL, "", True, None),  # an editing key: the field uses it
+        (Qt.Key.Key_Return, CTRL, "", False, None),  # Enter goes on, as from any text field
+    ):
+        refused.clear()
+        event = QKeyEvent(QEvent.Type.KeyPress, key, modifiers, text)
+        QApplication.sendEvent(field, event)
+        assert event.isAccepted() == taken and refused == ([said] if said else [])
+
+
+def test_a_refused_key_note_goes_when_the_field_is_left(settings_window, qtbot):
+    from hayate.ui import shell_strings as T
+
+    build, host, _store = settings_window
+    window = build()
+    edit, note = window.hotkey_edits["hotkey_summon"], window.hotkey_notes["hotkey_summon"]
+    focus_change(edit, True)
+    qtbot.keyClick(edit, Qt.Key.Key_W, CTRL)
+    assert note.property("tone") == "warn"
+    focus_change(edit, False)
+    assert note.text() == T.HOTKEY_EXAMPLE and note.property("tone") != "warn" and edit.text() == "Ctrl+Alt+Space"
+
+
+def test_enter_before_any_key_keeps_the_key_without_a_warning(settings_window, qtbot):
+    build, host, store = settings_window
+    window = build()
+    edit, note = window.hotkey_edits["hotkey_summon"], window.hotkey_notes["hotkey_summon"]
+    focus_change(edit, True)
+    shown = note.text()
+    qtbot.keyClick(edit, Qt.Key.Key_Return)  # nothing was pressed or typed yet
+    assert note.text() == shown and note.property("tone") != "warn"
+    assert edit.text() == "Ctrl+Alt+Space" and edit.selectedText() == "Ctrl+Alt+Space"  # the next key replaces it
+    assert host.hotkey_requests == [] and store.get().hotkey_summon == "ctrl+alt+space"
 
 
 def test_leaving_the_hot_key_field_without_a_key_keeps_the_key(settings_window, qtbot):

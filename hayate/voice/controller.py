@@ -231,7 +231,10 @@ class VoiceInput(QObject):
         started = time.perf_counter()
         failure: Exception | None = None
         try:
-            self._models.download(lambda fraction: self._post(lambda: self._downloading(job, fraction)), job.cancel.is_set)
+            self._models.download(
+                lambda fraction: self._post(lambda: self._downloading(job, fraction)), job.cancel.is_set,
+                retrying=lambda _seconds: self._post(lambda: self._download_retrying(job)),
+            )
         except Exception as e:
             failure = e
             if not job.cancel.is_set():
@@ -243,6 +246,13 @@ class VoiceInput(QObject):
     def _downloading(self, job: _Download, fraction: float) -> None:
         if job is self._download:
             self.progress.emit(fraction)
+
+    def _download_retrying(self, job: _Download) -> None:
+        """The connection failed and the download starts over after a pause: say so, or the bar
+        would stand still for up to 20 s with nothing to explain it. (The state stays
+        "downloading", so the cancel button stays.)"""
+        if job is self._download:
+            self.error.emit(models.MSG_RETRY)
 
     def _downloaded(self, job: _Download, failure: Exception | None) -> None:
         if job is not self._download:

@@ -13,9 +13,7 @@ set "HAYATE_RESULT=1"
 if not exist "%~dp0install.ps1" goto notextracted
 if not exist "%~dp0..\pyproject.toml" goto notextracted
 
-set "HAYATE_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-if not exist "%HAYATE_PS%" set "HAYATE_PS=powershell.exe"
-"%HAYATE_PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
 set "HAYATE_RESULT=%ERRORLEVEL%"
 
 echo.

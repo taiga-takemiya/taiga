@@ -915,8 +915,13 @@ def test_open_target_rejects_what_does_not_exist(backend, worker):
         worker.call(backend.open_target, name)
     with pytest.raises(BackendError, match="Nothing exists at"):
         worker.call(backend.open_target, f"C:\\{name}\\missing.txt")
-    with pytest.raises(BackendError):
-        worker.call(backend.open_target, "   ")
+    with pytest.raises(BackendError, match="Nothing exists at"):  # the quotes around it go, as the safety policy drops them
+        worker.call(backend.open_target, f'"C:\\{name}\\missing.txt"')
+    with pytest.raises(BackendError, match="has quotes inside it"):  # the policy judged it without them
+        worker.call(backend.open_target, f'"C:\\{name}"\\missing.txt')
+    for blank in ("   ", '" "'):
+        with pytest.raises(BackendError, match="the target is empty"):
+            worker.call(backend.open_target, blank)
 
 
 def close_explorer_view(backend: Any, worker: Worker, window: WindowInfo, existing: set[int], showing: Callable[[Any], bool]) -> None:

@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..config import Settings, SettingsStore
+from ..desktop.keys import KeyParseError, parse_combo
 from ..events import Phase, PhaseChanged, SessionReady, TaskStarted
 from ..selftest import VOICE_PACKAGES
 from . import autostart
@@ -117,10 +118,31 @@ def pressed_combo(event: QKeyEvent) -> str | None:
     return "+".join([*modifiers, key]) if key else None
 
 
+def capturable(combo: str) -> bool:
+    """Can a pressed combination become a hot key? Only with Ctrl and Alt together, or with Win.
+
+    Ctrl or Alt alone (with Shift or not) makes a shortcut that programs use every day:
+    Ctrl+Backspace, Ctrl+Enter, Ctrl+W, Alt+Space ... Pressed in this field out of habit, it
+    would at once stop doing its job in every program. (A combination typed by name and
+    confirmed with Enter is a deliberate choice and is not limited like this.)
+    """
+    held = combo.split("+")[:-1]
+    return "win" in held or ("ctrl" in held and "alt" in held)
+
+
+def _combo_label(combo: str) -> str:
+    """"ctrl+shift+left" -> "Ctrl+Shift+Left", also for a combination that cannot be a hot key."""
+    try:
+        return parse_combo(combo).display()
+    except KeyParseError:
+        return combo
+
+
 class HotkeyField(QLineEdit):
     """A hot key is set by pressing it; typing its name and pressing Enter works as well."""
 
     captured = Signal()  # a combination was pressed: it is the text now
+    refused = Signal(str)  # a combination was pressed that cannot become a hot key this way (see capturable)
     capture_started = Signal()  # the field has the keyboard and waits for a combination
     capture_ended = Signal()
 
@@ -130,14 +152,27 @@ class HotkeyField(QLineEdit):
         # would come out full-width or as kana.
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
         self.setPlaceholderText(S.HOTKEY_CAPTURE)
+        self.capturing = False  # the field has the keyboard and waits for a combination
+
+    def show_key(self, label: str) -> None:
+        """Show the name of a key.
+
+        While the field waits for a key the name is selected: what is pressed or typed next
+        replaces it instead of being added to it.
+        """
+        self.setText(label)
+        if self.capturing:
+            self.selectAll()
 
     def focusInEvent(self, event: QFocusEvent) -> None:
         super().focusInEvent(event)
+        self.capturing = True
         self.clear()  # "キーを押してください" shows; leaving without a key brings the old one back
         self.capture_started.emit()
 
     def focusOutEvent(self, event: QFocusEvent) -> None:
         super().focusOutEvent(event)
+        self.capturing = False
         self.capture_ended.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -145,9 +180,24 @@ class HotkeyField(QLineEdit):
         if combo is None:
             super().keyPressEvent(event)
             return
-        event.accept()
-        self.setText(combo)
-        self.captured.emit()
+        if capturable(combo):
+            event.accept()
+            self.setText(combo)
+            self.captured.emit()
+            return
+        # Ctrl or Alt alone: what the keys do in any text field (Ctrl+Backspace deletes, Ctrl+V
+        # pastes, Ctrl+Enter is Enter), but never a character typed (Alt+W would type "w").
+        # A combination the field has no use for is taken and answered with a note (it does
+        # not go on to the window: Alt+Space would open the window menu).
+        bare = QKeyEvent(
+            event.type(), event.key(), event.modifiers(), event.nativeScanCode(), event.nativeVirtualKey(),
+            event.nativeModifiers(), "", event.isAutoRepeat(), event.count(),
+        )
+        super().keyPressEvent(bare)
+        event.setAccepted(bare.isAccepted())
+        if not bare.isAccepted() and event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            self.refused.emit(combo)
 
 
 class SettingsHost(Protocol):
@@ -585,6 +635,7 @@ class SettingsDialog(QWidget):
         self.hotkey_edits: dict[str, HotkeyField] = {}
         self.hotkey_notes: dict[str, QLabel] = {}
         self._hotkey_note_texts: dict[str, str] = {}
+        self._capture_notes: dict[str, str] = {}  # the note shown while a field waits for a key
         for field, title, note in _HOTKEY_FIELDS:
             layout.addWidget(QLabel(title))
             row = QHBoxLayout()
@@ -593,6 +644,7 @@ class SettingsDialog(QWidget):
             edit.setEnabled(supported)
             edit.returnPressed.connect(lambda field=field: self._apply_hotkey(field))
             edit.captured.connect(lambda field=field: self._apply_hotkey(field))
+            edit.refused.connect(lambda combo, field=field: self._capture_refused(field, combo))
             edit.capture_started.connect(lambda field=field: self._capture_started(field))
             edit.capture_ended.connect(lambda field=field: self._capture_ended(field))
             button = _button(T.HOTKEY_APPLY, lambda field=field: self._apply_hotkey(field))
@@ -645,21 +697,29 @@ class SettingsDialog(QWidget):
             return False
         return field != "hotkey_talk" or self._host.current_voice() is not None
 
-    def _capture_started(self, field: str) -> None:
+    def _capture_note(self, field: str, text: str, tone: str = "") -> None:
+        """A note that only holds while the field waits for a key (it goes when the field is left)."""
         note = self.hotkey_notes[field]
+        note.setText(text)
+        _set_tone(note, tone)
+        self._capture_notes[field] = text
+
+    def _capture_started(self, field: str) -> None:
         if self._hotkey_registered(field):
             label = self._hotkey_label(getattr(self._store.get(), field))
-            note.setText(S.HOTKEY_CAPTURE_REGISTERED.format(keys=label))
+            self._capture_note(field, S.HOTKEY_CAPTURE_REGISTERED.format(keys=label))
         else:
-            note.setText(S.HOTKEY_CAPTURE_NOTE)
-        _set_tone(note, "")
+            self._capture_note(field, S.HOTKEY_CAPTURE_NOTE)
+
+    def _capture_refused(self, field: str, combo: str) -> None:
+        """A combination was pressed that would take an everyday shortcut away: say what works instead."""
+        self._capture_note(field, S.HOTKEY_CAPTURE_COMMON.format(keys=_combo_label(combo)), "warn")
 
     def _capture_ended(self, field: str) -> None:
         edit, note = self.hotkey_edits[field], self.hotkey_notes[field]
         if not edit.text().strip():
             edit.setText(self._hotkey_label(getattr(self._store.get(), field)))  # left without a key: unchanged
-        if note.text() in (S.HOTKEY_CAPTURE_NOTE, S.HOTKEY_CAPTURE_REGISTERED.format(
-                keys=self._hotkey_label(getattr(self._store.get(), field)))):
+        if note.text() == self._capture_notes.pop(field, None):
             note.setText(self._hotkey_note_texts[field])
             _set_tone(note, "")
 
@@ -668,6 +728,9 @@ class SettingsDialog(QWidget):
         settings = self._store.get()
         stored = getattr(settings, field)
         typed = edit.text().strip()
+        if not typed and edit.capturing:
+            edit.show_key(self._hotkey_label(stored))  # Enter before any key: nothing was tried, the key stays
+            return
         reason = T.HOTKEY_UNUSABLE_TAKEN
         try:
             hotkey = parse_hotkey(typed)
@@ -675,13 +738,13 @@ class SettingsDialog(QWidget):
             hotkey = None
             reason = T.HOTKEY_UNUSABLE_RESERVED if e.reserved else T.HOTKEY_UNUSABLE_FORMAT
         if hotkey is not None and hotkey.text == stored:
-            edit.setText(hotkey.label)
+            edit.show_key(hotkey.label)
             return
         usable = hotkey is not None
         if usable and any(self._canonical(getattr(settings, other)) == hotkey.text for other, _, _ in _HOTKEY_FIELDS if other != field):
             usable, reason = False, T.HOTKEY_UNUSABLE_SAME
         if usable and self._host.set_hotkey(field, hotkey.text):
-            edit.setText(hotkey.label)
+            edit.show_key(hotkey.label)
             note.setText(T.HOTKEY_OK)
             _set_tone(note, "ok")
             return
@@ -689,7 +752,7 @@ class SettingsDialog(QWidget):
         attempted = hotkey.label if hotkey is not None else typed
         note.setText(f"{attempted}: {reason}" if attempted else reason)
         _set_tone(note, "warn")
-        edit.setText(self._hotkey_label(stored))
+        edit.show_key(self._hotkey_label(stored))
 
     def _apply_autostart(self, on: bool) -> None:
         try:

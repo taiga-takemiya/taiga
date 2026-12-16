@@ -1315,7 +1315,7 @@ class Policy:
             entered += len(value)
             lines.append(S.INPUT_BOX_CONTENT.format(value=value))  # Enter runs what is in the box
         if run.menu_paste:  # a key may choose 「貼り付け」 in an open menu: show what it would paste
-            menu = _render_input([_PASTE], password=False, commands=True, clipboard=clipboard)
+            menu = _render_input([_PASTE], password=password, commands=commands, clipboard=clipboard)
             lines.append(S.MENU_RUN_PASTE.format(text=menu.text))
             entered += menu.entered
             run.pasted = True

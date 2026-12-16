@@ -477,7 +477,9 @@ def _unloadable(names: list[str]) -> list[tuple[str, str]]:
 
     try:
         done = subprocess.run(
-            [sys.executable, "-c", _IMPORT_PROBE, *names], capture_output=True, text=True, encoding="utf-8",
+            # -P: the folder Hayate was started from is not searched, so a file there that is named
+            # like a package cannot stand in for it. PYTHONPATH counts, as it does for the app.
+            [sys.executable, "-P", "-c", _IMPORT_PROBE, *names], capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=VOICE_IMPORT_TIMEOUT, stdin=subprocess.DEVNULL, **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as e:  # the child has been killed; what it printed tells where it stopped
@@ -490,10 +492,15 @@ def _unloadable(names: list[str]) -> list[tuple[str, str]]:
         return []
     broken, trying = _read_probe(done.stdout)
     if trying is not None:  # the child process ended inside that import: a native crash
-        broken.append((trying, T.DETAIL_VOICE_IMPORT_CRASHED.format(code=done.returncode)))
+        broken.append((trying, T.DETAIL_VOICE_IMPORT_CRASHED.format(code=_exit_code(done.returncode))))
     for name, _reason in broken:  # (info: on the command line the report says it already)
         log.info("voice package %s does not load", name)  # the reason stays out: it can hold paths
     return broken
+
+
+def _exit_code(code: int) -> str:
+    """A Windows crash code as Windows writes it (0xC0000005, not 3221225477); others in decimal."""
+    return f"0x{code:08X}" if code > 0x7FFFFFFF else str(code)
 
 
 def _read_probe(output: str) -> tuple[list[tuple[str, str]], str | None]:

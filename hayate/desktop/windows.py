@@ -41,6 +41,7 @@ _LOCKED = "The screen is locked or showing a Windows security prompt. Wait for t
 _USER_MODIFIER = "The user is holding a modifier key; nothing was typed."
 _CLIPBOARD_BUSY = "The clipboard is in use by another program."
 _CLIPBOARD_FAILED = "The clipboard could not be changed."
+_QUOTES_INSIDE = "Nothing was opened: {target!r} has quotes inside it. Give the name or path without quotes."
 
 #: Registered clipboard formats that keep a clipboard change out of the Windows clipboard
 #: history and out of cloud sync.
@@ -898,13 +899,17 @@ class WindowsBackend(DesktopBackend):
             foreground=foreground,
             pid=pid,
             class_name=class_name,
-            translucent=self._translucent(window),
+            translucent=self._translucent(window, class_name),
         )
 
-    def _translucent(self, window: int) -> bool:
+    def _translucent(self, window: int, class_name: str) -> bool:
         """Whether a window lets what is behind it show through: a layered window, unless it is
-        set to full opacity (``win32.layered_window_translucent``). A window that DWM alone makes
-        see-through (blur, acrylic) is not recognised and counts as opaque."""
+        set to full opacity (``win32.layered_window_translucent``), and always a window of a
+        class in ``win32.SEE_THROUGH_WINDOW_CLASSES`` (Windows Terminal, whatever its opacity).
+        Other windows that DWM makes see-through without layering (blur behind, acrylic,
+        DirectComposition content with alpha) cannot be told from opaque ones and count as opaque."""
+        if class_name in win32.SEE_THROUGH_WINDOW_CLASSES:
+            return True
         if not self._user32.GetWindowLongW(window, win32.GWL_EXSTYLE) & win32.WS_EX_LAYERED:
             return False
         alpha, flags = win32.BYTE(0), win32.DWORD(0)
@@ -1025,12 +1030,15 @@ class WindowsBackend(DesktopBackend):
         dropped) and must then exist for GetFileAttributesW. "~" is not expanded: Windows has
         no such convention, so "~\\Documents" is looked for in a folder called "~".
         """
-        target = target.strip()
+        target = win32.unquote_target(target)
         if not target:
             raise BackendError("Nothing to open: the target is empty.")
         if "\0" in target:  # Windows would read the target only up to it: "C:\\x\\setup\\0.txt" names C:\\x\\setup
             raise BackendError("Nothing to open: the target contains a NUL character.")
-        if win32.target_kind(target) == "path":
+        kind = win32.target_kind(target)
+        if kind != "uri" and '"' in target:  # the policy judged it without them; no file name holds one
+            raise BackendError(_QUOTES_INSIDE.format(target=target))
+        if kind == "path":
             self._open_path(target)
             return
         code = self._shell_execute(target)
@@ -1171,7 +1179,8 @@ class WindowsBackend(DesktopBackend):
         those of the classic pop-up menu on the screen if there is one, else those of the menu
         that has the keyboard focus or of the foreground window. Returns within about
         ``win_uia.ACCESS_KEY_BUDGET_S``, all of them or [] (not known: no UI Automation, no
-        answer in time, too many controls), never a part that would pass for the whole.
+        answer in time, too many controls, the focus in a menu that was not found), never a
+        part, nor another window's controls, that would pass for the whole.
         """
         client = self._uia_client()
         if client is None:

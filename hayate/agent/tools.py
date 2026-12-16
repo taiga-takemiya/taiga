@@ -43,7 +43,17 @@ MSG_STEP_LIMIT = (
     "Not executed: the step limit for one request has been reached. Stop here and tell the user "
     "briefly what is done and what is left."
 )
+MSG_QUESTION_OPEN = (
+    "Not run: a question to the user is still open. Wait for the answer; it comes with a fresh "
+    "screenshot, then send the actions that still apply."
+)
 MSG_NO_ANSWER = "The user did not answer (the request was stopped). Do not continue."
+MSG_FAILED = "The computer tool failed internally ({kind}). Tell the user and stop."
+
+#: Calls Claude Code answers without Hayate (refused by the SDK's argument check, or for a tool
+#: that does not exist) count as steps too; past the limit, this many more end the request,
+#: as the handler ends it after this many calls refused for the limit.
+STUCK_AFTER = 3
 
 #: Asks the user a question; resolves to the answer, or None when the task was stopped.
 AskFn = Callable[[str, tuple[str, ...]], Awaitable[str | None]]
@@ -58,6 +68,11 @@ def _text(message: str, *, error: bool = False) -> dict[str, Any]:
 
 def _image(jpeg: bytes) -> dict[str, Any]:
     return {"type": "image", "data": base64.b64encode(jpeg).decode("ascii"), "mimeType": "image/jpeg"}
+
+
+def _refused_unseen(result: BatchResult, content: list[dict[str, Any]]) -> bool:
+    """Nothing ran and there is no picture to go with it: the call itself was refused."""
+    return result.failed and result.executed == 0 and result.stopped is None and all(c["type"] == "text" for c in content)
 
 
 class ToolRuntime:
@@ -86,6 +101,12 @@ class ToolRuntime:
         self.calls = 0  # `computer` calls accepted in the current task
         self.limit_hit = False  # the current task ran into the step limit
         self.images_sent = 0  # screenshots handed to the model in this conversation
+        # What the session sees of the calls in the transcript, to count the ones that never
+        # reached the handler (see note_tool_use).
+        self._tool_uses: set[str] = set()  # calls of the current task, other than questions
+        self._answered: set[str] = set()  # those of them Claude Code has answered
+        self._invocations = 0  # times the `computer` handler ran in the current task
+        self.rejected = 0  # calls answered without the handler: they count as steps
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -98,6 +119,10 @@ class ToolRuntime:
         self.limit_hit = False
         self._refused = 0
         self._last_done = float("-inf")
+        self._tool_uses.clear()
+        self._answered.clear()
+        self._invocations = 0
+        self.rejected = 0
 
     def new_conversation(self) -> None:
         self.images_sent = 0
@@ -106,18 +131,46 @@ class ToolRuntime:
         """The session attached a screenshot to a user message."""
         self.images_sent += 1
 
+    # ------------------------------------------------ calls Hayate never sees
+    def note_tool_use(self, tool_use_id: str, name: str) -> None:
+        """The model called a tool (from the transcript). Questions to the user are not steps.
+
+        Claude Code answers some calls without running the handler: the SDK refuses arguments
+        that break the schema, and a tool that does not exist gets an error. Without counting
+        those, a model that keeps sending them would never reach the step limit.
+        """
+        if name != ASK_USER_TOOL and tool_use_id:
+            self._tool_uses.add(tool_use_id)
+
+    def note_tool_result(self, tool_use_id: str) -> None:
+        """Claude Code answered a call (from the transcript): one the handler did not run is a step."""
+        if tool_use_id not in self._tool_uses or tool_use_id in self._answered:
+            return
+        self._answered.add(tool_use_id)
+        # Every handler run is answered before its result shows in the transcript, so what is
+        # answered beyond the handler's runs never reached it.
+        self.rejected = max(0, len(self._answered) - self._invocations)
+        if self.calls + self.rejected > self._max_steps() + STUCK_AFTER:
+            self.limit_hit = True
+            self._on_stuck()  # the model keeps sending calls that cannot run: end the request
+
     # ----------------------------------------------------------------- tools
     async def computer(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._invocations += 1
+        if self._asking > 0:
+            # Sent in the same message as the question: the answer may change what to do,
+            # and the user is looking at the question, not at the screen.
+            return _text(MSG_QUESTION_OPEN, error=True)
         if self._running:
-            return _text(MSG_OVERLAP)
+            return _text(MSG_OVERLAP, error=True)
         if self._clock() - self._last_done < MIN_GAP:
-            return _text(MSG_TOO_SOON)
-        if self.calls >= self._max_steps():
+            return _text(MSG_TOO_SOON, error=True)
+        if self.calls + self.rejected >= self._max_steps():
             self.limit_hit = True
             self._refused += 1
             if self._refused > 2:  # the model ignores the limit: end the request
                 self._on_stuck()
-            return _text(MSG_STEP_LIMIT)
+            return _text(MSG_STEP_LIMIT, error=True)
 
         actions = args.get("actions")
         if actions is None and "action" in args:  # a single action sent without the list
@@ -137,12 +190,14 @@ class ToolRuntime:
         except Exception as e:  # the worker is gone (shutting down)
             self._batch_done(None)
             self._on_phase(Phase.THINKING)
-            return _text(f"The computer tool failed internally ({type(e).__name__}: {e}). Tell the user and stop.", error=True)
+            log.warning("computer tool not started: %s", type(e).__name__)
+            return _text(MSG_FAILED.format(kind=type(e).__name__), error=True)
         try:
             result: BatchResult = await asyncio.wrap_future(batch)
         except Exception as e:  # a bug or a backend failure outside the per-action handling
             log.exception("computer tool failed")
-            return _text(f"The computer tool failed internally ({type(e).__name__}: {e}). Tell the user and stop.", error=True)
+            # Not its message: it may name a window, a protected one too.
+            return _text(MSG_FAILED.format(kind=type(e).__name__), error=True)
         finally:
             self._on_phase(Phase.THINKING)
 
@@ -151,6 +206,11 @@ class ToolRuntime:
         if result.observation is not None:
             content.append(_image(result.observation.jpeg))
             self.images_sent += 1
+        if _refused_unseen(result, content):
+            # A refusal with nothing to show (bad arguments): an error result, so the model reads
+            # it as a failed call. One with a screenshot stays a plain result: Claude Code passes
+            # only the text of an error result on.
+            return {"content": content, "is_error": True}
         return {"content": content}
 
     def _batch_done(self, batch: Future | None) -> None:
@@ -161,7 +221,7 @@ class ToolRuntime:
     async def ask_user(self, args: dict[str, Any]) -> dict[str, Any]:
         question = args.get("question")
         if not isinstance(question, str) or not question.strip():
-            return _text("Not asked: `question` is empty.")
+            return _text("Not asked: `question` is empty.", error=True)
         raw_options = args.get("options")
         options = tuple(str(o).strip() for o in raw_options if str(o).strip())[:4] if isinstance(raw_options, (list, tuple)) else ()
         self._asking += 1

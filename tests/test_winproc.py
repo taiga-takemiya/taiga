@@ -182,8 +182,11 @@ CHILD = (
 def test_closing_the_job_ends_the_process_and_its_children():
     job = winproc.KillOnCloseJob.create()
     assert job is not None
+    # The interpreter itself: a virtual environment's python.exe is a launcher that starts the
+    # real one as its child at once, possibly before the launcher is in the job.
+    python = getattr(sys, "_base_executable", None) or sys.executable
     child = subprocess.Popen(
-        [sys.executable, "-c", CHILD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        [python, "-c", CHILD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         **winproc.no_window_kwargs(),
     )
     grandchild = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import threading
 import time
@@ -367,6 +368,29 @@ def test_a_voice_package_that_crashes_the_process_while_loading_is_named(store, 
     packages = by_name(run_selftest(store=store))[T.CHECK_VOICE_PACKAGES]
     assert packages.status == "fail" and name in packages.detail
     assert T.DETAIL_VOICE_IMPORT_CRASHED.format(code=57) in packages.detail
+
+
+def test_a_file_in_the_start_folder_cannot_stand_in_for_a_voice_package(store, backend, no_cli, tmp_path, monkeypatch):
+    """V-SELFTEST-CHILD: the child does not search the folder Hayate was started from."""
+    name = "hayate_planted_voice_part"
+    _site_package(tmp_path / "site", name, "", monkeypatch)  # the installed package loads
+    planted = tmp_path / "start" / name
+    planted.mkdir(parents=True)
+    (planted / "__init__.py").write_text("raise ImportError('the planted copy was loaded')\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "start")
+    monkeypatch.setattr(selftest, "VOICE_PACKAGES", ("json", name))
+    packages = by_name(run_selftest(store=store))[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "ok", packages.detail
+
+
+def test_a_windows_crash_code_is_shown_as_windows_writes_it(monkeypatch):
+    """An access violation ends the child with 3221225477, which people and search engines know as 0xC0000005."""
+    for code, shown in ((3221225477, "0xC0000005"), (57, "57"), (-6, "-6")):
+        def crashed(*args, code=code, **kwargs):
+            return subprocess.CompletedProcess(args, code, stdout='["try", "sherpa_onnx"]\n', stderr="")
+
+        monkeypatch.setattr(selftest.subprocess, "run", crashed)
+        assert selftest._unloadable(["sherpa_onnx"]) == [("sherpa_onnx", T.DETAIL_VOICE_IMPORT_CRASHED.format(code=shown))]
 
 
 def test_voice_packages_the_app_has_loaded_are_not_tried_again(store, backend, no_cli, fake_voice_parts, monkeypatch):

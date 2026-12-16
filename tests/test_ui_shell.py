@@ -940,10 +940,55 @@ def test_the_privacy_statement_names_everything_that_goes_out():
     assert "依頼の内容と画面の画像だけ" not in text  # the old statement, which was not true
     for part in (
         "Anthropic", "プラン", "依頼", "画面の画像", "保護されたアプリ", "黒く", "ウィンドウ", "最小化", "クリップボード",
-        "確認", "会話", "音声", "送信しません", "GitHub",
+        "会話", "音声", "送信しません", "GitHub",
     ):
         assert part in text, part
     assert "ほかに外部へ送るものはありません" in text
+
+
+def test_the_privacy_statement_names_what_claude_code_adds_by_itself():
+    """V-PRIV-CWD: Claude Code puts an environment block into every conversation: its working
+    folder (under C:\\Users\\<name>, so the account name, often a real name), the OS, the shell and
+    the date. Seen in the request Claude Code built with Hayate's own options, against a local fake API."""
+    (line,) = [line for line in T.ABOUT_PRIVACY.splitlines() if "PCの基本情報" in line]
+    for part in ("Windows の種類", "日付", "作業フォルダーの場所", "Windows のユーザー名"):
+        assert part in line, part
+
+
+def _users_clipboard_read_by_the_executor() -> tuple[bool, list[str]]:
+    """The real executor reads text the user copied, while every question is declined:
+    did the text reach Claude, and which questions were asked?"""
+    from hayate.agent.executor import ActionExecutor, Timing
+    from hayate.agent.observe import ScreenObserver
+    from hayate.desktop.fake import FakeBackend
+    from hayate.events import EventLog
+    from hayate.safety.guard import RunGuard
+    from hayate.safety.policy import Policy
+
+    backend = FakeBackend(1000, 800)
+    backend.set_clipboard_text("ユーザーがコピーした秘密のメモ")
+    policy = Policy([])
+    guard = RunGuard(backend, interval=0.005, escape_grace=0.05)
+    asked: list[str] = []
+    executor = ActionExecutor(
+        backend, ScreenObserver(backend, policy, quality="max", own_pid=4242), policy, guard, EventLog(),
+        confirm=lambda title, detail, source: asked.append(title) or False, timing=Timing.instant(),
+    )
+    guard.begin_task()
+    executor.begin_task(1)
+    executor.look()
+    result = executor.run([{"action": "read_clipboard"}])
+    return "秘密のメモ" in "\n".join(result.lines), asked
+
+
+def test_the_privacy_statement_promises_a_clipboard_question_only_when_one_is_asked():
+    """V-PRIV-CLIP: '先に確認します' must be what the executor does. Until it asks before reading
+    what the user copied (the agent and safety teams' S15), the statement says less."""
+    (line,) = [line for line in T.ABOUT_PRIVACY.splitlines() if "クリップボード" in line]
+    assert "Claude が読むときだけ" in line
+    if "確認" in line:  # a question is promised: the user's text must not go out unasked
+        reached, asked = _users_clipboard_read_by_the_executor()
+        assert asked and not reached, "the statement promises a question the executor does not ask"
 
 
 def test_voice_tab_offers_download_progress_and_delete(store, host, qtbot, monkeypatch):
@@ -965,6 +1010,13 @@ def test_voice_tab_offers_download_progress_and_delete(store, host, qtbot, monke
     voice.progress.emit(0.42)
     assert shown(window.voice_cancel) and shown(window.voice_progress) and not shown(window.voice_download)
     assert window.voice_progress.value() == 42 and "42" in window.voice_state.text()
+    # The connection failed and the download starts over after a pause: said in the tab, Cancel stays.
+    from hayate.voice import models
+
+    voice.progress.emit(0.0)
+    voice.error.emit(models.MSG_RETRY)
+    assert shown(window.voice_message) and window.voice_message.text() == models.MSG_RETRY
+    assert shown(window.voice_cancel) and window.voice_progress.value() == 0
     window.voice_cancel.click()
     assert voice.calls[-1] == "cancel_download"
 

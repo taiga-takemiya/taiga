@@ -28,10 +28,13 @@ import concurrent.futures
 import datetime as _dt
 import json
 import logging
+import math
 import os
+import re
 import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
@@ -43,7 +46,9 @@ from claude_agent_sdk import (
     StreamEvent,
     SystemMessage,
     TextBlock,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from .. import strings as S
@@ -74,6 +79,7 @@ from .auth import (
     auth_status,
     find_cli,
     login_command,
+    no_cli_for_this_cpu,
     restore_environment,
     sanitize_environment,
     start_login,
@@ -108,6 +114,7 @@ CREDITS_HOLD_GUESS = 5 * 3600.0  # how long to hold off when Claude Code gave no
 CREDITS_HOLD_MODEL_GUESS = 7 * 86400.0  # the same for a model that credits pay for although the plan is not used up
 CREDITS_HOLD_LONGEST = 8 * 86400.0  # a reset time further away than this is not believed
 CREDITS_HOLD_FILE = "credits_hold.json"  # in the work folder: a hold outlasts a restart
+RESET_SHOWN_LONGEST = 400 * 86400.0  # a reset further away than this is not passed to the panel (a monthly window is)
 CLOCK_JUMP = 60.0  # s the PC's clock may move against _awake() before it counts as moved
 PROFILE_DIR_NAME = "anthropic_profiles"  # in the work folder: kept empty while "plan only" is on
 
@@ -115,6 +122,9 @@ PROFILE_DIR_NAME = "anthropic_profiles"  # in the work folder: kept empty while 
 _MODEL_WINDOWS = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
 
 #: Environment for the Claude Code process: nothing but the conversation and our tools.
+#: Not CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: besides telemetry it also turns off fetches
+#: Claude Code needs (the organization's managed settings among them), and its effect on the
+#: rate-limit reports Hayate's billing guard reads is not known.
 SESSION_ENV = {
     "ENABLE_TOOL_SEARCH": "false",
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",  # the owner's claude.ai connectors stay out
@@ -122,6 +132,9 @@ SESSION_ENV = {
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
     "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
     "CLAUDE_CODE_DISABLE_FAST_MODE": "1",  # fast mode is billed outside the plan
+    "DISABLE_TELEMETRY": "1",  # no usage statistics (this also turns feature-flag evaluation off)
+    "DISABLE_ERROR_REPORTING": "1",  # no crash reports, which can carry parts of the conversation
+    "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",  # the user's requests stay out of ~/.claude/history.jsonl
 }
 
 
@@ -204,7 +217,24 @@ def _plan_windows_open(raw: dict[str, Any]) -> bool:
 
 
 def _number(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """A real number as a float; None for anything else, a bool, infinity or NaN (Python's json reads those)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int beyond the float range
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _reset_time(value: Any, longest: float = RESET_SHOWN_LONGEST) -> int | None:
+    """A reset time for the panel: after 1970 and at most ``longest`` seconds from now, else None.
+
+    Anything else (1e18, say) is no reset Claude Code could mean, and the panel's clock text
+    cannot show it.
+    """
+    moment = _number(value)
+    return int(moment) if moment is not None and 0 < moment <= time.time() + longest else None
 
 
 def _awake_clock() -> Callable[[], float]:
@@ -351,11 +381,14 @@ class _Hold:
             return None
         if usage.get("status") not in ("allowed", "allowed_warning", "rejected"):
             return None
-        shown: dict[str, Any] = {"status": usage["status"], "limit_type": str(usage.get("limit_type") or "")}
-        if _number(usage.get("utilization")) is not None:
-            shown["utilization"] = _number(usage.get("utilization"))
-        if _number(usage.get("resets_at")) is not None:
-            shown["resets_at"] = int(usage["resets_at"])
+        limit = usage.get("limit_type")
+        shown: dict[str, Any] = {"status": usage["status"], "limit_type": limit if isinstance(limit, str) else ""}
+        utilization = _number(usage.get("utilization"))
+        if utilization is not None:
+            shown["utilization"] = utilization
+        reset = _reset_time(usage.get("resets_at"), CREDITS_HOLD_LONGEST)
+        if reset is not None:
+            shown["resets_at"] = reset
         return cls(until, clock + until - now, bool(entry.get("reset_known")), model, shown)
 
 
@@ -398,7 +431,7 @@ def _retrieve(future: Any) -> None:
         return
     error = future.exception()
     if error is not None:
-        log.debug("a call failed after it was given up", exc_info=error)
+        _log_failure("a call failed after it was given up", error, logging.DEBUG)
 
 
 class AgentController:
@@ -508,6 +541,7 @@ class AgentController:
         """Start the agent thread; returns once it accepts commands."""
         if self._thread is not None:
             return
+        _gate_sdk_log()
         self._thread = threading.Thread(target=self._thread_main, name="hayate-agent", daemon=True)
         self._thread.start()
         self._loop_ready.wait(10.0)
@@ -614,8 +648,8 @@ class AgentController:
     def _emit(self, event: Any) -> None:
         try:
             self._emit_raw(event)
-        except Exception:
-            log.exception("event handler failed")
+        except Exception as e:
+            _log_failure("event handler failed", e)
 
     def _set_phase(self, phase: Phase, detail: str = "") -> None:
         with self._phase_lock:
@@ -648,9 +682,9 @@ class AgentController:
     def _thread_main(self) -> None:
         try:
             asyncio.run(self._main())
-        except Exception:
-            log.exception("agent thread crashed")
-            self._set_phase(Phase.ERROR, S.OUTCOME_ERROR.format(message="internal error"))
+        except Exception as e:
+            _log_failure("agent thread crashed", e)
+            self._set_phase(Phase.ERROR, S.INTERNAL_ERROR_RESTART)
         finally:
             self._loop_ready.set()
 
@@ -667,13 +701,13 @@ class AgentController:
                 except asyncio.TimeoutError:
                     try:
                         await self._housekeeping()
-                    except Exception:
-                        log.exception("housekeeping failed")
+                    except Exception as e:
+                        _log_failure("housekeeping failed", e)
                     continue
                 try:
                     await self._dispatch(command, arg)
-                except Exception:
-                    log.exception("command %s failed", command)
+                except Exception as e:
+                    _log_failure(f"command {command} failed", e)
         except asyncio.CancelledError:
             if not self._closing:
                 raise
@@ -699,6 +733,10 @@ class AgentController:
                 await self._reconnect(recap=False)
         elif command == "settings":
             if self._turn_task is not None:
+                # The confirm mode and the block list hold from the request's next batch on;
+                # the rest (model, effort, plan, picture) waits for the request to end.
+                if self._executor is not None:
+                    self._on_worker(self._configure_safety, self.store.get())
                 self._settings_dirty = True
                 self._enforce_plan_only()  # does not wait for the request to end
             else:
@@ -724,8 +762,8 @@ class AgentController:
             self._prompt_path.write_text(prompts.system_prompt(), encoding="utf-8")
             await self._worker.run(self._create_desktop, settings)
         except Exception as e:
-            log.exception("desktop setup failed")
-            self._set_phase(Phase.ERROR, S.DESKTOP_INIT_FAILED.format(message=e))
+            _log_failure("desktop setup failed", e)
+            self._set_phase(Phase.ERROR, S.DESKTOP_SETUP_FAILED)
             self._started = True
             return
         await self._ensure_session()
@@ -778,9 +816,14 @@ class AgentController:
         self._backend, self._observer, self._guard, self._executor, self._runtime = backend, observer, guard, executor, runtime
 
     def _configure_desktop(self, settings: Settings) -> None:
-        assert self._executor is not None and self._observer is not None
-        self._executor.configure(policy=Policy(settings.blocked_windows), confirm_every_step=settings.confirm_mode == "every_step")
+        assert self._observer is not None
+        self._configure_safety(settings)
         self._observer.configure(quality=settings.image_quality, target_monitor=settings.target_monitor)
+
+    def _configure_safety(self, settings: Settings) -> None:
+        """The confirm mode and the block list (on the worker, so between two batches)."""
+        assert self._executor is not None
+        self._executor.configure(policy=Policy(settings.blocked_windows), confirm_every_step=settings.confirm_mode == "every_step")
 
     # ============================================================== session
     async def _ensure_session(self) -> bool:
@@ -831,11 +874,13 @@ class AgentController:
         try:
             client, info = await opening
         except Exception as e:
-            log.error("could not start the Claude session", exc_info=e)
+            _log_failure("could not start the Claude session", e)
             if type(e).__name__ == "CLINotFoundError":
-                self._set_phase(Phase.ERROR, S.CLI_NOT_FOUND)
+                self._set_phase(Phase.ERROR, _cli_missing_text())
+            elif isinstance(e, TimeoutError):
+                self._set_phase(Phase.ERROR, S.CONNECT_TIMED_OUT)
             else:
-                self._set_phase(Phase.ERROR, S.CONNECT_FAILED.format(message=_brief(e)))
+                self._set_phase(Phase.ERROR, S.CONNECT_FAILED_RETRY)
             return False
 
         # What the session reports about itself; when it says nothing either way, the
@@ -884,7 +929,7 @@ class AgentController:
     def _refusal(self, status: AuthStatus) -> tuple[Phase, str] | None:
         """Why the sign-in check alone rules this connection out (None: the session decides)."""
         if not status.cli_found:
-            return Phase.ERROR, S.CLI_NOT_FOUND
+            return Phase.ERROR, _cli_missing_text()
         if not status.logged_in and not status.error:
             return Phase.NEEDS_LOGIN, S.NEED_LOGIN
         if self.store.get().plan_only and status.denies_plan:
@@ -980,8 +1025,8 @@ class AgentController:
     async def _disconnect(client: Any) -> None:
         try:
             await client.disconnect()
-        except Exception:
-            log.debug("disconnect failed", exc_info=True)
+        except Exception as e:
+            _log_failure("disconnect failed", e, logging.DEBUG)
 
     async def _reconnect(self, *, recap: bool) -> bool:
         """Start a fresh conversation (new Claude Code process). Must run on the main task."""
@@ -1009,8 +1054,8 @@ class AgentController:
         if settings.model != self._model_alias:
             try:
                 await self._client.set_model(settings.model)
-            except Exception:
-                log.exception("could not switch the model")
+            except Exception as e:
+                _log_failure("could not switch the model", e)
                 await self._reconnect(recap=True)
                 return
             self._model_alias = settings.model
@@ -1049,7 +1094,9 @@ class AgentController:
         if opened:
             self._emit(Notice("info", S.LOGIN_STARTED))
         else:
-            self._emit(Notice("info", S.LOGIN_COMMAND_HINT.format(command=login_command(cli_path))))
+            # A warning stays until it is closed: the user needs the time to type the command.
+            hint = S.LOGIN_COMMAND_HINT_WINDOWS if sys.platform == "win32" else S.LOGIN_COMMAND_HINT_OTHER
+            self._emit(Notice("warn", hint.format(command=login_command(cli_path))))
         if self._login_poll is None or self._login_poll.done():
             self._login_poll = self._spawn(self._poll_login())
 
@@ -1212,11 +1259,11 @@ class AgentController:
         if task is self._turn_task:
             self._turn_task = None
         if not task.cancelled() and task.exception() is not None:
-            log.error("turn crashed", exc_info=task.exception())
+            _log_failure("turn crashed", task.exception())  # type: ignore[arg-type]
             turn, self._turn = self._turn, None
             if turn is not None:
                 turn.finished = True
-                self._emit(TaskFinished(turn.task_id, "error", S.OUTCOME_ERROR.format(message="internal error"), time.monotonic() - turn.started, 0))
+                self._emit(TaskFinished(turn.task_id, "error", S.INTERNAL_ERROR, time.monotonic() - turn.started, 0))
             self._needs_reconnect = True
             self._set_phase(Phase.IDLE)
         if self._closing:
@@ -1227,11 +1274,9 @@ class AgentController:
                 self._queued = retry  # the process was gone before we asked: try once more
             else:  # replaced or stopped while the turn was ending
                 self._end_request(retry, "stopped", self._stopped_summary())
-        guard = self._guard
-        if self._queued is not None and guard is not None and not guard.watching:
-            # Esc stops the next request while the session restarts. Not again when the guard
-            # already stands by for it: that would forget an Esc pressed meanwhile.
-            guard.stand_by(grace=False)
+        # Esc already stops a request queued here while the session restarts: the guard stood
+        # by for it when it was submitted (_on_submit), or for the retry when the failed turn
+        # ended (_run_turn), and nothing ends that until the request starts.
         if self._drop_after is not None:
             (phase, detail), self._drop_after = self._drop_after, None
             client, self._client = self._client, None
@@ -1305,10 +1350,11 @@ class AgentController:
         except _GaveUp:
             pass  # stopped, or the desktop did not answer (turn.error_kind says which)
         except BackendError as e:
-            turn.error_kind, turn.error_text = "desktop", str(e)
+            _log_failure("the desktop failed", e, logging.WARNING)
+            turn.error_kind, turn.error_text = "desktop", error_text(e)
         except Exception as e:
-            log.exception("turn failed")
-            turn.error_kind, turn.error_text = "connection", _brief(e)
+            _log_failure("turn failed", e)
+            turn.error_kind, turn.error_text = "connection", error_text(e)
             self._needs_reconnect = True
         finally:
             watchdog.cancel()
@@ -1388,8 +1434,8 @@ class AgentController:
         except _GaveUp:
             raise
         except Exception as e:
-            log.warning("could not take the first screenshot: %s", e, exc_info=not isinstance(e, BackendError))
-            turn.error_kind, turn.error_text = "desktop", _brief(e)
+            _log_failure("could not take the first screenshot", e, logging.WARNING)
+            turn.error_kind, turn.error_text = "desktop", error_text(e)
             return None
 
     async def _desktop_call(self, turn: _Turn, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -1458,8 +1504,8 @@ class AgentController:
         try:
             async with asyncio.timeout(INTERRUPT_TIMEOUT):
                 await client.interrupt()
-        except Exception:
-            log.warning("interrupt failed", exc_info=True)
+        except Exception as e:
+            _log_failure("interrupt failed", e, logging.WARNING)
 
     async def _watch_turn(self, turn: _Turn, task: asyncio.Task | None) -> None:
         """Cancel a turn that does not end soon after it was stopped, or that went silent."""
@@ -1491,9 +1537,21 @@ class AgentController:
                     if delta.get("type") == "text_delta" and delta.get("text"):
                         self._emit(AssistantDelta(turn.task_id, delta["text"]))
             return
+        if isinstance(message, UserMessage):
+            # The answers Claude Code gives to the model's calls, also to those that never reached
+            # a handler of ours: they count towards the step limit too.
+            if message.parent_tool_use_id is None and isinstance(message.content, list) and self._runtime is not None:
+                for block in message.content:
+                    if isinstance(block, ToolResultBlock):
+                        self._runtime.note_tool_result(block.tool_use_id)
+            return
         if isinstance(message, AssistantMessage):
             if message.parent_tool_use_id is not None:
                 return
+            if self._runtime is not None:
+                for block in message.content:
+                    if isinstance(block, ToolUseBlock):
+                        self._runtime.note_tool_use(block.id, block.name)
             text = "".join(block.text for block in message.content if isinstance(block, TextBlock)).strip()
             if message.error:
                 turn.error_kind = str(message.error)
@@ -1547,7 +1605,7 @@ class AgentController:
             self._plan_serves(self._model_alias)
         self._emit(UsageChanged(
             status=info.status, limit_type=info.rate_limit_type or "", utilization=utilization,
-            resets_at=info.resets_at, using_overage=overage,
+            resets_at=_reset_time(info.resets_at), using_overage=overage,
         ))
         if hold is not None:
             if self.store.get().plan_only:
@@ -1581,15 +1639,20 @@ class AgentController:
     # to Claude Code until the plan's limit resets (any process would pay for its first
     # request again). When credits pay for one model only, the other models go on.
     def _credits_scope(self, info: Any) -> str:
-        """The model a credits report concerns alone; "" when it may concern every model."""
+        """The model a credits report concerns alone; "" when it may concern every model.
+
+        A report names no model, and can come from another request than the session's (a side
+        request, or the start-up quota probe on the small model): it is one model's only when
+        it names the session's model's own limit. Credits that pay beside an open plan
+        (overageInUse) do not say for which model, so they hold every model (fail closed).
+        Claude Code 2.1.348 describes a per-model usage scope (read from the
+        anthropic-ratelimit-unified-usage-scopes header), but where it appears in the report
+        and how it names a model is unconfirmed: it is not relied on.
+        """
         raw = getattr(info, "raw", None)
         model = self._model_alias
         if not isinstance(raw, dict) or not model:
             return ""
-        if raw.get("overageInUse") is True and raw.get("isUsingOverage") is not True and info.status != "rejected":
-            # Billed to credits although the limiting window is open: a model the plan covers
-            # only up to a point (Claude Code says so for one model family at a time).
-            return model
         if _MODEL_WINDOWS.get(info.rate_limit_type) == model and _plan_windows_open(raw):
             # This model's own weekly limit. Claude Code names the used-up window that resets
             # last, which can hide a used-up 5-hour window: the plan's own windows must be
@@ -1602,16 +1665,21 @@ class AgentController:
         now, clock = time.time(), _awake()
         scope = self._credits_scope(info)
         reset = _number(info.resets_at)
-        plan_open = bool(scope) and info.status != "rejected"  # the report's reset is the plan's, not the model's
+        # Billed to credits although the limiting window is open (a model the plan covers only
+        # up to a point): the report's reset is the plan's, not that of what credits pay for.
+        raw = getattr(info, "raw", None)
+        beside_plan = isinstance(raw, dict) and raw.get("overageInUse") is True and raw.get("isUsingOverage") is not True
+        plan_open = info.status != "rejected" and (bool(scope) or beside_plan)
         if not plan_open and reset is not None and now < reset < now + CREDITS_HOLD_LONGEST:
             until, known = reset, True
         else:
-            until, known = now + (CREDITS_HOLD_MODEL_GUESS if scope else CREDITS_HOLD_GUESS), False
+            # A model's own limit can last up to a week.
+            until, known = now + (CREDITS_HOLD_MODEL_GUESS if scope or plan_open else CREDITS_HOLD_GUESS), False
         if plan_open:
             # The panel goes on showing the plan's own figures: its limit is not reached.
             usage: dict[str, Any] = {
                 "status": info.status, "limit_type": info.rate_limit_type or "", "utilization": _number(utilization),
-                "resets_at": int(reset) if reset is not None else None,
+                "resets_at": _reset_time(reset),
             }
         else:
             limit = info.rate_limit_type if info.rate_limit_type and info.rate_limit_type != "overage" else ""
@@ -1656,9 +1724,10 @@ class AgentController:
         self._save_credits_holds()
         log.info("usage credits hold ended (%s): its time has come", ", ".join(scope or "every model" for scope in ended))
         model = self._next_model()
-        if "" in ended or model in ended:
-            hold = self._holds.get("") or self._holds.get(model)
-            self._emit(UsageChanged(**hold.usage) if hold is not None else UsageChanged(status="allowed"))  # nothing known about the new window yet
+        if "" not in ended and model not in ended:
+            return  # only another model's hold: nothing changes for the next request
+        hold = self._holds.get("") or self._holds.get(model)
+        self._emit(UsageChanged(**hold.usage) if hold is not None else UsageChanged(status="allowed"))  # nothing known about the new window yet
         if self.store.get().plan_only:
             # This process would not report again what it has reported, were credits still
             # to pay: the next request goes to a fresh one, which reports its first response.
@@ -1737,14 +1806,18 @@ class AgentController:
             entries = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return
-        except (OSError, ValueError) as e:
-            log.warning("could not read the usage credits hold in %s: %s", path, e)
+        except (OSError, ValueError, RecursionError) as e:  # RecursionError: nested too deep
+            log.warning("could not read the usage credits hold in %s: %s", path, error_text(e))
             entries = []
         if not isinstance(entries, list):
             entries = []
         now, clock = time.time(), _awake()
         for entry in entries:
-            hold = _Hold.restored(entry, now, clock)
+            try:
+                hold = _Hold.restored(entry, now, clock)
+            except Exception as e:  # a value nobody foresaw: the entry is broken, and goes from the file
+                _log_failure("a kept usage credits hold could not be read", e, logging.WARNING)
+                hold = None
             if hold is not None and (hold.model not in self._holds or self._holds[hold.model].until < hold.until):
                 self._holds[hold.model] = hold
                 log.info("usage credits hold from the last run%s: until %s", f" for {hold.model}" if hold.model else "", clock_text(hold.until))
@@ -1796,7 +1869,7 @@ class AgentController:
         elif turn.error_kind == "desktop_stuck":
             outcome, summary = "error", S.DESKTOP_NOT_RESPONDING
         elif turn.error_kind == "desktop":
-            outcome, summary = "error", S.DESKTOP_ERROR.format(message=turn.error_text)
+            outcome, summary = "error", S.SCREEN_UNREADABLE  # what failed is in the log
         elif turn.error_kind == "connection":
             if self._may_retry(turn):
                 self._retry_used = True
@@ -1811,8 +1884,7 @@ class AgentController:
             need_login = turn.error_kind == "authentication_failed"
             outcome, summary = "error", S.MODEL_ERROR.get(turn.error_kind, S.MODEL_ERROR["unknown"])
         elif result is not None and (result.is_error or (result.terminal_reason not in (None, "completed") and not turn.final_text)):
-            detail = _brief(result.result or " / ".join(result.errors or []) or result.terminal_reason or result.subtype)
-            outcome, summary = "error", S.OUTCOME_ERROR.format(message=detail)
+            outcome, summary = _result_error(result)
         elif self._runtime.limit_hit:
             note = S.OUTCOME_MAX_STEPS.format(n=settings.max_steps)
             outcome, summary = "limit", f"{turn.final_text}\n\n{note}" if turn.final_text else note
@@ -2012,9 +2084,100 @@ def _left(deadline: float) -> float:
 
 def _log_worker_failure(future: concurrent.futures.Future) -> None:
     if not future.cancelled() and future.exception() is not None:
-        log.error("desktop call failed", exc_info=future.exception())
+        _log_failure("desktop call failed", future.exception())  # type: ignore[arg-type]
+
+
+def _cli_missing_text() -> str:
+    """No Claude Code to run: on an ARM PC that is no install step the user skipped."""
+    return S.CLI_NOT_FOR_THIS_PC if no_cli_for_this_cpu() else S.CLI_NOT_FOUND
+
+
+def _result_error(result: Any) -> tuple[Outcome, str]:
+    """A turn Claude Code ended with an error: what the user is told (the detail goes to the log)."""
+    status = getattr(result, "api_error_status", None)
+    log.warning(
+        "the turn ended with an error: subtype=%s terminal_reason=%s status=%s errors=%d: %s",
+        result.subtype, result.terminal_reason, status, len(result.errors or []),
+        _clean(str(result.result or ""), 160),
+    )
+    if status == 429:
+        return "limit", S.MODEL_ERROR["rate_limit"]
+    if isinstance(status, int) and status >= 500:
+        return "error", S.MODEL_ERROR["server_error"]
+    return "error", S.CLAUDE_FAILED
+
+
+class _SdkLogGate(logging.Handler):
+    """The Agent SDK's own log records, without what they quote.
+
+    The SDK logs some failures itself, with the exception's message ("Fatal error in message
+    reader: {e}", which for a broken line holds part of it) or its traceback. Passed on under
+    "hayate.sdk": its fixed wording up to the first colon, and the exception's type.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno < logging.WARNING:
+            return  # the SDK's info and debug records quote messages, paths and options
+        try:
+            text = record.getMessage()
+        except Exception:
+            text = str(record.msg)
+        kind = record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else ""
+        logging.getLogger("hayate.sdk").log(record.levelno, "%s%s", _clean(text.split(":", 1)[0], 160), f" ({kind})" if kind else "")
+
+
+def _gate_sdk_log() -> None:
+    """Route the SDK's log through ``_SdkLogGate`` instead of straight to the log file."""
+    sdk = logging.getLogger("claude_agent_sdk")
+    if not any(isinstance(handler, _SdkLogGate) for handler in sdk.handlers):
+        sdk.addHandler(_SdkLogGate())
+    sdk.propagate = False
+
+
+def _log_failure(what: str, error: BaseException, level: int = logging.ERROR) -> None:
+    """Log a failure by its kind and where it happened (see ``error_text``; no raw message)."""
+    frames = _frames(error)
+    if frames:
+        log.log(level, "%s: %s\n%s", what, error_text(error), frames)
+    else:
+        log.log(level, "%s: %s", what, error_text(error))
 
 
 def _brief(value: Any, limit: int = 200) -> str:
     text = " ".join(str(value).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_ESCAPES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _clean(text: str, limit: int) -> str:
+    """One line without terminal escapes or control characters, at most ``limit`` characters."""
+    return _brief(_CONTROLS.sub(" ", _ESCAPES.sub("", text)), limit)
+
+
+def error_text(error: BaseException, limit: int = 160) -> str:
+    """An exception for the log: its type and a short, cleaned message, never Claude Code's output.
+
+    A ProcessError carries Claude Code's error output and a CLIJSONDecodeError part of a line
+    it printed, either of which can hold the conversation: of those only the type (and the
+    exit code) is kept.
+    """
+    name = type(error).__name__
+    names = {cls.__name__ for cls in type(error).__mro__}
+    if "ProcessError" in names:
+        code = getattr(error, "exit_code", None)
+        return f"{name} (exit code {code})" if code is not None else name
+    if "CLIJSONDecodeError" in names or "MessageParseError" in names:
+        return name
+    text = _clean(str(error), limit)
+    return f"{name}: {text}" if text else name
+
+
+def _frames(error: BaseException) -> str:
+    """Where an exception was raised, for the log: files, lines and functions only.
+
+    Not the source lines either: the line that raised can hold what the exception carries.
+    """
+    return "\n".join(f'  File "{f.filename}", line {f.lineno}, in {f.name}' for f in traceback.extract_tb(error.__traceback__))

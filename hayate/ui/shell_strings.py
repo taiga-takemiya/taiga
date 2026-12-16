@@ -54,7 +54,15 @@ ALREADY_RUNNING_HINT = (
 )
 START_FAILED = "ハヤテを起動できませんでした。"
 START_FAILED_HINT = "詳しくはログをご確認ください:\n{path}"
-LOCK_FAILED_HINT = "次のフォルダーに書き込めませんでした。ディスクの空き容量が足りているか確認して、もう一度お試しください。\n{path}"
+LOCK_FAILED_HINT = "次のフォルダーに書き込めませんでした。PCを再起動してから、もう一度お試しください。\n{path}"
+LOCK_FAILED_DENIED = (
+    "次のフォルダーに書き込む許可がありません。PCを再起動してから、もう一度お試しください。"
+    "直らないときは、PCの管理者にご相談ください。\n{path}"
+)
+LOCK_FAILED_FULL = (
+    "ディスクの空き容量が足りないため、次のフォルダーに書き込めませんでした。"
+    "不要なファイルを削除してから、もう一度お試しください。\n{path}"
+)
 HOTKEY_FAILED = (
     "ショートカットキー（{keys}）を登録できませんでした。ほかのアプリが使っている可能性があります。"
     "設定の「操作」で変更できます。"
@@ -171,12 +179,17 @@ ABOUT_SELFTEST_RUNNING = "チェック中…"
 ABOUT_SELFTEST_INTRO = "このPCでハヤテが正しく動くかを確認します（画面の操作はしません）。"
 ABOUT_COPY = "結果をコピー"
 ABOUT_LOG = "ログを開く"
+#: Only what is true of the code as it is: Claude Code adds the PC line to every conversation
+#: by itself (its working folder is in the user's profile). The clipboard line may promise a
+#: question only once the executor asks one (tests/test_ui_shell.py checks that).
 ABOUT_PRIVACY = (
     "依頼の実行中に、Claude（Anthropic 社。お使いのプランで利用）へ送るのは次のものだけです。\n"
     "・依頼の文と、この会話のやり取り\n"
     "・画面の画像（保護されたアプリは黒く塗りつぶします）\n"
     "・開いているウィンドウとアプリの名前（最小化したものも含みます）\n"
-    "・クリップボードの内容（Claude が読むときだけ。Claude が入れたもの以外は、先に確認します）\n\n"
+    "・クリップボードの内容（Claude が読むときだけ）\n"
+    "・PCの基本情報（Windows の種類、今日の日付、ハヤテの作業フォルダーの場所など。"
+    "この場所には Windows のユーザー名が含まれます）\n\n"
     "音声はこのPCの中で文字にし、送信しません（音声モデルは最初に一度だけ GitHub からダウンロードします）。"
     "会話や画像は、このPCのディスクに保存しません。ほかに外部へ送るものはありません。"
 )

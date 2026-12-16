@@ -27,7 +27,7 @@ from hayate.safety.policy import Policy
 MASK = (38, 38, 42)  # observe._MASK_COLOR
 OWN = (120, 124, 132)  # observe._OWN_COLOR
 PANEL = (200, 30, 200)  # what our panel looks like when a capture catches it
-DIALOG = (250, 250, 250)
+DIALOG = (20, 60, 160)  # far from the background in grey, as a real dialog with text and borders is
 #: captures happen back to back, so these tests count captures instead of timing them
 FAST = replace(Timing.instant(), settle_poll=0.002, settle_max=1.0)
 
@@ -82,6 +82,11 @@ def before_capture(fb, n, change):
 
 def dialog(fb):
     fb.fill(Rect(150, 300, 500, 250), DIALOG)
+
+
+def colors(image):
+    """Every colour in a picture."""
+    return {color for _, color in image.convert("RGB").getcolors(1 << 24)}
 
 
 def shows_dialog(result):
@@ -250,20 +255,21 @@ _NOISE = [Image.frombytes("RGB", (200, 120), os.urandom(200 * 120 * 3)) for _ in
 
 
 def play_video(fb, rect=Rect(560, 440, 200, 120)):
-    """A video that shows a new frame at every capture of the whole screen."""
+    """A video that shows a new frame at every capture of the whole screen, until
+    ``video["playing"]`` is set to False."""
     full = fb.monitors()[0].rect
-    frame = [0]
+    video = {"frame": 0, "playing": True}
     real = fb.capture
 
     def capture(r):
-        if r == full:
-            frame[0] += 1
+        if r == full and video["playing"]:
+            video["frame"] += 1
             with fb._lock:
-                fb._screen.paste(_NOISE[frame[0] % len(_NOISE)], (rect.left, rect.top))
+                fb._screen.paste(_NOISE[video["frame"] % len(_NOISE)], (rect.left, rect.top))
         return real(r)
 
     fb.capture = capture
-    return frame
+    return video
 
 
 def test_a_video_elsewhere_does_not_hold_up_every_wait():
@@ -301,20 +307,76 @@ def test_a_change_elsewhere_is_still_waited_for_while_a_video_plays():
     assert result.observation.frame.getpixel((320, 70)) == (0, 160, 0)
 
 
-def test_a_moving_area_that_stops_is_forgotten():
+def test_a_video_that_shows_another_frame_is_not_taken_for_the_answer_to_a_click():
     fb = FakeBackend(800, 600)
-    frame = play_video(fb)
-    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5))
-    ex.run([{"action": "screenshot"}])
+    video = play_video(fb)
+    fb.add_button(Rect(100, 100, 120, 40), "検索", lambda b: before_capture(b, 3, dialog))
+    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5, react_wait=2.0))
+    ex.run([{"action": "screenshot"}])  # the video is known now
+    video["playing"] = False  # paused on a frame the last screenshot did not show
+    with fb._lock:
+        fb._screen.paste(_NOISE[(video["frame"] + 1) % len(_NOISE)], (560, 440))
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [160, 120]}]))
+
+
+def test_the_edge_of_a_video_is_left_out_with_it():
+    """The edge of a video may cover only a few pixels of a cell of the motion grid, and those
+    need not change between every pair of looks: the edge is left out with the moving cells next
+    to it, and its next frame is no answer to a click."""
+    fb = FakeBackend(800, 600)
+    body, edge = Rect(544, 448, 192, 96), Rect(544, 444, 192, 4)  # the edge: one signature row of the cells above
+    full = fb.monitors()[0].rect
+    video = {"frame": 0, "playing": True}
     real = fb.capture
 
-    def paused(rect):
-        if rect.width == 800:
-            frame[0] -= 1  # the video shows the same frame again
+    def shade(dark):
+        return (0, 0, 0) if dark else (255, 255, 255)
+
+    def capture(rect):
+        if rect == full and video["playing"]:
+            video["frame"] += 1
+            fb.fill(body, shade(video["frame"] % 2))
+            fb.fill(edge, shade(video["frame"] // 2 % 2))  # changes between every other pair of looks only
         return real(rect)
 
-    fb.capture = paused
-    for _ in range(4):  # quiet waits: the area is forgotten
+    fb.capture = capture
+    fb.add_button(Rect(100, 100, 120, 40), "検索", lambda b: before_capture(b, 3, dialog))
+    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5, react_wait=2.0))
+    ex.run([{"action": "screenshot"}])  # the video is known now
+    video["playing"] = False
+    fb.fill(edge, shade(not video["frame"] // 2 % 2))  # paused on an edge the last screenshot did not show
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [160, 120]}]))
+
+
+def test_our_own_panel_animating_does_not_hold_up_the_wait():
+    """Without capture exclusion our panel is in every capture; its spinner is no change of the screen."""
+    fb = FakeBackend(800, 600)
+    fb.supports_capture_exclusion = False
+    full_rect = fb.monitors()[0].rect
+    spin = [0]
+    real = fb.capture
+
+    def capture(rect):
+        if rect == full_rect:
+            spin[0] += 1
+            with fb._lock:
+                fb._screen.paste(_NOISE[spin[0] % len(_NOISE)].crop((0, 0, 100, 100)), (600, 100))
+        return real(rect)
+
+    fb.capture = capture
+    fb, ex, log, asked = make(fb, own=lambda: [Rect(560, 20, 220, 300)], timing=replace(FAST, settle_max=1.0))
+    full = count_full_captures(fb)
+    result = ex.run([{"action": "screenshot"}])
+    assert len(full) == 2 and result.observation.image.getpixel((650, 150)) == OWN
+
+
+def test_a_moving_area_that_stops_is_forgotten():
+    fb = FakeBackend(800, 600)
+    video = play_video(fb)
+    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5))
+    ex.run([{"action": "screenshot"}])
+    video["playing"] = False
+    for _ in range(4):  # still waits: the area is forgotten
         ex.run([{"action": "screenshot"}])
     steps = [0]
     inner = fb.capture
@@ -404,7 +466,7 @@ def test_a_protected_window_that_moves_during_a_wait_is_hidden_where_it_was_capt
     fb.on_capture(lambda b: b.on_capture(move, after=True, region=full), after=True, region=full)
     result = ex.run([{"action": "left_click", "coordinate": [700, 50]}])
     image = result.observation.image
-    assert image.getpixel((550, 400)) == MASK and all(px != (255, 0, 0) for px in image.getdata())
+    assert image.getpixel((550, 400)) == MASK and (255, 0, 0) not in colors(image)
 
 
 # ---- item 7: our own panel moving during a capture --------------------------------------------
@@ -427,7 +489,7 @@ def moving_panel(fb):
 
 
 def no_panel(image):
-    return all(px != PANEL for px in image.convert("RGB").getdata())
+    return PANEL not in colors(image)
 
 
 def test_observe_blanks_our_panel_where_it_was_before_and_after_the_capture():

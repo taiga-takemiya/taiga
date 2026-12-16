@@ -117,6 +117,12 @@ _TEXT_LIMIT = 200
 #: The controls an access key presses: Button, SplitButton, CheckBox, MenuItem.
 ACCESS_KEY_CONTROL_TYPES = (50000, 50031, 50002, 50011)
 _MENU_CONTAINERS = frozenset({50009, 50010})  # Menu, MenuBar
+_MENU_ITEM = 50011
+#: What lies between a menu and a control inside it: its entries (an entry holds the buttons of
+#: Edge's zoom row) and groups (Office's paste options).
+_MENU_INSIDES = frozenset({_MENU_ITEM, 50026})  # MenuItem, Group
+_MENU_DEPTH = 4  # ancestors of the focused control looked at for the menu it lies in
+_UNKNOWN_MENU = object()  # the focus lies inside a menu that was not reached
 #: How long the caller of ``access_key_controls`` waits: it runs before a key press.
 ACCESS_KEY_BUDGET_S = 0.15
 ACCESS_KEY_LIMIT = 2000  # controls read at most: a window with more gets none reported
@@ -225,11 +231,13 @@ class UiaClient:
         its access key (UIA AccessKey, "Alt+N" or "N"), name, role and box.
 
         ``menu``: ``window`` is a pop-up menu. Otherwise a menu that has the keyboard focus or
-        directly holds the control that has it takes the place of ``window``, since letters go
-        to it: the menus of WinUI, Chromium and Office programs are no "#32768" windows, and
-        neither is the menu bar of a classic program after Alt. (A control deeper inside a menu,
-        in a group of it, is not recognised: that would cost a round trip per level.) ``pid``
-        owns ``window``; a process that answers UI Automation slowly (see the class) is not asked.
+        holds the control that has it takes the place of ``window``, since letters go to it:
+        the menus of WinUI, Chromium and Office programs are no "#32768" windows, and neither
+        is the menu bar of a classic program after Alt. The menu is looked for above the focus
+        through menu entries and groups, a few levels up (``_menu_of_focus``); where the focus
+        lies in a menu entry but that menu is not reached, the answer is [] rather than the
+        window's controls, which would pass for the menu's. ``pid`` owns ``window``; a process
+        that answers UI Automation slowly (see the class) is not asked.
 
         One FindAll with a cache request finds the controls and fetches their properties in a
         single call to the program, AccessKey included. A browser can have thousands of
@@ -414,17 +422,12 @@ def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: b
     root = None
     if not menu:
         try:  # a menu that has the focus, or holds the control that has it, gets the letters
-            kinds = automation.CreateCacheRequest()
-            kinds.AddProperty(_UIA_CONTROL_TYPE_PROPERTY)
-            focused = automation.GetFocusedElementBuildCache(kinds)
-            if focused and int(focused.CachedControlType) in _MENU_CONTAINERS:
-                root = focused
-            elif focused:
-                parent = walker.GetParentElementBuildCache(focused, kinds)
-                if parent and int(parent.CachedControlType) in _MENU_CONTAINERS:
-                    root = parent
+            root = _menu_of_focus(automation, walker)
         except Exception:  # no focus to be found: the window it is
             log.debug("The focus could not be looked at for an open menu", exc_info=True)
+        if root is _UNKNOWN_MENU:  # the window's controls would pass for the menu's
+            log.debug("Access keys: the focus lies in a menu that was not found; reporting none")
+            return []
     if root is None:
         root = automation.ElementFromHandle(window)
     if not root:
@@ -449,6 +452,39 @@ def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: b
     if count > ACCESS_KEY_LIMIT:  # reading them all would take longer than the caller waits
         return None
     return [_read_cached(elements.GetElement(index)) for index in range(count)]
+
+
+def _menu_of_focus(automation: Any, walker: Any) -> Any:
+    """The menu or menu bar that gets the letters, found from the control that has the focus: that
+    control itself, its parent, or a menu further up through menu entries and groups (at most
+    ``_MENU_DEPTH`` ancestors, one call to the program each). None where the focus lies in no
+    menu: the walk left the entries and groups, or found nothing above them. ``_UNKNOWN_MENU``
+    where it went through a menu entry, so lies in a menu, and did not reach that menu: deeper
+    down than the walk goes, or a step of it failed.
+    """
+    kinds = automation.CreateCacheRequest()
+    kinds.AddProperty(_UIA_CONTROL_TYPE_PROPERTY)
+    element = automation.GetFocusedElementBuildCache(kinds)
+    in_entry = False
+    for depth in range(_MENU_DEPTH + 1):
+        if not element:
+            return None
+        kind = int(element.CachedControlType)
+        if kind in _MENU_CONTAINERS:
+            return element
+        if depth and kind not in _MENU_INSIDES:  # a toolbar, a pane, the window: no menu holds the focus
+            return None
+        in_entry = in_entry or kind == _MENU_ITEM
+        if depth == _MENU_DEPTH:
+            break
+        try:
+            element = walker.GetParentElementBuildCache(element, kinds)
+        except Exception:
+            if not in_entry:
+                raise
+            log.debug("Access keys: a step up from the focus failed inside a menu", exc_info=True)
+            return _UNKNOWN_MENU
+    return _UNKNOWN_MENU if in_entry else None
 
 
 def _read_cached(element: Any) -> ElementInfo:

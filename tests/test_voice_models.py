@@ -317,6 +317,25 @@ def test_a_dropped_connection_is_retried(server, dest):
     assert seen[-1] == 1.0 and seen.count(0.0) == 2  # the progress started over for each new attempt
 
 
+def test_the_pause_before_a_retry_is_announced_after_the_bar_went_back(server, dest, monkeypatch):
+    """V-DL-PAUSE: the caller hears of each pause when it begins, with its length, to tell the user."""
+    monkeypatch.setattr(models, "RETRY_PAUSES", (0.05, 0.1))
+    server.flaky_left = 2
+    seen: list[tuple[str, float, float]] = []
+    clock = time.monotonic
+    models.download(
+        lambda fraction: seen.append(("progress", fraction, clock())), never,
+        url=server.url("/flaky"), dest=dest, retrying=lambda seconds: seen.append(("retrying", seconds, clock())),
+    )
+    assert models.is_installed(dest)
+    retries = [index for index, event in enumerate(seen) if event[0] == "retrying"]
+    assert [seen[index][1] for index in retries] == [0.05, 0.1]
+    for index, pause in zip(retries, (0.05, 0.1)):
+        assert seen[index - 1][:2] == ("progress", 0.0)  # the bar is back at the start when it is said
+        following = seen[index + 1]  # the next attempt reports only after the pause
+        assert following[0] == "progress" and following[2] - seen[index][2] >= pause * 0.9
+
+
 def test_retries_end_after_two_more_attempts(server, dest):
     server.flaky_left = 10
     before = server.requests.count("/flaky")

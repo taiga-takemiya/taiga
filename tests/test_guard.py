@@ -1,3 +1,4 @@
+import itertools
 import threading
 import time
 
@@ -234,24 +235,19 @@ def test_wait_idle_returns_when_pointer_rests(setup):
 def test_wait_idle_times_out_when_the_user_keeps_moving(setup):
     fb, guard, reasons = setup
     guard.begin_task()
-    stop = threading.Event()
+    # The pointer has moved whenever the guard looks, however late its thread gets to run (a
+    # thread of our own moving it every few ms can stall under load for longer than the idle time).
+    look = fb.poll_user_input
+    moves = itertools.count()
 
-    def wiggle():
-        n = 0
-        while not stop.is_set():
-            fb.user_moves_mouse(300 + (n % 50) * 5, 300)
-            n += 1
-            time.sleep(0.005)
+    def moving():
+        fb.user_moves_mouse(300 + next(moves) % 50 * 5, 300)
+        return look()
 
-    t = threading.Thread(target=wiggle)
-    t.start()
-    time.sleep(0.03)
-    try:
-        assert guard.wait_idle(0.1, 0.25) is False
-    finally:
-        stop.set()
-        t.join(5)
-    assert not t.is_alive()
+    fb.poll_user_input = moving
+    assert wait_until(lambda: time.monotonic() - guard._last_user_motion < 0.05), "the guard noticed the movement"
+    assert guard.wait_idle(0.3, 0.6) is False
+    assert not guard.stopped  # not armed, so moving is not a takeover
 
 
 def test_wait_idle_is_immediate_when_nothing_moved(setup):
@@ -350,7 +346,7 @@ def test_a_press_under_way_is_not_lengthened_by_the_hold(setup):
     # so nothing stays pressed while the user talks; the next input waits instead.
     fb, guard, reasons = setup
     guard.begin_task()
-    guard.hold_for_user()
+    guard.hold_for_user(longest=3.0)  # a sleep that waited for the hold would end with it, failing below
     started = time.monotonic()
     guard.sleep(0.01)
     assert time.monotonic() - started < 0.5

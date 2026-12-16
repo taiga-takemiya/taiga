@@ -10,6 +10,39 @@ def test_system_prompt_states_the_safety_rules():
         assert needle in text
 
 
+def test_no_change_is_named_as_the_screenshot_text_names_it():
+    # observe.py writes "Change since your previous screenshot: none." when nothing changed;
+    # "small, around ..." is a change too, so the prompt must point at "none" itself.
+    text = prompts.system_prompt("Windows 11")
+    assert "Change since your previous screenshot: none." in text
+    assert "If nothing changed" not in text
+
+
+def test_open_is_preferred_to_typing_into_launchers():
+    text = prompts.system_prompt("Windows 11")
+    route = next(line for line in text.splitlines() if line.startswith("- Prefer the quickest reliable route"))
+    for needle in ("`open`", "apps", "files", "folders", "web addresses", "Start menu", "Run box", "address bar"):
+        assert needle in route
+    assert "a full web address starting with https://" in prompts.COMPUTER_TOOL_DESCRIPTION
+    assert "a URL" not in prompts.COMPUTER_TOOL_DESCRIPTION
+
+
+def test_in_chat_apps_return_sends_so_a_line_break_is_shift_return():
+    text = prompts.system_prompt("Windows 11")
+    line = next(line for line in text.splitlines() if "chat apps" in line)
+    assert "Return sends" in line and "shift+Return" in line and "`confirm`" in line
+
+
+def test_ask_user_options_are_short_enough_to_show_whole():
+    assert "about 15 characters each" in prompts.ASK_USER_TOOL_DESCRIPTION
+    assert "2-4" in prompts.ASK_USER_TOOL_DESCRIPTION
+
+
+def test_the_prompt_stays_short():
+    # 4930 characters before round 2B; the four additions must not make it much longer.
+    assert len(prompts.system_prompt("Windows 11")) < 5400
+
+
 def test_tool_schema_lists_every_action_the_parser_accepts():
     listed = prompts.COMPUTER_TOOL_SCHEMA["properties"]["actions"]["items"]["properties"]["action"]["enum"]
     assert listed == list(actions.ACTION_NAMES)
@@ -33,10 +66,10 @@ def _checks(schema: dict, path: str = "") -> dict[str, dict]:
 
 def test_the_sdk_checks_only_what_hayate_cannot_explain_better():
     """The Agent SDK refuses a call that breaks the schema before Hayate sees it, with a message
-    that names neither the action nor the parameter (and the call is not counted as a step).
-    So the schema keeps only the action names and the type of `confirm` (any other value would
-    be ignored and the call would run without asking); tests/test_tool_contract.py shows what
-    the model reads."""
+    that names neither the action nor the parameter (the call still takes a step of the limit:
+    the session counts it from the transcript). So the schema keeps only the action names and
+    the type of `confirm` (any other value would be ignored and the call would run without
+    asking); tests/test_tool_contract.py shows what the model reads."""
     assert _checks(prompts.COMPUTER_TOOL_SCHEMA) == {
         "/": {"type": "object"},
         "/actions[]/action": {"type": "string", "enum": list(actions.ACTION_NAMES)},

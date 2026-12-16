@@ -859,7 +859,9 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         self._interim_start = 0
         self._fitting = False
         self._line_limit = self.MAX_LINES  # lines shown before the field scrolls (see set_line_limit)
-        self._placeholder_count: tuple[str, int] | None = None  # lines of the hint, as last measured
+        self._hints: tuple[str, ...] = (S.PLACEHOLDER,)  # the hint and its shorter forms (see set_placeholder)
+        self._hint_lines_at: tuple[object, dict[str, int]] = (None, {})  # lines of each form, for (width, font)
+        self._placeholder_count: tuple[str, int] | None = None  # the hint shown and its lines, as last measured
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
         self.textChanged.connect(self._fit_height)
         self._fit_height()
@@ -917,27 +919,39 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
             return layout.lineAt(0).height()
         return math.ceil(QFontMetricsF(self.font()).lineSpacing())
 
-    def set_placeholder(self, text: str) -> None:
-        """The hint shown in the empty field; the empty field is as tall as its lines (up to the maximum)."""
-        if text != self.placeholderText():
-            self.setPlaceholderText(text)
+    def set_placeholder(self, text: str, *shorter: str) -> None:
+        """The hint shown in the empty field, and shorter forms of it (the most wanted first).
+
+        The empty field is as tall as its hint, up to ``MAX_LINES`` (or the limit the panel
+        set). A hint never shows cut off: when it needs more lines than that (a narrow panel,
+        or a panel that needs the room), the first shorter form that fits is shown instead.
+        """
+        hints = (text, *shorter)
+        if hints != self._hints:
+            self._hints = hints
+            self._choose_hint()  # also while there is text: it shows as soon as the field is empty
             self._fit_height()
 
-    def _placeholder_lines(self) -> int:
-        """Lines of the hint as Qt draws it in the empty field (word wrap at the viewport width).
+    def _hint_lines(self, text: str) -> int:
+        """Lines of a hint as Qt draws it in the empty field (word wrap at the viewport width).
 
         Measured while the field is on screen; a hidden field may never have had its real
-        width, so it keeps the count it had (and is measured again when it is shown).
+        width, so it keeps the counts it had (and is measured again when it is shown).
+        Counting stops once past ``MAX_LINES``.
         """
-        text = self.placeholderText()
+        measured_for, known = self._hint_lines_at
         if not self.isVisible():
-            known = self._placeholder_count
-            return known[1] if known is not None and known[0] == text else text.count("\n") + 1
+            return known.get(text, text.count("\n") + 1)
         width = max(self.viewport().width(), 1)
+        if measured_for != (width, self.font().key()):
+            known = {}
+            self._hint_lines_at = ((width, self.font().key()), known)
+        if text in known:
+            return known[text]
         option = QTextOption()
         option.setWrapMode(QTextOption.WrapMode.WordWrap)
         count = 0
-        for paragraph in self.placeholderText().split("\n"):
+        for paragraph in text.split("\n"):
             layout = QTextLayout(paragraph, self.font())
             layout.setTextOption(option)
             layout.beginLayout()
@@ -948,13 +962,29 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
                 line.setLineWidth(width)
                 count += 1
             layout.endLayout()
-        self._placeholder_count = (text, count)
+        if len(known) > 32:
+            known.clear()
+        known[text] = count
+        return count
+
+    def _placeholder_lines(self) -> int:
+        """Lines of the hint shown now."""
+        return self._hint_lines(self.placeholderText())
+
+    def _choose_hint(self) -> int:
+        """Show the first form of the hint that fits in the lines the field may show; its lines."""
+        limit = min(self._line_limit, self.MAX_LINES)
+        chosen = next((text for text in self._hints if self._hint_lines(text) <= limit), self._hints[-1])
+        if chosen != self.placeholderText():
+            self.setPlaceholderText(chosen)
+        count = self._hint_lines(chosen)
+        self._placeholder_count = (chosen, count)
         return count
 
     def _line_count(self) -> int:
         """Lines on screen, wrapped ones included; stops counting once past the maximum."""
-        if self.document().isEmpty() and self.placeholderText():
-            return max(1, min(self._placeholder_lines(), self.MAX_LINES))
+        if self.document().isEmpty() and any(self._hints):
+            return max(1, min(self._choose_hint(), self.MAX_LINES))
         layout = self.document().documentLayout()
         count = 0
         block = self.document().firstBlock()
@@ -1386,20 +1416,39 @@ class OptionButton(QPushButton):
         outer = self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, option, probe, self)
         return QSize(max(outer.width() - probe.width(), 0), max(outer.height() - probe.height(), 0))
 
-    def _wrap(self, text: str, room: int) -> list[str]:
+    def _first_line(self, text: str, room: int, mode: QTextOption.WrapMode) -> tuple[int, float]:
+        """End (UTF-16 offset) and natural width of the first line of ``text`` ``room`` pixels wide."""
         layout = QTextLayout(text, self.font())
         option = QTextOption()
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        option.setWrapMode(mode)
         layout.setTextOption(option)
         layout.beginLayout()
-        lines: list[str] = []
-        while True:
-            line = layout.createLine()
-            if not line.isValid():
-                break
-            line.setLineWidth(room)
-            lines.append(_utf16_slice(text, line.textStart(), line.textStart() + line.textLength()).strip())
+        line = layout.createLine()
+        line.setLineWidth(room)
+        end, width = max(line.textLength(), 1), line.naturalTextWidth()
         layout.endLayout()
+        return end, width
+
+    def _wrap(self, text: str, room: int) -> list[str]:
+        """``text`` in lines ``room`` pixels wide, broken between words (stops after ``MAX_LINES`` + 1 lines).
+
+        A word longer than a whole line is broken anyway: it then starts right after the
+        word before it instead of on a line of its own, so that no line is left nearly empty
+        in front of it (a path such as C:\\Users\\... would leave "C:" alone on a line).
+        """
+        mode = QTextOption.WrapMode
+        lines: list[str] = []
+        rest = text
+        while rest and len(lines) <= self.MAX_LINES:
+            size = len(rest.encode("utf-16-le")) // 2
+            end, _width = self._first_line(rest, room, mode.WrapAtWordBoundaryOrAnywhere)
+            if end < size:
+                following = _utf16_slice(rest, end, size).lstrip()
+                _end, word_width = self._first_line(following, room, mode.WordWrap)  # its first word, whole
+                if word_width > room:
+                    end, _width = self._first_line(rest, room, mode.WrapAnywhere)
+            lines.append(_utf16_slice(rest, 0, end).strip())
+            rest = _utf16_slice(rest, end, size).lstrip()
         return lines or [""]
 
     def lines_for(self, room: int) -> list[str]:
@@ -1609,11 +1658,13 @@ class NoticeBanner(RoundBox):
     """A slim message under the header, one at a time.
 
     Warnings and errors stay until they are closed. A newer one is shown in front and the
-    older ones wait behind it (closing one brings back the one before, at most
-    ``MAX_WAITING`` are kept). An info notice is shown in front of them and goes away by
-    itself: its time grows with its length, and it only runs while the notice can be seen
-    (here, or where the panel shows it instead: ``set_shown_elsewhere``) and is not being
-    read (pointer on it, text in it selected). It never takes a warning with it.
+    older ones wait behind it (closing one brings back the one before). At most
+    ``MAX_WAITING`` of them are kept; when one more comes, the oldest warning goes (an error
+    only when there is no warning left to go). An info notice is shown in front of them and
+    goes away by itself: its time grows with its length, and it only runs while the notice
+    can be seen (here, or where the panel shows it instead: ``set_shown_elsewhere``) and is
+    not being read (pointer on it, text in it selected). It never takes a place of the
+    warnings, so it never takes a warning with it.
     """
 
     closed = Signal()  # the last notice went away
@@ -1621,9 +1672,10 @@ class NoticeBanner(RoundBox):
     INFO_TIMEOUT_MS = 8000  # an info notice of up to 19 characters
     INFO_MS_PER_20_CHARS = 1000  # ... and this much longer for every 20 characters more
     INFO_MAX_MS = 30000
-    MAX_WAITING = 3
+    MAX_WAITING = 3  # warnings and errors; an info notice in front of them is not counted
     MAX_LINES = 4
     _TONES = {"info": ("info", "muted"), "warn": ("warning", "warn"), "error": ("warning", "danger")}
+    _RANK = {"info": 0, "warn": 1, "error": 2}
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(self._fill_color, self._border_color, parent)
@@ -1700,11 +1752,19 @@ class NoticeBanner(RoundBox):
     # --------------------------------------------------------------- changes
     def show_notice(self, level: str, message: str) -> None:
         level = level if level in self._TONES else "info"
-        # The same text again is one notice (now in front); an info notice in front is
-        # replaced by whatever comes next, a warning is never replaced, only covered.
-        kept = [entry for entry in self._entries if entry.message != message and entry.level != "info"]
-        kept.append(_Notice(level, message))
-        self._entries = kept[-self.MAX_WAITING:]
+        # The same text again is one notice, now in front, with the more serious of its
+        # levels (a warning posted again as info must not then go away by itself).
+        for entry in self._entries:
+            if entry.message == message and self._RANK[entry.level] > self._RANK[level]:
+                level = entry.level
+        # An info notice in front is replaced by whatever comes next; a warning is never
+        # replaced, only covered.
+        waiting = [entry for entry in self._entries if entry.message != message and entry.level != "info"]
+        if level != "info":
+            while len(waiting) >= self.MAX_WAITING:  # make room: the oldest warning goes, an error last
+                waiting.remove(next((entry for entry in waiting if entry.level == "warn"), waiting[0]))
+        waiting.append(_Notice(level, message))  # an info notice: in front of the warnings, in none of their places
+        self._entries = waiting
         self._remaining_ms = self.info_duration_ms(message) if level == "info" else 0
         self._timer.stop()
         self._show_front()

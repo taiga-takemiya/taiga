@@ -210,8 +210,8 @@ CONFIRM_OPEN_SAME_NAME_DETAIL = "次の場所を開くと:\n{target}\n同じ名�
 # ---- round 2B (policy) ----
 # V3-03: keys are now shown in 【 】, which typed or pasted text cannot produce; this replaces the
 # text of INPUT_KEYS_NOTE above (same name, so every user of it gets the new legend).
-INPUT_KEYS_NOTE = "【 】で囲んだものはキー操作です（【Space】は空白の入力、ほかは入力中の内容の編集や前に入力した内容の呼び出しなど）。[ ] はそのまま入力される文字です。"
-INPUT_MARKS_NOTE = "入力する文字のうち、キー操作の表示とまぎらわしい記号は � で示しています。"
+INPUT_KEYS_NOTE = "【 】で囲んだものはキー操作です（【Space】は空白の入力、ほかは入力中の内容の編集、前に入力した内容の呼び出し、メニューを開く操作など）。[ ] はそのまま入力される文字です。"
+INPUT_MARKS_NOTE = "入力する文字のうち、キー操作や［クリップボードの内容］などの表示とまぎらわしい記号は � で示しています。"
 SELECTION_PLACEHOLDER = "［選択中の文字列］"
 INPUT_SELECTION_NOTE = "［選択中の文字列］の位置には、そのとき画面で選択されている文字列（クリップボードとは別のもの）が入ります。"
 MENU_KEY_PASTE_NOTE = "メニューが開いているため、このキーでメニューの項目が選ばれます。どの項目かは分かりませんが、「貼り付け」なら上の内容が入ります。"
@@ -221,6 +221,51 @@ CONFIRM_SEND_MESSAGE = "メッセージを送信します"
 CONFIRM_SEND_MESSAGE_DETAIL = "「{window}」で次の内容を送信します:\n{text}"
 CONFIRM_SEND_MESSAGE_UNREAD = "「{window}」で入力欄の内容を送信します。内容は読み取れませんでした。"
 SEND_MESSAGE_MORE_NOTE = "入力欄にすでに入っている内容は読み取れませんでした。あれば、それも一緒に送信されます。"
+# Repair pass of round 2B part 1 (the verifier's VP-01 ... VP-14).
+MENU_PASTE_CR_NOTE = "「貼り付け<CR>」が選ばれると、貼り付けたあとに Enter キーも押され、すぐに実行されます。"
+CONFIRM_PROGRAM_MENU_ENTRY = "「{name}」を選びます"
+CONFIRM_PROGRAM_MENU_ENTRY_DETAIL = "プログラムのメニューの項目です。選ぶと、次のファイルが実行されることがあります:\n{target}"
+CONFIRM_SEND_MESSAGE_EMPTY = "「{window}」で入力欄の内容を送信します。入力欄に文字はありません（画像やファイルが入っていれば、それが送信されます）。"
+CONFIRM_SEND_MAIL_DETAIL = "「{window}」で、作成中のメールを送信します。"
+BLANK_IDEOGRAPHIC_SPACE = "全角スペース"
+BLANK_OTHER = "特殊な空白"
+INPUT_BLANKS_NOTE = "【全角スペース】【特殊な空白】は、行の始めや終わりにある、画面では見えない空白の文字です。"
 # ---- round 2B (executor) ----
+# Shown under a step in the panel when it did not run; the model gets its own English text.
+STEP_DECLINED = "「やめる」が選ばれたため、実行しませんでした"
+STEP_OTHER_WINDOW = "前面のウィンドウが変わっていたため、入力しませんでした"
+STEP_CHANGED_WHILE_ASKED = "確認している間に画面が変わったため、実行しませんでした"
+STEP_INPUT_TARGET_CHANGED = "入力先が変わったため、ここから先は入力しませんでした"
+STEP_DRAG_CANCELLED = "ドラッグの行き先が変わったため、Esc キーで取り消しました"
+STEP_PROTECTED_OPENED = "保護されたアプリが前面に出たため、ここで止めました"
+STEP_SCREEN_CHANGED = "画面が変わっていたため、押しませんでした"
+STEP_LOOK_AGAIN = "画面が変わったため、続きは新しい画面を確かめてから行います"
+# A line of the batch card: what a step types or presses, and the control it goes to.
+CARD_ON = "{what} → {name}"
 # ---- round 2B (session) ----
+# What went wrong, in Japanese, and what to do; the technical detail goes to the log only.
+# These replace OUTCOME_ERROR, CONNECT_FAILED, DESKTOP_INIT_FAILED, DESKTOP_ERROR and LOGIN_COMMAND_HINT above.
+INTERNAL_ERROR = "ハヤテの内部でエラーが起きたため、依頼を中断しました。もう一度お試しください。"
+INTERNAL_ERROR_RESTART = "ハヤテの内部でエラーが起きたため、依頼を受け付けられなくなりました。ハヤテを起動し直してください。"
+DESKTOP_SETUP_FAILED = "画面を操作する準備ができませんでした。ハヤテを起動し直してください。"
+SCREEN_UNREADABLE = "画面を読み取れなかったため、依頼を中断しました。画面がロックされていないか確認して、もう一度お試しください。"
+CONNECT_FAILED_RETRY = "Claude に接続できませんでした。もう一度お試しください。続く場合は、ハヤテを起動し直してください。"
+CONNECT_TIMED_OUT = "Claude への接続に時間がかかりすぎたため、中断しました。もう一度お試しください。"
+CLAUDE_FAILED = "Claude の処理がエラーで終わったため、依頼を中断しました。もう一度お試しください。"
+LOGIN_COMMAND_HINT_WINDOWS = (
+    "サインイン用の画面を開けませんでした。スタートメニューから「コマンド プロンプト」を開き、"
+    "次の1行を入力して Enter キーを押してください。サインインが終わると、自動的に使えるようになります。\n{command}"
+)
+LOGIN_COMMAND_HINT_OTHER = (
+    "サインイン用の画面を開けませんでした。「端末」アプリを開き、"
+    "次の1行を入力して Enter キーを押してください。サインインが終わると、自動的に使えるようになります。\n{command}"
+)
+CLI_NOT_FOR_THIS_PC = (
+    "この PC（Arm 版 Windows）で動く Claude Code は、ハヤテに含まれていません。"
+    "Claude Code を公式サイトの手順でインストールすると、ハヤテはそれを使って動きます。"
+)
 # ---- round 2B (latency) ----
+SCREEN_NOT_VISIBLE = (
+    "画面が真っ黒で読み取れないため、操作を止めました。"
+    "画面がロックされていないか、リモート接続の画面が最小化されていないかを確認してください。"
+)

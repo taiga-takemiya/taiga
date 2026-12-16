@@ -703,7 +703,9 @@ def test_xsettings_are_read_in_either_byte_order_and_as_far_as_they_go():
     unknown = struct.pack("<BxH", 9, 1) + b"x\0\0\0" + struct.pack("<Ii", 0, 1)
     long_text = struct.pack("<BxH", 1, 4) + b"Name" + struct.pack("<II", 0, 1000) + b"short"  # longer than what follows
     head = bytes([0, 0, 0, 0]) + struct.pack("<I", 1)
-    assert x11._xsettings(head + struct.pack("<I", 4) + colour + distance + unknown + distance) == {"Net/DoubleClickDistance": 8}
+    # Nothing after a setting of an unknown type is read: its size is unknown, so what looks like a setting there is none.
+    later = struct.pack("<BxH", 0, 23) + b"Net/DoubleClickDistance\0" + struct.pack("<Ii", 0, 99)
+    assert x11._xsettings(head + struct.pack("<I", 4) + colour + distance + unknown + later) == {"Net/DoubleClickDistance": 8}
     assert x11._xsettings(head + struct.pack("<I", 2) + distance + long_text) == {"Net/DoubleClickDistance": 8}
     assert x11._xsettings(head + struct.pack("<I", 0xFFFFFFFF) + distance) == {"Net/DoubleClickDistance": 8}
     assert x11._xsettings(b"") == {} and x11._xsettings(head) == {}
@@ -724,6 +726,9 @@ def test_double_click_limits_follow_the_settings_manager(backend, server, monkey
         manager.set_selection_owner(selection, X.CurrentTime)
         d.sync()
         assert backend.double_click_limits() == (0.25, 6, 6)
+        manager.change_property(settings, settings, 8, xsettings_blob({"Net/DoubleClickTime": 0}))
+        d.sync()
+        assert backend.double_click_limits() == (0.5, 10, 10)  # an interval of nothing is none: the fallback's
         manager.change_property(settings, settings, 8, xsettings_blob({"Net/DoubleClickTime": 600}, order=">"))
         d.sync()
         assert backend.double_click_limits() == (0.6, 10, 10)  # what the manager leaves out keeps the fallback
@@ -1233,6 +1238,16 @@ def test_clipboard_sequence_counts_every_copy(backend, bench, server):
     assert backend.clipboard_sequence() == first  # nothing changed
     backend.get_clipboard_text()
     assert backend.clipboard_sequence() == first  # reading is no change
+    # The server tells every client of a new keyboard mapping, even one that asked for nothing:
+    # typing with borrowed key codes and a switch of layout make one, and copy nothing.
+    other = xdisplay.Display(server.name)
+    try:
+        code = other.display.info.max_keycode
+        other.change_keyboard_mapping(code, other.get_keyboard_mapping(code, 1))  # the same symbols: only the notice
+        other.sync()
+    finally:
+        other.close()
+    assert backend.clipboard_sequence() == first
     backend.set_clipboard_text("一回目")
     second = backend.clipboard_sequence()
     assert second > first
@@ -1378,19 +1393,23 @@ def test_translucent_windows_are_reported_as_such(backend, server, managed):
         "argb": server.root.create_window(
             360, 360, 200, 100, 0, 32, X.InputOutput, visual, colormap=colormap, border_pixel=0, background_pixel=0
         ),
+        # A menu bypasses the window manager: it has no frame, only its own opacity counts.
+        "menu": server.root.create_window(380, 380, 200, 100, 0, X.CopyFromParent, override_redirect=True),
     }
-    windows["half"].change_property(opacity, Xatom.CARDINAL, 32, [0x7FFFFFFF])
+    for name in ("half", "menu"):
+        windows[name].change_property(opacity, Xatom.CARDINAL, 32, [0x7FFFFFFF])
     windows["opaque"].change_property(opacity, Xatom.CARDINAL, 32, [0xFFFFFFFF])
     for window in windows.values():
         window.map()
     clients = d.get_atom("_NET_CLIENT_LIST")
     try:
         wait_until(
-            lambda: {window.id for window in windows.values()} <= set(server.root.get_full_property(clients, X.AnyPropertyType).value),
+            lambda: {window.id for name, window in windows.items() if name != "menu"}
+            <= set(server.root.get_full_property(clients, X.AnyPropertyType).value),
             what="the window manager to take the windows on",
         )
         seen = {name: find_all(backend, window.id).translucent for name, window in windows.items()}
-        assert seen == {"plain": False, "half": True, "opaque": False, "argb": True}
+        assert seen == {"plain": False, "half": True, "opaque": False, "argb": True, "menu": True}
         windows["opaque"].change_property(opacity, Xatom.CARDINAL, 32, [0xFFFFFFFE])  # just short of opaque
         d.sync()
         assert find_all(backend, windows["opaque"].id).translucent is True
@@ -1399,6 +1418,55 @@ def test_translucent_windows_are_reported_as_such(backend, server, managed):
             window.destroy()
         colormap.free()
         d.sync()
+
+
+def test_opacity_on_the_frame_around_a_window_counts_too(backend, server, managed):
+    """transset and compositor tools put the opacity on the window manager's frame, where
+    compositors read it, rather than on the application's window."""
+    d = server.d
+    opacity = d.get_atom("_NET_WM_WINDOW_OPACITY")
+    window = server.root.create_window(300, 300, 200, 100, 0, X.CopyFromParent)
+    window.change_property(Xatom.WM_NAME, Xatom.STRING, 8, b"framed")
+    window.change_property(Xatom.WM_CLASS, Xatom.STRING, 8, b"framed\0Framed\0")
+    window.map()
+    clients = d.get_atom("_NET_CLIENT_LIST")
+    try:
+        wait_until(
+            lambda: window.id in set(server.root.get_full_property(clients, X.AnyPropertyType).value)
+            and window.query_tree().parent != server.root,
+            what="the window manager to frame the window",
+        )
+        frame = window.query_tree().parent
+        while frame.query_tree().parent != server.root:  # the frame is the root window's child
+            frame = frame.query_tree().parent
+        assert (find_window(backend, window.id).translucent, find_all(backend, window.id).translucent) == (False, False)
+        frame.change_property(opacity, Xatom.CARDINAL, 32, [0x80000000])
+        d.sync()
+        assert (find_window(backend, window.id).translucent, find_all(backend, window.id).translucent) == (True, True)
+        frame.change_property(opacity, Xatom.CARDINAL, 32, [0xFFFFFFFF])
+        d.sync()
+        assert find_all(backend, window.id).translucent is False
+    finally:
+        window.destroy()
+        d.sync()
+
+
+def test_the_frame_around_a_window_is_looked_for_a_few_levels_up(backend, server):
+    """Some window managers put a window of their own between the frame and the client (KWin and
+    Compiz a wrapper): the frame is the ancestor that is a child of the root window."""
+    chain = [server.root.create_window(300, 300, 200, 100, 0, X.CopyFromParent, override_redirect=True)]
+    for _ in range(x11._FRAME_DEPTH):
+        chain.append(chain[-1].create_window(0, 0, 200, 100, 0, X.CopyFromParent))
+    server.d.sync()
+    try:
+        with backend._lock:
+            found = [backend._frame(backend._display.create_resource_object("window", window.id)) for window in chain]
+        assert [None if frame is None else frame.id for frame in found] == [None] + [chain[0].id] * (x11._FRAME_DEPTH - 1) + [None]
+    finally:
+        chain[0].destroy()
+        server.d.sync()
+    with backend._lock:
+        assert backend._frame(backend._display.create_resource_object("window", chain[-1].id)) is None  # gone
 
 
 def test_focus_window_brings_a_window_to_the_front(backend, bench, managed):
@@ -1712,6 +1780,38 @@ def test_open_target_opens_what_exists_at_a_path_and_never_a_program_of_its_name
     assert not report.exists() and not (tmp_path / "ran.json").exists()
 
 
+def test_open_target_reads_quotes_as_the_safety_policy_does(backend, tmp_path, monkeypatch):
+    """The policy judges a target without the quotes around it and without any inside it. The
+    same target is opened; one that a quote inside could make another file is refused."""
+    report, started = tmp_path / "opened.json", tmp_path / "started.json"
+    install(tmp_path, "xdg-open", report)
+    install(tmp_path, "hayate-practice-app", started)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    document = tmp_path / "報告 書.txt"
+    document.write_text("x")
+    quoted = tmp_path / 'inv"oice'
+    quoted.write_text("the policy judged 'invoice', which is not there")
+    for target in ('inv"oice', str(quoted), f'"{quoted}"', f'"{tmp_path}"/inv"oice', 'hayate-practice-app"', '"hayate-practice-app" x'):
+        with pytest.raises(BackendError, match="has quotes inside it"):
+            backend.open_target(target)
+    for target in ('" "', "''", "\"' '\""):
+        with pytest.raises(BackendError, match="the target is empty"):
+            backend.open_target(target)
+    time.sleep(0.3)  # what xdg-open or the program would have written by now
+    assert not report.exists() and not started.exists()
+    real = os.path.realpath(document)
+    for target, handed in (
+        (f'"{document}"', real), (f"'{document}'", real), (f" \" '{document}' \" ", real), ('"報告 書.txt"', real),
+        ('"https://example.com/?q="x""', 'https://example.com/?q="x"'),  # a link keeps what is inside
+    ):
+        report.unlink(missing_ok=True)
+        backend.open_target(target)
+        assert read_report(report)["args"] == [handed], target
+    backend.open_target('"hayate-practice-app"')
+    assert read_report(started)["args"] == []
+
+
 def test_open_target_reports_what_xdg_open_cannot_do(backend, tmp_path, monkeypatch):
     document = tmp_path / "file.txt"
     document.write_text("x")
@@ -1733,10 +1833,13 @@ def test_close_is_final_and_can_be_repeated(server):
     assert desktop.access_key_controls() == []  # no accessibility interface on X11
     desktop.set_clipboard_text("kept by the helper")
     helper = desktop._clipboard._process
+    assert desktop.clipboard_sequence() is not None  # opens the connection that counts clipboard changes
+    watch = desktop._selection_watch._display.display.socket
     last = desktop.poll_user_input()
     desktop.close()
     desktop.close()
     assert helper.poll() is not None  # the clipboard helper has left
+    assert desktop._selection_watch is None and watch.fileno() == -1  # and so has that connection
     assert desktop.poll_user_input() == last
     calls = (desktop.monitors, desktop.cursor_pos, desktop.list_windows, lambda: desktop.type_text("x"), lambda: desktop.move(1, 1))
     for call in calls:

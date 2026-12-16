@@ -21,6 +21,8 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -340,6 +342,40 @@ def account_is_plan(account: Any, api_key_source: Any = None, *, proven: bool = 
     return False, ""
 
 
+def no_cli_for_this_cpu() -> bool:
+    """An ARM Python on Windows: the Agent SDK brings no Claude Code for this processor.
+
+    The SDK bundles Claude Code only in the wheels of the processors it is built for, and an
+    ARM Python gets one without it (the installer uses an x64 Python there, which runs
+    emulated and gets the x64 copy). A missing Claude Code is then no install step the user
+    skipped, and installing Hayate again would not bring it.
+    """
+    if sys.platform != "win32" or platform.machine().upper() not in ("ARM64", "AARCH64"):
+        return False
+    return _bundled_cli() is None
+
+
+def login_argv(cli: str) -> list[str]:
+    """The sign-in to the plan: Claude Code's browser sign-in with the Claude subscription."""
+    return [cli, "auth", "login", "--claudeai"]
+
+
+#: Characters after which Command Prompt needs the path in quotes (as its own file-name completion does).
+_CMD_SPECIAL = frozenset(" \t&()[]{}^=;!'+,`~%")
+
+
+def login_command(cli_path: str | None = None) -> str:
+    """The command line to show when the sign-in window cannot be opened automatically.
+
+    Quoted for where the user types it: Command Prompt on Windows, a POSIX shell elsewhere.
+    """
+    argv = login_argv(cli_path or find_cli() or "claude")
+    if sys.platform == "win32":
+        cli = argv[0]
+        return " ".join([f'"{cli}"' if any(c in _CMD_SPECIAL for c in cli) else cli, *argv[1:]])
+    return shlex.join(argv)
+
+
 def start_login(cli_path: str | None = None) -> bool:
     """Open a console window running ``claude auth login`` (browser sign-in to the plan).
 
@@ -349,7 +385,7 @@ def start_login(cli_path: str | None = None) -> bool:
     cli = cli_path or find_cli()
     if cli is None:
         return False
-    command = [cli, "auth", "login", "--claudeai"]
+    command = login_argv(cli)
     try:
         if sys.platform == "win32":
             subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_CONSOLE)
@@ -363,9 +399,3 @@ def start_login(cli_path: str | None = None) -> bool:
     except OSError:
         return False
     return False
-
-
-def login_command(cli_path: str | None = None) -> str:
-    """The command line to show when the sign-in window cannot be opened automatically."""
-    cli = cli_path or find_cli() or "claude"
-    return f'"{cli}" auth login' if " " in cli else f"{cli} auth login"

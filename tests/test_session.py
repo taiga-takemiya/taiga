@@ -1080,6 +1080,66 @@ def test_escape_at_once_after_a_failed_request_is_queued_again(rig, monkeypatch)
     nothing_ran_since(rig, 0)
 
 
+def test_escape_just_before_the_retry_is_queued_is_reported_as_escape(rig, monkeypatch):
+    # Esc is numbered (on the guard's thread) right before the loop takes up the failed request,
+    # and its own callback has not run yet: the retry is dropped where it would be queued.
+    rig.hub.query_errors.append(ConnectionError("pipe closed"))
+    rig.script(click_ok)
+    after_turn = rig.controller._after_turn
+
+    async def escape_first(task):
+        if rig.controller._retry is not None:
+            rig.controller._guard.cancel("escape")  # what the guard's thread does on Esc
+        await after_turn(task)
+
+    monkeypatch.setattr(rig.controller, "_after_turn", escape_first)
+    rig.controller.submit("OKを押して")
+    done = rig.finished()
+    assert (done.task_id, done.outcome, done.summary) == (1, "stopped", S.OUTCOME_ESCAPE)
+    rig.idle()
+    assert rig.hub.sent_texts == [] and rig.pressed == [] and len(rig.log.of(TaskFinished)) == 1
+
+
+def test_a_stop_numbered_while_the_request_is_handed_over_winds_the_turn_down_at_once(rig, monkeypatch):
+    # Stop is pressed while Claude Code takes the request; its callbacks run only once the loop
+    # is free. The turn is wound down before anything from Claude Code is read.
+    seen = []
+    query = FakeClient.query
+
+    async def stopped_meanwhile(self, prompt):
+        await query(self, prompt)
+        rig.controller.stop()  # numbered now: the loop has not run its callbacks yet
+
+    monkeypatch.setattr(FakeClient, "query", stopped_meanwhile)
+
+    @rig.script
+    async def answer(client):
+        seen.append((rig.controller.phase, rig.controller._turn.hand_back is not None))
+        await client.wait_interrupt()
+        yield assistant("止まりました")
+
+    rig.controller.submit("OKを押して")
+    done = rig.finished()
+    assert seen == [(Phase.STOPPING, True)]  # STOPPING shown and the desktop's hand-back queued at once
+    assert (done.outcome, done.summary) == ("stopped", S.OUTCOME_STOPPED) and rig.hub.clients[0].interrupts == 1
+    rig.idle()
+    assert rig.pressed == []
+
+
+def test_the_awake_clock_counts_the_time_the_pc_sleeps(monkeypatch):
+    # A hold must end at its reset however long the PC slept: time.monotonic() stops during a
+    # suspend on Linux, CLOCK_BOOTTIME (and Windows' GetTickCount64) does not.
+    if sys.platform == "win32":
+        assert session_module._awake is not time.monotonic
+        return
+    if not hasattr(time, "CLOCK_BOOTTIME"):  # neither Windows nor Linux: nothing better there
+        assert session_module._awake is time.monotonic
+        return
+    asked = []
+    monkeypatch.setattr(time, "clock_gettime", lambda clock: asked.append(clock) or 12345.0)
+    assert session_module._awake() == 12345.0 and asked == [time.CLOCK_BOOTTIME]
+
+
 def hold_the_desktop(rig):
     """Keep the desktop worker busy until the returned event is set: no request can begin before."""
     release = threading.Event()
@@ -1626,7 +1686,7 @@ def test_calls_the_sdk_refuses_before_hayate_sees_them_count_towards_the_step_li
 
 def test_a_call_the_sdk_refused_takes_one_step_of_the_limit(make_rig, monkeypatch):
     monkeypatch.setattr(tools_module, "MIN_GAP", 0.0)
-    rig = make_rig(max_steps=3).start()
+    rig = make_rig(max_steps=5).start()  # the smallest limit the settings allow
     seen = []
 
     @rig.script
@@ -1635,7 +1695,7 @@ def test_a_call_the_sdk_refused_takes_one_step_of_the_limit(make_rig, monkeypatc
         yield tool_answer("bad", "Input validation error: 'click' is not one of [...]", is_error=True)
         yield tool_call("question", name="mcp__pc__ask_user", question="?")
         yield tool_answer("question", "The user answered: はい")  # questions are not steps
-        for n in range(3):
+        for n in range(5):
             yield tool_call(f"ok{n}", actions=[{"action": "screenshot"}])
             out = await rig.hub.runtime.computer({"actions": [{"action": "screenshot"}]})
             seen.append(out["content"][0]["text"])
@@ -1644,8 +1704,8 @@ def test_a_call_the_sdk_refused_takes_one_step_of_the_limit(make_rig, monkeypatc
 
     rig.controller.submit("やって")
     done = rig.finished()
-    assert [text == tools_module.MSG_STEP_LIMIT for text in seen] == [False, False, True]
-    assert done.outcome == "limit" and done.summary.startswith("途中までやりました") and "3回" in done.summary
+    assert [text == tools_module.MSG_STEP_LIMIT for text in seen] == [False, False, False, False, True]
+    assert done.outcome == "limit" and done.summary.startswith("途中までやりました") and "5回" in done.summary
 
 
 # ---- round 2B: what the panel is told when something fails ------------------------------
@@ -1703,7 +1763,7 @@ def test_claude_code_that_does_not_start_in_time_is_reported_in_japanese(make_ri
     rig = make_rig()
     rig.hub.connect_error = TimeoutError()
     rig.start(Phase.ERROR)
-    assert rig.log.of(PhaseChanged)[-1].detail == S.CONNECT_TIMEOUT
+    assert rig.log.of(PhaseChanged)[-1].detail == S.CONNECT_TIMED_OUT
 
 
 @pytest.mark.parametrize("fields, outcome, summary", [
@@ -1747,6 +1807,40 @@ def test_a_turn_that_fails_on_a_broken_line_logs_no_part_of_it(rig, caplog):
     done = rig.finished()
     assert done.outcome == "error" and japanese_only(done.summary)
     assert "CLIJSONDecodeError" in caplog.text and "secret" not in caplog.text
+
+
+def test_the_sdks_own_log_keeps_its_wording_but_not_what_it_quotes(rig):
+    # The SDK logs the same errors itself, message included ("Fatal error in message reader: {e}"),
+    # and the log file (a handler on the root logger) takes every logger's warnings and errors.
+    # Not caplog: pytest also attaches it to loggers that do not propagate, which the file is not.
+    seen = []
+
+    class LogFile(logging.Handler):
+        def emit(self, record):
+            if record.name.startswith(("claude_agent_sdk", "hayate.sdk")):
+                seen.append((record.name, self.format(record)))
+
+    handler = LogFile(logging.DEBUG)
+    handler.setFormatter(logging.Formatter("%(name)s %(message)s"))  # with the traceback, if there is one
+    root = logging.getLogger()
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        reader = logging.getLogger("claude_agent_sdk._internal.query")
+        reader.error("Fatal error in message reader: Failed to decode JSON: {\"text\": \"the user's secret request\"}...")
+        try:
+            raise ValueError("secret in the tool")
+        except ValueError:
+            logging.getLogger("claude_agent_sdk._internal.sdk_mcp_bridge").exception("SDK MCP server %r failed", "pc")
+        logging.getLogger("claude_agent_sdk._internal.transport.subprocess_cli").info("Using bundled Claude Code CLI: /home/secret/claude")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    assert seen == [
+        ("hayate.sdk", "hayate.sdk Fatal error in message reader"),
+        ("hayate.sdk", "hayate.sdk SDK MCP server 'pc' failed (ValueError)"),
+    ]
 
 
 @pytest.mark.parametrize("error, expected", [

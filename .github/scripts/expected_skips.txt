@@ -21,6 +21,11 @@ no Japanese input method is installed
 set HAYATE_VOICE_TEST_MODEL to the extracted model directory
 set HAYATE_VOICE_TEST_DOWNLOAD=1
 
+[windows-headless]
+# Together with [windows-tests], for the job "Tests without UTF-8 mode", which leaves the
+# desktop checks to the other jobs (no HAYATE_DESKTOP_TESTS).
+moves the real pointer; set HAYATE_DESKTOP_TESTS=1
+
 [windows-app]
 # test_desktop_app.py on a real Windows desktop: every check runs.
 
@@ -28,7 +33,9 @@ set HAYATE_VOICE_TEST_DOWNLOAD=1
 # test_desktop_ime.py with the Japanese input method added: every check runs.
 
 [windows-voice]
-# The voice tests with the real model and the real download: every check runs.
+# The voice tests with the real model and the real download: every check runs, except this one,
+# which checks the code off Windows.
+test_keeping_awake_is_harmless_off_windows: off Windows only
 
 [linux-headless]
 # The whole suite on ubuntu-latest before the virtual display starts (Qt offscreen).

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QLockFile, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 
 import hayate.__main__ as cli
@@ -297,6 +300,12 @@ def in_background(qtbot, fn):
 
 
 # ====================================================================== wiring
+def test_the_panel_names_only_hot_keys_the_app_holds(world):
+    shell = world.started()
+    # The hint in the empty request field asks the app which hot keys really reach it.
+    assert shell.panel.hotkey_in_use == shell.hotkey_registered
+
+
 def test_start_wires_the_agent_and_shows_the_panel_on_first_run(world):
     shell = world.started()
     controller = shell.controller
@@ -676,28 +685,81 @@ class ModelThere:
         return True
 
 
-def test_holding_the_talk_key_past_the_limit_sends_nothing(world, qtbot, monkeypatch):
-    """With the real panel and voice input: cut at the time limit while the key is held, the words wait."""
-    from hayate.voice import endpoint
-    from hayate.voice.controller import MSG_CUT, VoiceInput
+class SlowlySaysDelete(SaysDelete):
+    """Decoding 30 s of speech takes about a second on a usual PC."""
 
-    monkeypatch.setattr(endpoint, "MAX_SECONDS", 0.3)  # instead of 30 s
+    def transcribe(self, samples, rate):
+        time.sleep(0.8)
+        return super().transcribe(samples, rate)
+
+
+def talking_shell(world, monkeypatch, recognizer, *, limit: float | None = None) -> HayateApp:
+    """The real panel and voice input, signed in and idle: a spoken request can really be sent."""
+    from hayate.voice import endpoint
+    from hayate.voice.controller import VoiceInput
+
+    if limit is not None:
+        monkeypatch.setattr(endpoint, "MAX_SECONDS", limit)  # instead of 30 s
     world.parts_panel = app_module._make_panel
     world._voice = lambda store, parent: VoiceInput(
-        store, parent, recorder_factory=TalkMic, recognizer_factory=SaysDelete, model_files=ModelThere(),
+        store, parent, recorder_factory=TalkMic, recognizer_factory=recognizer, model_files=ModelThere(),
     )
     shell = world.started(first_run_done=True)
+    shell._on_event(PhaseChanged(Phase.IDLE))
+    return shell
+
+
+def submitted(shell: HayateApp) -> list[str]:
+    return [call[1] for call in shell.controller.calls if isinstance(call, tuple) and call[0] == "submit"]
+
+
+def test_a_spoken_request_is_sent_when_the_talk_key_comes_up(world, qtbot, monkeypatch):
+    """The control for the tests below: in this set-up, 'nothing was sent' is not for want of trying."""
+    shell = talking_shell(world, monkeypatch, SaysDelete)
+    qtbot.waitUntil(lambda: shell.voice.state == "ready", timeout=5000)
+    shell._on_hotkey_pressed("talk")
+    qtbot.wait(100)
+    shell._on_hotkey_released("talk")
+    qtbot.waitUntil(lambda: submitted(shell) == ["フォルダーの古いファイルを全部削除して"], timeout=5000)
+
+
+def test_holding_the_talk_key_past_the_limit_sends_nothing(world, qtbot, monkeypatch):
+    """SVR-03: cut at the time limit while the key is held, the words wait in the field."""
+    from hayate.voice.controller import MSG_CUT
+
+    shell = talking_shell(world, monkeypatch, SaysDelete, limit=0.3)
     voice, panel = shell.voice, shell.panel
     qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
     shell._on_hotkey_pressed("talk")
     assert voice.state == "listening"
     qtbot.waitUntil(lambda: panel._notice.message() == MSG_CUT.format(seconds="0.3"), timeout=5000)
     assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"  # in the field ...
-    assert not any(call[0] == "submit" for call in shell.controller.calls if isinstance(call, tuple))  # ... not sent
+    assert submitted(shell) == []  # ... not sent
     shell._on_hotkey_released("talk")  # the key comes up later: still nothing is sent
     qtbot.wait(100)
-    assert not any(call[0] == "submit" for call in shell.controller.calls if isinstance(call, tuple))
+    assert submitted(shell) == [] and panel._edit.text() == "フォルダーの古いファイルを全部削除して"
+
+
+def test_letting_go_of_the_talk_key_while_a_cut_recording_is_decoded_sends_nothing(world, qtbot, monkeypatch):
+    """V-SVR03-RACE: not knowing of the cut, the user lets go while it is decoded (about 1 s for 30 s)."""
+    from hayate.voice.controller import MSG_CUT
+
+    shell = talking_shell(world, monkeypatch, SlowlySaysDelete, limit=0.3)
+    voice, panel = shell.voice, shell.panel
+    qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
+    shell._on_hotkey_pressed("talk")
+    qtbot.waitUntil(lambda: voice.state == "transcribing", timeout=5000)  # cut at the limit, decoding
+    qtbot.wait(150)
+    shell._on_hotkey_released("talk")
+    qtbot.waitUntil(lambda: panel._notice.message() == MSG_CUT.format(seconds="0.3"), timeout=5000)
+    qtbot.wait(100)
+    assert submitted(shell) == []  # the sentence was cut: it waits for the user
     assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"
+    assert voice.state == "ready"
+    shell._on_hotkey_pressed("talk")  # the key works as before
+    assert voice.state == "listening"
+    shell._on_hotkey_released("talk")
+    assert voice.state == "transcribing"
 
 
 class EndlessDownload:
@@ -711,7 +773,7 @@ class EndlessDownload:
     def is_installed():
         return False
 
-    def download(self, progress, cancelled):
+    def download(self, progress, cancelled, retrying=None):
         from hayate.voice.models import ModelError
 
         self.started.set()
@@ -723,6 +785,39 @@ class EndlessDownload:
             time.sleep(0.01)
         self.ended.append("cancelled")
         raise ModelError("cancelled", "キャンセルしました")
+
+
+class DownloadThatStartsOver:
+    """A model download whose connection drops each time: it starts over after both pauses, then gives up."""
+
+    @staticmethod
+    def is_installed():
+        return False
+
+    def download(self, progress, cancelled, retrying=None):
+        from hayate.voice.models import MSG_INTERRUPTED, RETRY_PAUSES, ModelError
+
+        for pause in RETRY_PAUSES:  # what models.download reports, without the waiting
+            progress(0.4)
+            progress(0.0)
+            retrying(pause)
+        raise ModelError("network", MSG_INTERRUPTED)
+
+
+def test_a_download_that_starts_over_twice_leaves_one_notice_about_it(world, qtbot):
+    """V-DL-PAUSE: the panel keeps a warning until it is closed, so one notice per pause
+    would pile up behind the final message (and come back, out of date, when it is closed)."""
+    from hayate.voice import models
+    from hayate.voice.controller import VoiceInput
+
+    world.parts_panel = app_module._make_panel
+    world._voice = lambda store, parent: VoiceInput(
+        store, parent, recorder_factory=TalkMic, recognizer_factory=SaysDelete, model_files=DownloadThatStartsOver(),
+    )
+    shell = world.started(first_run_done=True)
+    shell.voice.download_model()
+    qtbot.waitUntil(lambda: shell.voice.state == "error", timeout=5000)
+    assert shell.panel._notice.messages() == [("warn", models.MSG_RETRY), ("warn", models.MSG_INTERRUPTED)]
 
 
 def test_turning_voice_off_cancels_a_model_download(world, qtbot):
@@ -1238,11 +1333,35 @@ def nearly_full_log(home: Path) -> Path:
 
 
 ROOT = Path(__file__).resolve().parent.parent
-#: A second start of Hayate in its own process, as from the Start menu; a message box is printed instead.
+#: A second start of Hayate in its own process, as from the Start menu. It prints what it does:
+#: a message box (BOX), each try to reach the running one (TRIED True/False), the moment it got
+#: through (CONNECTED), and STARTED when it starts in the place of one that has ended.
 SECOND_START = (
     "import sys\n"
     "from hayate import app\n"
+    "from hayate.ui import native\n"
     "app._message_box = lambda text, detail='': print('BOX', text, detail, flush=True)\n"
+    "native.allow_set_foreground = lambda: print('CONNECTED', flush=True)\n"
+    "tried = app.summon_running_instance\n"
+    "def summon(*args, **kwargs):\n"
+    "    answered = tried(*args, **kwargs)\n"
+    "    print('TRIED', answered, flush=True)\n"
+    "    return answered\n"
+    "app.summon_running_instance = summon\n"
+    "class Started:  # the whole app, when this start takes over\n"
+    "    def __init__(self, qapp, store, **kwargs):\n"
+    "        self.qapp = qapp\n"
+    "        print('STARTED', flush=True)\n"
+    "    def summon(self):\n"
+    "        return True\n"
+    "    def start(self):\n"
+    "        from PySide6.QtCore import QTimer\n"
+    "        QTimer.singleShot(0, self.qapp.quit)\n"
+    "    def shutdown(self):\n"
+    "        pass\n"
+    "    def deleteLater(self):\n"
+    "        pass\n"
+    "app.HayateApp = Started\n"
     "sys.exit(app.main(sys.argv[1:]))\n"
 )
 
@@ -1255,12 +1374,44 @@ def start_again(home: Path, *args: str) -> subprocess.Popen:
     )
 
 
+class SecondStart:
+    """``start_again`` whose output is read while it runs."""
+
+    def __init__(self, home: Path, *args: str):
+        self.process = start_again(home, *args)
+        self.lines: list[str] = []
+        self.errors: list[str] = []
+        self._readers = [
+            threading.Thread(target=self._read, args=(self.process.stdout, self.lines), daemon=True),
+            threading.Thread(target=self._read, args=(self.process.stderr, self.errors), daemon=True),
+        ]
+        for reader in self._readers:
+            reader.start()
+
+    @staticmethod
+    def _read(stream, into: list[str]) -> None:
+        for line in stream:
+            into.append(line.rstrip("\n"))
+
+    def said(self, text: str) -> bool:
+        return any(line.startswith(text) for line in self.lines)
+
+    def wait_for(self, qtbot, text: str) -> None:
+        qtbot.waitUntil(lambda: self.said(text), timeout=60000)
+
+    def finish(self, qtbot) -> int:
+        qtbot.waitUntil(lambda: self.process.poll() is not None, timeout=60000)
+        for reader in self._readers:
+            reader.join(5)
+        return self.process.returncode
+
+
 def test_a_second_start_brings_the_running_panel_forward(world, qtbot):
     """Started again (Start menu, desktop icon) while Hayate runs in the tray: its panel comes forward, no box."""
     held = instance_lock()  # the running Hayate ...
     server = app_module.InstanceServer(app_module.instance_name())  # ... and its summon channel
     summoned = []
-    server.summoned.connect(lambda: summoned.append(threading.get_ident()))
+    server.serve(lambda: summoned.append(threading.get_ident()) or True)
     log_file = nearly_full_log(world.home)
     try:
         assert server.listening
@@ -1278,7 +1429,8 @@ def test_a_second_start_brings_the_running_panel_forward(world, qtbot):
     assert log_file.read_text(encoding="utf-8") == "x" * (logsetup.MAX_BYTES - 10)
 
 
-def test_a_second_start_explains_itself_when_the_running_one_does_not_answer(main_world):
+def test_a_second_start_explains_itself_when_the_running_one_does_not_answer(main_world, monkeypatch):
+    monkeypatch.setattr(app_module, "SUMMON_WAIT", 0.5)  # instead of waiting 15 s for it
     held = instance_lock()  # e.g. a Hayate of an older version, without the summon channel
     log_file = nearly_full_log(main_world.home)
     try:
@@ -1322,6 +1474,88 @@ def test_the_running_app_answers_a_second_start(main_world, monkeypatch):
     assert shell.panel.calls.count("summon") == 1
 
 
+def test_a_second_start_while_the_first_is_still_starting_waits_for_it(world, qtbot):
+    """V-SVR10-WINDOW: a double click, or the Start menu while Hayate starts with Windows. The first
+    one holds the lock but does not listen yet: the second waits for it instead of showing a box."""
+    held = instance_lock()  # the first Hayate, still building its windows
+    server = None
+    summoned: list[int] = []
+    try:
+        child = SecondStart(world.home)
+        child.wait_for(qtbot, "TRIED False")  # nothing listens yet
+        server = app_module.InstanceServer(app_module.instance_name())
+        server.serve(lambda: summoned.append(1) or True)
+        code = child.finish(qtbot)
+    finally:
+        if server is not None:
+            server.close()
+        held.unlock()
+    assert code == 0, child.errors
+    assert not child.said("BOX") and child.said("TRIED True") and summoned == [1]
+
+
+def test_a_second_start_takes_over_from_a_hayate_that_is_closing(world, qtbot):
+    """Quit from the tray, then started again at once: the first one, still closing, holds the lock
+    and answers no more. The second waits until the lock is free and starts in its place."""
+    held = instance_lock()
+    server = app_module.InstanceServer(app_module.instance_name())
+    server.serve(lambda: False)  # closing: no panel to show
+    try:
+        child = SecondStart(world.home)
+        child.wait_for(qtbot, "TRIED False")  # asked, and not answered
+    finally:
+        server.close()
+        held.unlock()  # it has closed
+    code = child.finish(qtbot)
+    assert code == 0, child.errors
+    assert child.said("STARTED") and not child.said("BOX")
+
+
+def test_a_second_start_during_the_build_is_answered_once_the_app_runs(main_world, monkeypatch, qtbot):
+    """The channel opens before the slow part of a start (importing the agent): a second start gets
+    through then, and has its answer and the panel as soon as the app runs."""
+    main_world.store.update(first_run_done=True)  # so that start() itself does not summon
+    children: list[SecondStart] = []
+    during_build: list[bool] = []
+    real_init = FakeController.__init__
+
+    def slow_build(self, *args, **kwargs):  # blocks the GUI thread, like the real import
+        real_init(self, *args, **kwargs)
+        child = SecondStart(main_world.home)
+        children.append(child)
+        deadline = time.monotonic() + 10
+        while not child.said("CONNECTED") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        during_build.append(child.said("CONNECTED"))
+
+    monkeypatch.setattr(FakeController, "__init__", slow_build)
+    monkeypatch.setattr(FakeController, "start", lambda self: None)  # runs until the second start has ended
+    poll = QTimer()
+    poll.setInterval(20)
+    poll.timeout.connect(lambda: children and children[0].process.poll() is not None and main_world.made[0].quit())
+    poll.start()
+    try:
+        assert app_module.main([]) == 0
+    finally:
+        poll.stop()
+    (child,) = children
+    assert child.finish(qtbot) == 0, child.errors
+    assert during_build == [True]  # it got through while the app was still being built ...
+    assert child.said("TRIED True") and not child.said("BOX")  # ... and was answered, without a box
+    (shell,) = main_world.made
+    assert shell.panel.calls.count("summon") == 1
+
+
+def test_started_again_before_it_has_started_the_panel_comes_once_it_has(world):
+    shell = world.build(first_run_done=True, hidden=True)  # started with Windows: it would stay hidden
+    assert shell.summon() is True
+    assert "summon" not in shell.panel.calls  # not yet: it is still being built
+    shell.start()
+    assert shell.panel.calls.count("summon") == 1 and shell.panel.isVisible()
+    shell.shutdown()
+    assert shell.summon() is False  # closing: the second start must wait and take over
+
+
 def test_a_lock_that_cannot_be_written_is_not_called_already_running(main_world, monkeypatch):
     """A full disk or a folder without write permission: say what it is, and leave cleanly."""
     blocker = main_world.home / "blocker"
@@ -1332,6 +1566,60 @@ def test_a_lock_that_cannot_be_written_is_not_called_already_running(main_world,
     ((text, detail),) = main_world.messages
     assert text == T.START_FAILED and detail == T.LOCK_FAILED_HINT.format(path=blocker)
     assert not (main_world.home / "logs").exists()  # nothing was written there either
+
+
+class RefusedLock:
+    """QLockFile as on a folder Hayate may not write to, or on a full disk."""
+
+    LockError = QLockFile.LockError
+    reported = QLockFile.LockError.PermissionError
+
+    def __init__(self, path):
+        pass
+
+    def setStaleLockTime(self, ms):  # noqa: N802 (Qt name)
+        pass
+
+    def tryLock(self, timeout=0):  # noqa: N802 (Qt name)
+        return False
+
+    def error(self):
+        return self.reported
+
+
+@pytest.mark.parametrize(("error", "free", "kind", "hint"), [
+    (QLockFile.LockError.PermissionError, 10**12, "denied", "LOCK_FAILED_DENIED"),
+    (QLockFile.LockError.UnknownError, 4096, "full", "LOCK_FAILED_FULL"),
+    (QLockFile.LockError.UnknownError, 10**12, "other", "LOCK_FAILED_HINT"),
+])
+def test_a_lock_failure_is_told_as_what_it_is(main_world, monkeypatch, error, free, kind, hint):
+    """V-LOCK-HINT: a folder without write permission is not called a full disk, nor the other way round."""
+    monkeypatch.setattr(RefusedLock, "reported", error)
+    monkeypatch.setattr(app_module, "QLockFile", RefusedLock)
+    monkeypatch.setattr(app_module.shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    with pytest.raises(app_module.InstanceLockError) as failed:
+        instance_lock()
+    assert failed.value.kind == kind
+    assert app_module.main([]) == 1
+    ((text, detail),) = main_world.messages
+    assert text == T.START_FAILED and detail == getattr(T, hint).format(path=main_world.home)
+    assert ("空き容量" in detail) == (kind == "full") and ("許可" in detail) == (kind == "denied")
+
+
+@pytest.mark.parametrize(("number", "kind"), [
+    (errno.EACCES, "denied"), (errno.EROFS, "denied"), (errno.ENOSPC, "full"), (errno.ENOTDIR, "other"),
+])
+def test_an_app_folder_that_cannot_be_made_is_told_as_what_it_is(monkeypatch, number, kind):
+    folder = "/home/taro/.local/share/hayate"
+
+    def refuse():
+        raise OSError(number, os.strerror(number), folder)
+
+    monkeypatch.setattr(app_module, "app_dir", refuse)
+    monkeypatch.setattr(app_module.shutil, "disk_usage", lambda path: SimpleNamespace(free=10**12))
+    with pytest.raises(app_module.InstanceLockError) as failed:
+        instance_lock()
+    assert failed.value.kind == kind and failed.value.folder == Path(folder)
 
 
 def test_the_lock_tells_a_running_hayate_from_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
@@ -1465,11 +1753,38 @@ def test_batch_files_keep_the_encoding_cmd_needs(name):
     assert any("chcp 65001" in line for line in lines[:first_japanese])
 
 
-@pytest.mark.parametrize("name", ["install", "uninstall"])
-def test_double_click_wrappers_run_their_script_the_same_way(name):
-    text = (SCRIPTS / f"{name}.bat").read_bytes().decode("utf-8")  # keeps the CRLF line ends
+def check_wrapper(text: str, name: str) -> None:
+    """What a double-click wrapper must keep, however it finds Windows PowerShell."""
+    lines = text.split("\r\n")
     # This process only may run the script; quoted, so spaces and non-ASCII user names survive.
-    assert f'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0{name}.ps1"' in text
+    call = f'-NoProfile -ExecutionPolicy Bypass -File "%~dp0{name}.ps1"'
+    (line,) = [line for line in lines if call in line]
+    program = line[: line.index(call)].strip()
+    if program.lower() not in ("powershell", "powershell.exe"):  # else found by name
+        # A full path (it may hold spaces) is quoted, and it is Windows PowerShell's.
+        assert re.fullmatch(r'"[^"]+"', program), program
+        variable = re.fullmatch(r'"%(\w+)%"', program)
+        targets = re.findall(rf'set "{variable.group(1)}=([^"]+)"', text) if variable else [program.strip('"')]
+        assert targets and all(target.lower().endswith("powershell.exe") for target in targets), targets
     assert "\r\npause\r\n" in text  # the window stays open until the result has been read
     assert "exit /b %HAYATE_RESULT%" in text
+
+
+@pytest.mark.parametrize("name", ["install", "uninstall"])
+def test_double_click_wrappers_run_their_script_the_same_way(name):
+    check_wrapper((SCRIPTS / f"{name}.bat").read_bytes().decode("utf-8"), name)  # keeps the CRLF line ends
     assert (SCRIPTS / f"{name}.ps1").exists()
+
+
+def test_the_wrapper_check_takes_powershell_by_name_or_by_quoted_path():
+    """The installer team may call PowerShell by its full path; the check must not pin one spelling."""
+    head = "@echo off\r\n{call} -NoProfile -ExecutionPolicy Bypass -File \"%~dp0install.ps1\" %*\r\npause\r\nexit /b %HAYATE_RESULT%\r\n"
+    check_wrapper(head.format(call="powershell"), "install")
+    by_path = (
+        'set "HAYATE_PS=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"\r\n'
+        'if not exist "%HAYATE_PS%" set "HAYATE_PS=powershell.exe"\r\n'
+    )
+    check_wrapper(by_path + head.format(call='"%HAYATE_PS%"'), "install")
+    for wrong in ("%HAYATE_PS%", '"%HAYATE_PS%"', "cmd /c"):  # unquoted path, unset variable, another program
+        with pytest.raises(AssertionError):
+            check_wrapper(head.format(call=wrong), "install")

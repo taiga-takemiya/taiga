@@ -70,6 +70,9 @@ MSG_DISK_FULL = "ディスクの空き容量が足りません。約{megabytes}M
 MSG_WRITE_FAILED = "音声モデルを保存できませんでした。保存先に書き込めるか確認してください。"
 MSG_CHECKSUM = "ダウンロードしたデータが正しくありませんでした。もう一度お試しください。"
 MSG_CANCELLED = "ダウンロードをキャンセルしました。"
+#: One text for every pause (5 s, then 20 s): the panel keeps a warning until it is closed and
+#: shows the same text once, so the retries of one download do not pile up.
+MSG_RETRY = "ダウンロードがうまくいかなかったため、少し待ってからやり直します。そのままお待ちください。"
 MSG_REMOVE_FAILED = "ファイルが使用中の可能性があります。ハヤテを再起動してから、もう一度お試しください。"
 
 
@@ -150,12 +153,15 @@ def download(
     url: str = ARCHIVE_URL,
     dest: Path | None = None,
     timeout: float = TIMEOUT,
+    retrying: Callable[[float], None] | None = None,
 ) -> None:
     """Fetch the archive and keep the model files; blocks, so call it from a worker thread.
 
     ``progress`` receives 0.0 .. 1.0 (by compressed bytes read) and ``cancelled`` is asked
     before every read. Raises ``ModelError``; after a failure nothing is left in ``dest``.
-    A network failure is retried after each of ``RETRY_PAUSES`` (the progress starts over).
+    A network failure is retried after each of ``RETRY_PAUSES``: the progress goes back to
+    0.0 and ``retrying`` receives the pause in seconds when it begins, so that the user can
+    be told why nothing moves meanwhile.
 
     One download at a time per process: a cancelled run can stay stuck in a read for up to
     ``timeout`` (a stalled connection outlives the voice input that started it), and when it
@@ -179,8 +185,10 @@ def download(
                         "speech model download failed (%s, %s) in attempt %d; trying again in %.0f s",
                         e.kind, cause, attempt, pause,
                     )
-                _wait(pause, cancelled)
                 progress(0.0)  # it starts over: the archive is never stored, so nothing can be resumed
+                if retrying is not None:
+                    retrying(pause)
+                _wait(pause, cancelled)
 
 
 def _download(folder: Path, url: str, progress: Callable[[float], None], cancelled: Callable[[], bool], timeout: float) -> None:

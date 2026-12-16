@@ -559,10 +559,31 @@ def layered_window_translucent(attributes: tuple[int, int] | None) -> bool:
     return not (flags & LWA_ALPHA and alpha == 255 and not flags & LWA_COLORKEY)
 
 
+#: Classes of windows that may let what is behind them show through without being layered, and
+#: whose current opacity nothing outside their process reports, so they always count as
+#: translucent. Windows Terminal draws its content through DirectComposition into a window
+#: without a redirection bitmap (WS_EX_NOREDIRECTIONBITMAP, for its "opacity" setting); the
+#: opacity is a setting of each profile and changes while it runs (Ctrl+Shift+wheel). The style
+#: bit itself proves nothing: Chromium sets it on every window it makes on Windows 11 22H2 and
+#: later, UWP and WinUI 3 windows have it too, and those are opaque.
+SEE_THROUGH_WINDOW_CLASSES = frozenset({"CASCADIA_HOSTING_WINDOW_CLASS"})
+
+
 # ---------------------------------------------------------------------------- opening
 #: A URI scheme of two characters or more ("https:", "ms-settings:"): a letter and a colon is a drive.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{1,31}:")
 _DRIVE = re.compile(r"[A-Za-z]:")
+
+
+def unquote_target(target: str) -> str:
+    """A target of ``open_target`` without the blanks and quotes around it, as the safety policy
+    reads it: a pair of double or single quotes around it is removed, as often as there is one
+    ('"C:\\My Documents\\a.docx"' is C:\\My Documents\\a.docx). The shell removes one pair of
+    double quotes around lpFile itself. Quotes inside stay."""
+    text = target.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text
 
 
 def target_kind(target: str) -> str:

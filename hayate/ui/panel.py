@@ -979,18 +979,18 @@ class Panel(QWidget):
         self._mic.setEnabled(available)
         voice = self._voice_state()
         if not available:
-            placeholder = _UNAVAILABLE[self._phase]
+            hints = [_UNAVAILABLE[self._phase]]
         elif voice == "listening":
-            placeholder = S.PLACEHOLDER_LISTENING
+            hints = [S.PLACEHOLDER_LISTENING]
         elif voice == "transcribing":
-            placeholder = S.PLACEHOLDER_TRANSCRIBING
+            hints = [S.PLACEHOLDER_TRANSCRIBING]
         elif isinstance(self._card, QuestionCard):
-            placeholder = S.PLACEHOLDER_QUESTION
+            hints = [S.PLACEHOLDER_QUESTION, *S.PLACEHOLDER_QUESTION_SHORTER]
         elif self.busy and not self._editing:
-            placeholder = S.PLACEHOLDER_BUSY
+            hints = [S.PLACEHOLDER_BUSY, *S.PLACEHOLDER_BUSY_SHORTER]
         else:
-            placeholder = self._idle_placeholder()
-        self._edit.set_placeholder(placeholder)
+            hints = self._idle_hints()
+        self._edit.set_placeholder(*hints)  # the field shows the first form that fits whole
         if self._stop_shown():
             self._send.set_icon("stop", "danger")
             self._send.set_tip(S.TIP_STOP)
@@ -1000,29 +1000,35 @@ class Panel(QWidget):
             self._send.set_tip(S.TIP_SEND)
             self._send.setEnabled(available and self._edit.has_text())
 
-    def _idle_placeholder(self) -> str:
-        """The empty field names the hot keys (the user's own; the voice key only while voice input is on).
+    def _idle_hints(self) -> list[str]:
+        """The empty field's hint, then shorter forms of it for a narrow or crowded panel.
 
-        One hot key per line: joined on one line they are too long for the field and would
-        break in the middle of a word.
+        The hint names the hot keys (the user's own; the voice key only while voice input
+        is on), one per line: joined on one line they are too long for the field and would
+        break in the middle of a word. The field shows the first form that fits whole, so
+        where the room is short "（Enterで送信）" goes first, then the hot keys from the last
+        one up; a hot key is never shown without its keys.
         """
-        lines = [S.PLACEHOLDER]
-        if not self.hotkeys_shown:
-            return S.PLACEHOLDER
-        settings = self._store.get()
-        in_use = self.hotkey_in_use
+        keys: list[str] = []
+        if self.hotkeys_shown:
+            settings = self._store.get()
+            in_use = self.hotkey_in_use
 
-        def named(field: str) -> str:
-            label = _hotkey_label(getattr(settings, field))
-            return label if label and (in_use is None or in_use(field)) else ""
+            def named(field: str) -> str:
+                label = _hotkey_label(getattr(settings, field))
+                return label if label and (in_use is None or in_use(field)) else ""
 
-        summon = named("hotkey_summon")
-        if summon:
-            lines.append(S.HOTKEY_HINT_SUMMON.format(keys=summon))
-        talk = named("hotkey_talk") if self._voice_usable(settings.voice_enabled) else ""
-        if talk:
-            lines.append(S.HOTKEY_HINT_TALK.format(keys=talk))
-        return "\n".join(lines)
+            summon = named("hotkey_summon")
+            if summon:
+                keys.append(S.HOTKEY_HINT_SUMMON.format(keys=summon))
+            talk = named("hotkey_talk") if self._voice_usable(settings.voice_enabled) else ""
+            if talk:
+                keys.append(S.HOTKEY_HINT_TALK.format(keys=talk))
+        return [
+            "\n".join([first, *keys[:count]])
+            for count in range(len(keys), -1, -1)
+            for first in (S.PLACEHOLDER, S.PLACEHOLDER_SHORT)
+        ]
 
     def _sync_focus_mode(self) -> None:
         """No-activate mode while the agent works, so that a click on Stop never changes the active window."""
@@ -1141,7 +1147,7 @@ class Panel(QWidget):
     def _fit_full(self, width: int, max_height: int) -> int:
         """Give every part of the full view its height and return the height of the window.
 
-        When the limit is hit an empty request field shows fewer lines of its hint first, then
+        When the limit is hit an empty request field shows a shorter form of its hint first, then
         the feed gives way (it scrolls, and goes when not even one row of it would be left);
         cards and the request field with text in it keep their size. Only when that is
         not enough, on a small screen with much open at once, the others follow one after the
@@ -1170,7 +1176,8 @@ class Panel(QWidget):
         over = self._full_height() - max_height
         lines = self._edit.shown_lines()
         while over > 0 and lines > 1 and not self._edit.toPlainText():
-            # An empty field only shows its hint (with the hot keys): that goes before anything with content.
+            # An empty field only shows its hint (with the hot keys): that goes before anything with
+            # content. The field then shows a shorter form of the hint, never one cut off.
             lines -= 1
             self._edit.set_line_limit(lines)
             over = self._full_height() - max_height

@@ -3,6 +3,15 @@ name: Windows
 # Hayate is a Windows app that is developed on Linux. These jobs run everything that needs a
 # real Windows desktop (screen capture, input, window handling, the installer) on GitHub's
 # Windows machines. Results are published as annotations and in the job summary.
+#
+# annotate.py fails a job whose tests failed or of which no test passed, and lists any skip
+# that is not in .github/scripts/expected_skips.txt for that job. Besides the desktop jobs:
+# - "Installer as on a home PC": the ZIP as downloaded, a folder with Japanese characters and
+#   spaces, no UTF-8 mode, an update into a second folder, the uninstallers (home_install.ps1);
+# - "Real speech model": the speech model from the cache (or downloaded) and its tests;
+# - "Tests without UTF-8 mode": the headless suite with the runner's code page (1252), which
+#   cannot hold Japanese; it reports without failing the run (see the job).
+# Linux runs in linux.yml.
 
 on:
   push:
@@ -48,8 +57,9 @@ jobs:
 
       - name: Tests
         continue-on-error: true
+        timeout-minutes: 20 # a hung test must still leave time for the report
         shell: cmd
-        run: .venv\Scripts\python.exe -m pytest -q -ra --junitxml=report.xml > pytest.txt 2>&1
+        run: .venv\Scripts\python.exe -m pytest -q -ra --durations=25 --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Self-test
         continue-on-error: true
@@ -64,7 +74,7 @@ jobs:
       - name: Report
         if: always()
         shell: cmd
-        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "display" display.txt --text "desktop" desktop.txt --text "notes from the desktop checks" desktop-notes.txt
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --expected-skips windows-tests --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "display" display.txt --text "desktop" desktop.txt --text "notes from the desktop checks" desktop-notes.txt
 
       - name: Screenshot
         if: always()
@@ -115,13 +125,14 @@ jobs:
 
       - name: Tests
         continue-on-error: true
+        timeout-minutes: 12
         shell: cmd
         run: .venv\Scripts\python.exe -m pytest -q -ra tests/test_desktop_app.py --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Report
         if: always()
         shell: cmd
-        run: .venv\Scripts\python.exe .github\scripts\annotate.py "app ${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "notes from the desktop checks" desktop-notes.txt
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "app ${{ matrix.os }}" --expected-skips windows-app --junit report.xml --text "pytest output (tail)" pytest.txt --text "notes from the desktop checks" desktop-notes.txt
 
       - name: Picture 1 from the checks
         if: always()
@@ -186,13 +197,14 @@ jobs:
 
       - name: Tests
         continue-on-error: true
+        timeout-minutes: 15
         shell: cmd
         run: .venv\Scripts\python.exe -m pytest -q -ra tests/test_desktop_ime.py --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Report
         if: always()
         shell: cmd
-        run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "input method setup" ime-setup.txt --text "notes from the desktop checks" desktop-notes.txt
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --expected-skips windows-ime --junit report.xml --text "pytest output (tail)" pytest.txt --text "input method setup" ime-setup.txt --text "notes from the desktop checks" desktop-notes.txt
 
       - name: Screen at the first failure
         if: always()
@@ -231,7 +243,46 @@ jobs:
         run: .venv\Scripts\python.exe .github\scripts\annotate.py "ime ${{ matrix.os }}" --image-from desktop-shots 4
 
   install:
-    name: Installer on a fresh machine
+    name: Installer as on a home PC (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 50
+    # No PYTHONUTF8 in this job: a home PC does not set it. The phases are in
+    # .github/scripts/home_install.ps1; each writes OK/FAILED/NOTE lines to install-checks.txt.
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the ZIP and extract it into a folder with a Japanese name
+        timeout-minutes: 5
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\home_install.ps1 -Phase prepare
+
+      - name: Install as a double-click does (no UTF-8 mode, no uv yet)
+        timeout-minutes: 15
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\home_install.ps1 -Phase install
+
+      - name: Update into a second folder with autostart on
+        timeout-minutes: 15
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\home_install.ps1 -Phase update
+
+      - name: Uninstall the old folder, keeping the settings (Enter)
+        timeout-minutes: 5
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\home_install.ps1 -Phase uninstall-old
+
+      - name: Uninstall from the Settings app entry, answering y
+        timeout-minutes: 5
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\home_install.ps1 -Phase uninstall
+
+      - name: Report
+        if: always()
+        shell: cmd
+        run: python .github\scripts\annotate.py install --checks "home PC install" install-checks.txt --text "install.bat in the first folder" install-a.txt --text "install-log.txt of the first folder" install-log-a.txt --text "self-test of the installed launcher" selftest.txt --text "install.bat in the second folder (update)" install-b.txt --text "uninstall.bat of the first folder (Enter)" uninstall-a.txt --text "uninstall from the Settings app entry (y)" uninstall-b.txt
+
+  voice:
+    name: Real speech model (windows-2025)
     runs-on: windows-2025
     timeout-minutes: 30
     env:
@@ -239,40 +290,95 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Run the installer the way a user does
-        shell: cmd
-        run: call scripts\install.bat < NUL > install.txt 2>&1
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv
 
-      - name: The installed app answers
-        if: always()
+      - name: Install Hayate (locked versions)
+        run: python -m uv sync --locked --extra dev --extra voice
+
+      # The key names ARCHIVE_URL and the expected files in hayate/voice/models.py.
+      - name: Cache key of the speech model
+        id: model
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\voice_model.py key >> "%GITHUB_OUTPUT%"
+
+      - name: Restore the speech model
+        id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: voice-model
+          key: ${{ steps.model.outputs.key }}
+
+      - name: Check the restored speech model
+        id: check
+        if: steps.cache.outputs.cache-hit == 'true'
         continue-on-error: true
         shell: cmd
         run: |
-          .venv\Scripts\python.exe -m hayate --version > version.txt 2>&1
-          .venv\Scripts\python.exe -m hayate --selftest > selftest.txt 2>&1
-          dir "%USERPROFILE%\Desktop" > shortcuts.txt 2>&1
-          exit /b 0
+          .venv\Scripts\python.exe .github\scripts\voice_model.py check voice-model > voice-model.txt 2>&1
+          set "RESULT=%ERRORLEVEL%"
+          type voice-model.txt
+          exit /b %RESULT%
 
-      - name: Run the uninstaller the way a user does
-        if: always()
-        continue-on-error: true
+      - name: Download the speech model (713 MB archive, 160 MB kept)
+        if: steps.cache.outputs.cache-hit != 'true' || steps.check.outcome == 'failure'
+        timeout-minutes: 15
         shell: cmd
         run: |
-          call scripts\uninstall.bat < NUL > uninstall.txt 2>&1
-          dir "%USERPROFILE%\Desktop" > shortcuts_after.txt 2>&1
-          exit /b 0
+          .venv\Scripts\python.exe .github\scripts\voice_model.py fetch voice-model > voice-model.txt 2>&1
+          set "RESULT=%ERRORLEVEL%"
+          type voice-model.txt
+          exit /b %RESULT%
+
+      - name: Save the speech model
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: voice-model
+          key: ${{ steps.model.outputs.key }}
+
+      - name: Real-model tests (and the real download)
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        env:
+          HAYATE_VOICE_TEST_MODEL: ${{ github.workspace }}\voice-model
+          HAYATE_VOICE_TEST_DOWNLOAD: "1"
+        run: .venv\Scripts\python.exe -m pytest -q -ra tests/test_voice_models.py tests/test_voice_controller.py tests/test_voice_endpoint.py --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Report
         if: always()
         shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py voice --expected-skips windows-voice --fail-on-new-skips --junit report.xml --text "pytest output (tail)" pytest.txt --text "speech model" voice-model.txt
+
+  tests-no-utf8:
+    name: Tests without UTF-8 mode (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    # Text written with the implicit locale encoding fails here (code page 1252 cannot hold
+    # Japanese). The job reports its failures in the summary without failing the run; once a run
+    # is green, remove continue-on-error so that it guards against such text from then on.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv
+
+      - name: Install Hayate (locked versions)
+        run: python -m uv sync --locked --extra dev --extra voice
+
+      - name: Tests without PYTHONUTF8 and PYTHONIOENCODING (headless)
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: cmd
         run: |
-          if exist .venv\Scripts\python.exe (
-            .venv\Scripts\python.exe .github\scripts\annotate.py install --text "installer output" install.txt --text "version" version.txt --text "self-test" selftest.txt --text "desktop" shortcuts.txt --text "uninstaller output" uninstall.txt --text "desktop after uninstalling" shortcuts_after.txt
-            if exist "%USERPROFILE%\Desktop\Hayate.lnk" (
-              echo ::error::the desktop shortcut is still there after uninstalling
-              exit /b 1
-            )
-          ) else (
-            python .github\scripts\annotate.py install --text "installer output" install.txt
-            exit /b 1
-          )
+          set "PYTHONUTF8="
+          set "PYTHONIOENCODING="
+          .venv\Scripts\python.exe -c "import locale, sys; print('UTF-8 mode:', sys.flags.utf8_mode); print('locale encoding:', locale.getencoding()); print('standard output:', sys.stdout.encoding)" > encoding.txt 2>&1
+          .venv\Scripts\python.exe -m pytest -q -ra --junitxml=report.xml > pytest.txt 2>&1
+
+      - name: Report
+        if: always()
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "no UTF-8 mode" --expected-skips windows-tests,windows-headless --junit report.xml --text "Python's text encodings here" encoding.txt --text "pytest output (tail)" pytest.txt

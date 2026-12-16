@@ -63,6 +63,7 @@ $script:ToolLines = @()
 $script:OtherFolders = @()
 $script:OldUv = @()
 $script:Uv = $null
+$script:UvInstalledTo = $null
 
 # ---- output and the log file ---------------------------------------------------
 
@@ -152,7 +153,8 @@ function Invoke-Logged {
     $code = 1
     try {
         & $Program @Arguments 2>&1 | ForEach-Object {
-            $line = "$_"
+            # A line from the error stream arrives as an ErrorRecord; an empty one would print as its type name.
+            $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" }
             $script:ToolLines.Add($line)
             Write-Host "   $line"
             Add-LogLine "   $line"
@@ -242,25 +244,76 @@ function Add-OtherFolder {
     $script:OtherFolders += (ConvertTo-PlainPath $Folder)
 }
 
+function Test-HayateFolder {
+    # Does $Folder hold a copy of Hayate (its pyproject.toml and its install and uninstall scripts)?
+    param([string]$Folder)
+    if (-not $Folder) { return $false }
+    foreach ($name in @('pyproject.toml', 'scripts\install.ps1', 'scripts\uninstall.ps1')) {
+        $path = $null
+        try { $path = Join-Path $Folder $name -ErrorAction Stop } catch { return $false }  # e.g. a drive that is not there
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+    }
+    return $true
+}
+
+function Get-HoldingHayateFolder {
+    # The Hayate folders that hold $Folder: a new ZIP extracted into an old Hayate folder.
+    param([string]$Folder)
+    $found = @()
+    $current = ConvertTo-PlainPath $Folder
+    while ($current -match '^(.+)\\[^\\]+$') {
+        $current = $Matches[1]
+        if (Test-HayateFolder $current) { $found += $current }
+    }
+    return $found
+}
+
+function Join-Candidate {
+    # $Folder\$Name, or nothing when $Folder cannot be used (Join-Path fails for a drive that is not there).
+    param([string]$Folder, [string]$Name)
+    if (-not $Folder) { return }
+    try { Join-Path $Folder $Name -ErrorAction Stop } catch { }
+}
+
+function Get-SuggestedFolder {
+    # A good place for Hayate: outside OneDrive and the temporary folders, with a short path.
+    if (-not $env:USERPROFILE) { return 'C:\Users\（名前）\Hayate' }
+    try { return (Join-Path $env:USERPROFILE 'Hayate' -ErrorAction Stop) } catch { return ($env:USERPROFILE.TrimEnd('\') + '\Hayate') }
+}
+
 function Get-TempFolder {
+    # This user's temporary folders. Left out: one that is the user's own folder, a folder above it or a
+    # drive root, which Windows gives when TEMP and TMP are not set (or set that way): everything is in it.
     $folders = @()
     try { $folders += [System.IO.Path]::GetTempPath() } catch { }
     foreach ($value in @($env:TEMP, $env:TMP)) {
         if ($value) { $folders += $value }
     }
-    if ($env:LOCALAPPDATA) { $folders += (Join-Path $env:LOCALAPPDATA 'Temp') }
-    return $folders
+    if ($env:LOCALAPPDATA) { $folders += (Join-Candidate $env:LOCALAPPDATA 'Temp') }
+    $result = @()
+    foreach ($folder in $folders) {
+        $plain = ConvertTo-PlainPath $folder
+        if ($plain -eq '' -or $plain -match '^[A-Za-z]:$' -or $plain -match '^\\\\[^\\]+\\[^\\]+$') { continue }
+        if ($env:USERPROFILE -and (Test-PathUnder $env:USERPROFILE $plain)) { continue }
+        $result += $plain
+    }
+    return $result
 }
 
-function Test-InsideZipTemp {
-    # Explorer (and archivers) run a file from inside a ZIP by copying it, alone or with the rest of the
-    # ZIP, to a temporary folder (for example %TEMP%\Temp1_taiga-main.zip\...) that is removed later.
+function Test-OpenedFromArchive {
+    # A file opened from inside a ZIP runs from a copy in a temporary folder that is removed later:
+    # Explorer uses %TEMP%\Temp1_<name>.zip\, 7-Zip %TEMP%\7zO<number>\, WinRAR %TEMP%\Rar$EX<number>\.
+    param([string]$Folder)
+    return ((ConvertTo-PlainPath $Folder) -match '(?i)\\(Temp\d*_[^\\]*\.zip|7zO[0-9A-F]+|Rar\$(EX|DI)[^\\]*)(\\|$)')
+}
+
+function Find-TempFolder {
+    # The temporary folder that holds $Folder ($null when there is none).
     param([string]$Folder, [string[]]$TempFolders)
-    if ((ConvertTo-PlainPath $Folder) -match '(?i)\\Temp\d*_[^\\]*\.zip(\\|$)') { return $true }
     foreach ($temp in @($TempFolders)) {
-        if ($temp -and (Test-PathUnder $Folder $temp)) { return $true }
+        if ($temp -and (Test-PathUnder $Folder $temp)) { return $temp }
     }
-    return $false
+    return $null
 }
 
 function Get-OneDriveRoot {
@@ -276,7 +329,7 @@ function Get-OneDriveRoot {
 function Confirm-OutsideOneDrive {
     $root = Get-OneDriveRoot $RepoRoot
     if (-not $root) { return }
-    $suggestion = Join-Path $env:USERPROFILE 'Hayate'
+    $suggestion = Get-SuggestedFolder
     Write-Caution "このフォルダーは OneDrive の中にあります: $RepoRoot"
     Write-Note 'このままだと、ハヤテの部品（約 700 MB、約 5,600 個のファイル）がすべて OneDrive に同期（アップロード）されます。'
     Write-Note "OneDrive の外のフォルダー（例: $suggestion）にこのフォルダーを移動して、そこで scripts\install.bat を実行することをおすすめします。"
@@ -296,8 +349,8 @@ function Confirm-OutsideOneDrive {
 function Get-HayateFolderFromCommandLine {
     # A Python started by the launcher names it: "...\pythonw.exe" "C:\x\.venv\Scripts\hayatew.exe" --hidden.
     param([string]$CommandLine)
-    if ($CommandLine -match '(?i)"([^"]+?)\\\.venv\\Scripts\\hayatew?\.exe"') { return $Matches[1] }
-    if ($CommandLine -match '(?i)(?:^|\s)([^\s"]+?)\\\.venv\\Scripts\\hayatew?\.exe(?:\s|$)') { return $Matches[1] }
+    if ($CommandLine -match '(?i)"([^"]+?)[\\/]\.venv[\\/]Scripts[\\/]hayatew?\.exe"') { return (ConvertTo-PlainPath $Matches[1]) }
+    if ($CommandLine -match '(?i)(?:^|\s)([^\s"]+?)[\\/]\.venv[\\/]Scripts[\\/]hayatew?\.exe(?:\s|$)') { return (ConvertTo-PlainPath $Matches[1]) }
     return $null
 }
 
@@ -439,23 +492,51 @@ function Get-UvVersion {
     return $null
 }
 
-function Get-UvCandidate {
-    # Every uv.exe on PATH, then where uv's installer puts it.
-    $paths = @(Get-Command 'uv' -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
-    if ($env:UV_INSTALL_DIR) { $paths += (Join-Path $env:UV_INSTALL_DIR 'uv.exe') }
-    if ($env:XDG_BIN_HOME) { $paths += (Join-Path $env:XDG_BIN_HOME 'uv.exe') }
-    if ($env:XDG_DATA_HOME) { $paths += (Join-Path $env:XDG_DATA_HOME '..\bin\uv.exe') }
-    if ($env:USERPROFILE) {
-        $paths += (Join-Path $env:USERPROFILE '.local\bin\uv.exe')
-        $paths += (Join-Path $env:USERPROFILE '.cargo\bin\uv.exe')
+function Get-SavedPathFolder {
+    # The folders of the user's and the PC's PATH as saved in Windows. uv's installer adds its folder there,
+    # but this process still has the PATH it started with.
+    $folders = @()
+    foreach ($scope in @('User', 'Machine')) {
+        $value = $null
+        try { $value = [Environment]::GetEnvironmentVariable('Path', $scope) } catch { }
+        foreach ($part in ("$value" -split ';')) {
+            $part = $part.Trim().Trim('"')
+            if ($part) { $folders += [Environment]::ExpandEnvironmentVariables($part) }
+        }
     }
+    return $folders
+}
+
+function Get-UvCandidate {
+    # The uv.exe files that exist, from Get-UvPlace.
+    foreach ($path in @(Get-UvPlace)) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $path }
+    }
+}
+
+function Get-UvPlace {
+    # Where uv may be, once each: the folder uv's installer said it installed to, every uv.exe on PATH, the
+    # places the installer uses (its $HOME is HOMEDRIVE + HOMEPATH in Windows PowerShell, which may differ
+    # from USERPROFILE), and the PATH saved in Windows.
+    $paths = @()
+    if ($script:UvInstalledTo) { $paths += (Join-Candidate $script:UvInstalledTo 'uv.exe') }
+    $paths += @(Get-Command 'uv' -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
+    foreach ($dir in @($env:UV_INSTALL_DIR, $env:CARGO_DIST_FORCE_INSTALL_DIR, $env:XDG_BIN_HOME)) {
+        $paths += (Join-Candidate $dir 'uv.exe')
+    }
+    $paths += (Join-Candidate $env:XDG_DATA_HOME '..\bin\uv.exe')
+    foreach ($base in @($env:USERPROFILE, $HOME)) {
+        $paths += (Join-Candidate $base '.local\bin\uv.exe')
+        $paths += (Join-Candidate $base '.cargo\bin\uv.exe')
+    }
+    foreach ($dir in @(Get-SavedPathFolder)) { $paths += (Join-Candidate $dir 'uv.exe') }
     $seen = @{}
     foreach ($path in $paths) {
         if (-not $path) { continue }
         $key = (ConvertTo-PlainPath $path).ToLowerInvariant()
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
-        if (Test-Path -LiteralPath $path -PathType Leaf) { $path }
+        $path
     }
 }
 
@@ -494,7 +575,11 @@ function Install-PinnedUv {
         }
         $powershell = Join-Path $PSHOME 'powershell.exe'
         if (-not (Test-Path -LiteralPath $powershell)) { $powershell = 'powershell.exe' }
-        if (-not (Invoke-Logged $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file))) {
+        $installed = Invoke-Logged $powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file)
+        foreach ($line in $script:ToolLines) {
+            if ("$line" -match '^\s*installing to (.+?)\s*$') { $script:UvInstalledTo = $Matches[1] }
+        }
+        if (-not $installed) {
             $kind = Get-FailureKind $script:ToolLines
             if ($kind -eq 'other') { $kind = 'network' }  # the installer mostly downloads
             Stop-UvFailure $kind
@@ -671,6 +756,19 @@ function Get-FolderSizeKB {
     return 0
 }
 
+function Get-UninstallCommand {
+    # The entry's command: this folder's uninstall.bat. When the folder is gone (deleted without uninstalling,
+    # or moved), it removes just the entry instead, so that the Uninstall button still clears the list.
+    # cmd /c drops the first and the last quote and runs the rest as typed:
+    #   if exist "<bat>" ("<bat>") else (echo <message>& "<reg.exe>" delete "<this key>" /f >nul& pause)
+    param([string]$UninstallBat)
+    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $reg = Join-Path $env:SystemRoot 'System32\reg.exe'
+    $key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hayate'
+    $gone = 'ハヤテのフォルダーが見つからないため、「設定」→「アプリ」の登録だけを削除しました。'
+    return ('"{0}" /d /c "if exist "{1}" ("{1}") else (echo {2}& "{3}" delete "{4}" /f >nul& pause)"' -f $cmd, $UninstallBat, $gone, $reg, $key)
+}
+
 function Register-UninstallEntry {
     # Settings → Apps lists Hayate (per user, no administrator rights), and its Uninstall button runs
     # this folder's uninstall.bat. The newest install owns the entry.
@@ -684,14 +782,12 @@ function Register-UninstallEntry {
             Add-LogLine ('   ' + $_.Exception.Message)
         }
         $icon = if ($IconPath) { $IconPath } else { "$Launcher,0" }
-        $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
-        $uninstallBat = Join-Path $PSScriptRoot 'uninstall.bat'
         $strings = [ordered]@{
             DisplayName     = $DisplayName
             DisplayVersion  = $version
             InstallLocation = $RepoRoot
             DisplayIcon     = $icon
-            UninstallString = ('"{0}" /c ""{1}""' -f $cmd, $uninstallBat)
+            UninstallString = (Get-UninstallCommand (Join-Path $PSScriptRoot 'uninstall.bat'))
             InstallDate     = (Get-Date).ToString('yyyyMMdd')
         }
         $numbers = [ordered]@{
@@ -742,11 +838,17 @@ try {
     if ($os.Version.Build -lt 19041) {
         Write-Caution 'Windows 10 バージョン 2004 より古いため、一部の機能が制限されます。Windows Update をおすすめします。'
     }
-    if (Test-InsideZipTemp $RepoRoot (Get-TempFolder)) {
+    if (Test-OpenedFromArchive $RepoRoot) {
         Stop-Install -Title 'ZIP ファイルの中から直接開かれたため、インストールできません。' -Text $ExtractFirst
     }
     if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'pyproject.toml'))) {
         Stop-Install "ハヤテのファイルが見つかりません: $RepoRoot`n$ExtractFirst"
+    }
+    $temp = Find-TempFolder $RepoRoot (Get-TempFolder)
+    if ($temp) {
+        Stop-Install -Title '一時フォルダーの中にあるため、インストールできません。' -Text (
+            "このフォルダーは一時フォルダー（$temp）の中にあり、Windows が自動的に削除することがあります。`n" +
+            "このフォルダーを $(Get-SuggestedFolder) などに移動してから、移動したあとのフォルダーで scripts\install.bat を実行してください。")
     }
     Confirm-OutsideOneDrive
 
@@ -761,7 +863,10 @@ try {
         Install-PinnedUv
         $found = Find-Uv
         if (-not $found) {
-            Stop-Install ("uv をインストールできませんでした。`n" + $FailureText['network']) -ShowLog
+            # The installer itself succeeded (Install-PinnedUv stops otherwise): this is not a download problem.
+            Add-LogLine ('   uv を探した場所: ' + (@(Get-UvPlace) -join ', '))
+            Stop-Install ("uv のインストールは終わりましたが、uv が見つかりませんでした。`n" +
+                "この画面を閉じて、もう一度 install.bat を実行してください。それでも同じ表示になる場合は、PC を再起動してからお試しください。") -ShowLog
         }
     }
     $script:Uv = $found.Path
@@ -849,12 +954,23 @@ try {
     Write-Host 'フォルダーについて:'
     Write-Host '  ・このフォルダーを移動したり名前を変えたりすると、ショートカットから起動できなくなります。'
     Write-Host '    そのときは、移動したあとのフォルダーで scripts\install.bat をもう一度実行すると直ります。'
-    $oldFolders = @($script:OtherFolders | Where-Object { Test-Path -LiteralPath $_ })
+    # Earlier copies that still exist. One that holds this folder (the new ZIP extracted into the old folder)
+    # must not be deleted as a whole: this installation would go with it.
+    $earlier = @($script:OtherFolders | Where-Object { Test-HayateFolder $_ })
+    $holders = @(Get-HoldingHayateFolder $RepoRoot)
+    $oldFolders = @($earlier | Where-Object { -not (Test-PathUnder $RepoRoot $_) })
     if ($oldFolders.Count -gt 0) {
         Write-Host '  ・以前のハヤテのフォルダーは、もう使われていません。フォルダーごと削除してかまいません'
         Write-Host '    （設定と音声モデルは別の場所にあるので、そのまま引き継がれます）:'
         foreach ($folder in $oldFolders) { Write-Host "      $folder" }
-    } else {
+    }
+    foreach ($folder in $holders) {
+        Write-Host "  ・このフォルダーは、以前のハヤテのフォルダー（$folder）の中にあります。"
+        Write-Host '    以前のフォルダーを削除すると、今回入れたハヤテも消えてしまうため、フォルダーごとは削除しないでください。'
+        Write-Host "    片付ける場合は、このフォルダーを外（例: $(Get-SuggestedFolder)）に移動し、移動したあとのフォルダーで"
+        Write-Host '    scripts\install.bat をもう一度実行してから、以前のフォルダーを削除してください。'
+    }
+    if ($oldFolders.Count -eq 0 -and $holders.Count -eq 0) {
         Write-Host '  ・新しい版を別のフォルダーに入れて更新した場合、前のフォルダーはもう使われません。'
         Write-Host '    フォルダーごと削除してかまいません（設定と音声モデルは、そのまま引き継がれます）。'
     }
