@@ -256,7 +256,15 @@ _DIALOG_CLASSES = frozenset({"#32770", "puttyconfigbox"})
 #: The window classes (folded) of WPF ("HwndWrapper[App.exe;;…]") and Windows Forms ("WindowsForms10.Window.8.app…")
 #: programs: like a dialog box, they press the button whose access key a letter is when the focused control
 #: does not take the letter itself (WPF's AccessKeyManager, the mnemonics of Windows Forms).
-_LETTER_KEY_FRAMEWORKS = ("hwndwrapper[", "windowsforms10.")
+_WPF_CLASS = "hwndwrapper["
+_FORMS_CLASS = "windowsforms10."
+#: The focused controls that take a letter themselves, so that it presses no button: the system's lists, trees and
+#: grids, in a dialog box and in Windows Forms, which uses them (they want the characters: DLGC_WANTCHARS, and search
+#: their rows), and the DataGridView of Windows Forms (it wants them too, and opens the cell for the text), A1-2-1.
+_LETTER_TAKING_ROLES = frozenset({"list", "listitem", "tree", "treeitem", "table", "datagrid", "dataitem"})
+#: In WPF only a list does (its text search marks the letter handled): its tree has no text search, and the cell of a
+#: grid that cannot be edited leaves the letter to the access keys.
+_WPF_LETTER_TAKING_ROLES = frozenset({"list", "listitem"})
 
 # Boxes that run what is typed although their window is not a terminal: the Start menu's search,
 # the address bar of Explorer and of the file dialogs, and the integrated terminal of VS Code
@@ -1052,7 +1060,8 @@ def is_terminal(window: WindowInfo | None) -> bool:
     """Whether keys typed into this window run as commands: a console or terminal emulator,
     recognised by its window class or by its program name, or the Run dialog (and its twin in
     Task Manager). A dialog box of a terminal program (PuTTY's 設定, Tera Term's) is none: its
-    keys go to its controls, and a letter presses its buttons (A1-5)."""
+    keys go to its controls, and a letter presses its buttons (A1-5); what is typed into one of its
+    text fields is a command still (``is_command_box``)."""
     if window is None:
         return False
     app = window.app.casefold()
@@ -1061,9 +1070,15 @@ def is_terminal(window: WindowInfo | None) -> bool:
         return True
     if _is_file_dialog(window):
         return False
-    if app in _TERMINAL_APPS or any(fnmatch.fnmatchcase(app, pattern) for pattern in _TERMINAL_APP_PATTERNS):
+    if _is_terminal_program(window):
         return True
     return bool(_classes(window) & _TERMINAL_CLASSES)
+
+
+def _is_terminal_program(window: WindowInfo) -> bool:
+    """A window of a console or terminal emulator program, by its program name."""
+    app = window.app.casefold()
+    return app in _TERMINAL_APPS or any(fnmatch.fnmatchcase(app, pattern) for pattern in _TERMINAL_APP_PATTERNS)
 
 
 def _is_integrated_terminal(window: WindowInfo | None, element: ElementInfo | None) -> bool:
@@ -1077,13 +1092,17 @@ def is_command_box(window: WindowInfo | None, element: ElementInfo | None = None
     """Whether what is typed into ``element`` (the focused control of ``window``) runs as a
     command although the window is not a terminal: anything typed into the Start menu (its
     search runs programs and commands), the address bar of an Explorer window or a file dialog,
-    and the integrated terminal of Visual Studio Code and the editors built on it."""
+    the integrated terminal of Visual Studio Code and the editors built on it, and a text field of
+    a terminal program's dialog box (A1-5-1: Tera Term's ブロードキャストコマンド sends it to the
+    shell, ConEmu's "Create new console" starts it, PuTTY's リモートコマンド runs it on the server)."""
     if window is None:
         return False
     if window.app.casefold() in _SEARCH_APPS:
         return True
     if element is None:
         return False
+    if element.role.casefold() in _TEXT_ROLES and _is_file_dialog(window) and _is_terminal_program(window):
+        return True
     if element.role.casefold() in ("edit", "combobox") and (
         window.app.casefold() == "explorer.exe" or _classes(window) & _ADDRESS_BAR_WINDOWS
     ):
@@ -1110,9 +1129,26 @@ def is_access_key_press(combo: KeyCombo, element: ElementInfo | None = None) -> 
     return "alt" in mods or element is None or element.role.casefold() not in _TEXT_ROLES
 
 
+def access_key_targets(
+    combo: KeyCombo, controls: Sequence[ElementInfo], element: ElementInfo | None = None,
+    paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+) -> list[ElementInfo]:
+    """The controls of ``controls`` (``backend.access_key_controls()``) that the access key press ``combo``
+    presses: the enabled ones whose access key is its letter or digit (``_access_key``). A letter alone presses
+    no entry of a menu bar unless a menu is open (``_in_menu``; ``element`` and ``paste_into`` as for
+    ``check_key``): a window's menu bar takes its access keys only with Alt, or once Alt or F10 opened it, and so
+    do the menus of WPF and the menu strips of Windows Forms (A1-2-1)."""
+    letter = combo.key.casefold()
+    alone = "alt" not in combo.modifiers and not _in_menu(element, paste_into)
+    return [
+        control for control in controls
+        if control.enabled and _access_key(control) == letter and not (alone and control.role.casefold() in _MENU_ROLES)
+    ]
+
+
 def access_keys_matter(
     combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None = None,
-    paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+    paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None, *, typed: bool = False,
 ) -> bool:
     """Whether ``check_key`` needs the controls an access key can press for this key (the executor
     then passes ``backend.access_key_controls()``, a search that can take a while): an access key
@@ -1120,9 +1156,9 @@ def access_keys_matter(
     (``_in_menu``: it chooses an entry), Alt and a letter or digit outside a terminal (there it goes to
     the shell, or opens a terminal's menu bar: ``opens_menu``) and in a dialog box of a terminal program
     (Tera Term's: its buttons take it), and a letter or digit alone where a dialog's buttons take it
-    (``_buttons_take_letters``). In VS Code's quick input opened from its terminal
-    (``in_terminal_palette``) only Alt and a letter: a letter alone filters its list.
-    ``paste_into``: as for ``check_key``."""
+    (``_buttons_take_letters``; ``typed``: a letter of text typed into the focused control, A1-2-1). In VS
+    Code's quick input opened from its terminal (``in_terminal_palette``) only Alt and a letter: a letter
+    alone filters its list. ``paste_into``: as for ``check_key``."""
     if not is_access_key_press(combo, element):
         return False
     alt = "alt" in combo.modifiers
@@ -1132,23 +1168,32 @@ def access_keys_matter(
         return True
     if alt:
         return _is_file_dialog(window) or not (is_terminal(window) or _is_integrated_terminal(window, element))
-    return _buttons_take_letters(window, element)
+    return _buttons_take_letters(window, element, typed=typed)
 
 
-def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None) -> bool:
+def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None, *, typed: bool = False) -> bool:
     """Whether a letter pressed alone may press a button through its access key: in a dialog box, in a
-    window of WPF or Windows Forms (``_LETTER_KEY_FRAMEWORKS``: they take a letter the focused control does
-    not use as an access key, from a list, a tab or a slider too: A1-2), or with the focus on a button,
-    check box or radio button of a program (a web page takes no access key without Alt). A letter typed
-    into a text field never gets here (``is_access_key_press``), nor one typed into a password field (the
-    password rule asks first). Elsewhere a letter alone presses no control but in an open menu, whether
-    the controls it could press are known or not."""
+    window of WPF or Windows Forms (``_WPF_CLASS``, ``_FORMS_CLASS``: they take a letter the focused control
+    does not use as an access key, from a tab, a grid's cell that cannot be edited or a slider too: A1-2), or
+    with the focus on a button, check box or radio button of a program (a web page takes no access key without
+    Alt). Not where the focused control takes the letter itself: a list, a tree or a grid of the system's, in a
+    dialog box and in Windows Forms (``_LETTER_TAKING_ROLES``), a list in WPF (``_WPF_LETTER_TAKING_ROLES``),
+    A1-2-1. ``typed``: a letter of text typed into the focused control, which counts in a window of WPF or
+    Windows Forms only with the focus on a button, as elsewhere: text is typed into a grid's cell (it opens its
+    box for the text), not pressed (A1-2-1). A letter typed into a text field never gets here
+    (``is_access_key_press``), nor one typed into a password field (the password rule asks first). Elsewhere a
+    letter alone presses no control but in an open menu, whether the controls it could press are known or not."""
+    role = "" if element is None else element.role.casefold()
     if _is_file_dialog(window):
-        return True
-    if window is not None and any(part.startswith(_LETTER_KEY_FRAMEWORKS) for part in _classes(window)):
-        return True
+        return role not in _LETTER_TAKING_ROLES
+    if not typed and window is not None:
+        classes = _classes(window)
+        if any(part.startswith(_WPF_CLASS) for part in classes):
+            return role not in _WPF_LETTER_TAKING_ROLES
+        if any(part.startswith(_FORMS_CLASS) for part in classes):
+            return role not in _LETTER_TAKING_ROLES
     browser = window is not None and window.app.casefold().removesuffix(".exe") in _BROWSER_APPS
-    return element is not None and element.role.casefold() in _BUTTON_ROLES and not browser
+    return role in _BUTTON_ROLES and not browser
 
 
 def is_double_click(previous: tuple[float, int, int] | None, now: float, x: int, y: int, limits: tuple[float, int, int]) -> bool:
@@ -1513,7 +1558,9 @@ class Policy:
         if controls is None:
             return self._unknown_key_verdict(combo, window, element) or ALLOW
         if controls and ("alt" in mods or _buttons_take_letters(window, element)):  # as ``_unknown_key_verdict``
-            return self._access_key_verdict(combo, window, controls, clipboard=clipboard, paste_into=paste_into)
+            return self._access_key_verdict(
+                combo, window, element, controls, clipboard=clipboard, paste_into=paste_into
+            )
         return ALLOW
 
     def check_keyboard(
@@ -2017,17 +2064,16 @@ class Policy:
         return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, detail, batch_may_cover=coverable)
 
     def _access_key_verdict(
-        self, combo: KeyCombo, window: WindowInfo | None, controls: Sequence[ElementInfo], *,
+        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None,
+        controls: Sequence[ElementInfo], *,
         clipboard: str | None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
     ) -> Verdict:
-        """A letter or Alt+letter presses the control whose access key it is: the same test as
-        a click on that control."""
-        letter = combo.key.casefold()
-        for control in controls:
-            if control.enabled and _access_key(control) == letter:
-                verdict = self._press_verdict(control, window, clipboard=clipboard, paste_into=paste_into)
-                if not verdict.allowed:
-                    return verdict
+        """A letter or Alt+letter presses the control whose access key it is (``access_key_targets``: no
+        entry of a menu bar for a letter alone): the same test as a click on that control."""
+        for control in access_key_targets(combo, controls, element, paste_into):
+            verdict = self._press_verdict(control, window, clipboard=clipboard, paste_into=paste_into)
+            if not verdict.allowed:
+                return verdict
         return ALLOW
 
     def _program_shown(self, element: ElementInfo, item: str) -> str:

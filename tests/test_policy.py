@@ -144,6 +144,7 @@ from hayate.safety.policy import (  # noqa: E402
     FOR_MODEL_PROTECTED,
     PREVIEW_LIMIT,
     PROTECTED_POINT,
+    access_key_targets,
     access_keys_matter,
     is_access_key_press,
     is_command_box,
@@ -316,6 +317,26 @@ def test_a_dialog_box_of_a_terminal_program_is_no_terminal():
             S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
         ), app
     assert is_terminal(term("putty.exe", "192.168.0.10 - PuTTY", "PuTTY"))
+
+
+def test_a_text_field_of_a_terminal_programs_dialog_box_takes_commands():
+    """A1-5-1: what is typed into a text field of a terminal program's dialog box may run: Tera Term's
+    ブロードキャストコマンド sends it to the shell, ConEmu's "Create new console" starts it, PuTTY's リモートコマンド
+    runs it on the server. It is asked about as input into a terminal; the dialog's buttons are not terminals."""
+    p = Policy()
+    for app, title, class_name, field in (
+        ("ttermpro.exe", "ブロードキャストコマンド", "#32770", ElementInfo(name="", role="ComboBox")),
+        ("ttermpro.exe", "Broadcast command", "#32770", ElementInfo(name="", role="Edit")),
+        ("ConEmu64.exe", "ConEmu - Create new console", "#32770", ElementInfo(name="", role="Edit")),
+        ("putty.exe", "PuTTY 設定", "PuTTYConfigBox", ElementInfo(name="リモートコマンド(R):", role="Edit")),
+    ):
+        dialog = term(app, title, class_name)
+        assert not is_terminal(dialog) and takes_commands(dialog, field), title
+        assert not takes_commands(dialog, button("送信(S)")), title
+        assert p.check_type("rm -rf ~/projects", dialog, field).kind == "confirm", title
+        assert p.check_key(key("enter"), dialog, field).kind == "confirm", title
+    # a dialog of another program is no command box
+    assert not takes_commands(term("notepad.exe", "検索", "#32770"), ElementInfo(name="検索する文字列(N):", role="Edit"))
 
 
 def test_paste_combos():
@@ -2226,26 +2247,90 @@ def test_a_letter_alone_presses_no_control_where_buttons_do_not_take_it():
     assert menu.title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
 
 
-def test_a_letter_alone_in_a_wpf_or_windows_forms_window_is_checked_from_a_list_a_tab_or_a_slider():
+def test_a_letter_alone_in_a_wpf_or_windows_forms_window_is_checked_from_a_tab_a_grid_or_a_slider():
     """A1-2: WPF and Windows Forms press the button whose access key a letter is when the focused control does not
-    take the letter, so there a letter alone is checked as in a dialog box, whatever control has the focus (but a
-    text field, where it is typed)."""
+    take the letter, so there a letter key alone is checked as in a dialog box from a tab, a grid's cell (one that
+    cannot be edited passes it on in WPF), WPF's tree (it has no text search) or a slider. A list takes it (A1-2-1:
+    WPF's text search, the system's lists), so do the trees and grids of Windows Forms (the system's, and its
+    DataGridView), and so does a text field, where it is typed."""
     p = Policy()
     delete = button("削除(D)")
     wpf = WindowInfo(4, "経費精算", "Expense.exe", Rect(0, 0, 800, 600), class_name="HwndWrapper[Expense.exe;;4f1b6c]")
     forms = WindowInfo(5, "顧客管理", "Crm.exe", Rect(0, 0, 800, 600), class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1")
-    for window in (wpf, forms):
-        for focus in (item("2024-12 交通費"), item("経費", role="TreeItem"), item("明細", role="TabItem"),
-                      ElementInfo(name="音量", role="Slider"), None):
+    passes = [item("明細", role="TabItem"), ElementInfo(name="音量", role="Slider"), ElementInfo(name="金額 行 1", role="Custom"), None]
+    takes = [item("2024-12 交通費"), ElementInfo(name="経費の一覧", role="List"), ElementInfo(name="件名", role="Edit")]
+    grid = [item("経費", role="TreeItem"), ElementInfo(name="経費", role="Tree"), ElementInfo(name="金額 行 1", role="DataItem"),
+            ElementInfo(name="明細", role="Table")]
+    for window, letter_passes, letter_taken in ((wpf, passes + grid, takes), (forms, passes, takes + grid)):
+        for focus in letter_passes:
             assert access_keys_matter(key("d"), window, focus), (window.title, focus)
             verdict = p.check_key(key("d"), window, focus, controls=[delete, button("登録(R)")])
             assert verdict.title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)"), (window.title, focus)
             assert p.check_key(key("r"), window, focus, controls=[delete, button("登録(R)")]).allowed
             assert p.check_key(key("d"), window, focus, controls=None).title == S.CONFIRM_KEY_UNKNOWN.format(key="D")
-        assert not access_keys_matter(key("d"), window, ElementInfo(name="件名", role="Edit"))
+        for focus in letter_taken:
+            assert not access_keys_matter(key("d"), window, focus), (window.title, focus)
+            assert p.check_key(key("d"), window, focus, controls=[delete]).allowed, (window.title, focus)
+            assert p.check_key(key("d"), window, focus, controls=None).allowed, (window.title, focus)
+            assert p.check_key(key("alt+d"), window, focus, controls=[delete]).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
     # other programs keep the rule: a list takes the letter
     assert not access_keys_matter(key("d"), explorer(), item("report.docx"))
     assert not access_keys_matter(key("d"), win(), item("report.docx"))
+
+
+def test_a_letter_in_a_dialog_boxs_list_tree_or_grid_presses_no_button():
+    """A1-2-1: the lists, trees and grids of a dialog box take the letters typed into them (they search their rows),
+    so neither a letter key nor typed text there presses one of its buttons: 'report' typed into the file list of 開く
+    is no press of 開く(O). With the focus on a button, or on nothing that takes the letter, a letter presses one."""
+    p = Policy()
+    delete = button("削除(D)")
+    for dialog in (term("notepad.exe", "開く", "#32770"), term("putty.exe", "PuTTY 設定", "PuTTYConfigBox")):
+        for focus in (item("a.txt"), ElementInfo(name="項目ビュー", role="List"), item("セッション", role="TreeItem"),
+                      ElementInfo(name="カテゴリ", role="Tree"), item("a.txt", role="DataItem"), ElementInfo(name="一覧", role="Table")):
+            for typed in (False, True):
+                assert not access_keys_matter(key("d"), dialog, focus, typed=typed), (dialog.title, focus, typed)
+            assert p.check_key(key("d"), dialog, focus, controls=[delete]).allowed, (dialog.title, focus)
+            assert p.check_key(key("d"), dialog, focus, controls=None).allowed, (dialog.title, focus)
+            assert p.check_key(key("alt+d"), dialog, focus, controls=[delete]).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+        for focus in (button("開く(O)"), button("読込(L)"), ElementInfo(name="", role="Pane"), item("接続", role="TabItem"), None):
+            for typed in (False, True):
+                assert access_keys_matter(key("d"), dialog, focus, typed=typed), (dialog.title, focus, typed)
+            assert p.check_key(key("d"), dialog, focus, controls=[delete]).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+
+
+def test_a_letter_alone_presses_no_entry_of_a_menu_bar():
+    """A1-2-1: a window's menu bar takes its access keys only with Alt, or once Alt or F10 opened it (and so do the
+    menus of WPF and the menu strips of Windows Forms): a letter alone where buttons take letters presses none of its
+    entries, so they are neither asked about nor taken for what the letter presses. In an open menu it chooses one."""
+    p = Policy()
+    forms = WindowInfo(5, "顧客管理", "Crm.exe", Rect(0, 0, 800, 600), class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1")
+    bar = [button("ファイル(F)", role="MenuItem", access_key="Alt+F"), button("削除(D)", role="MenuItem", access_key="Alt+D")]
+    controls = [*bar, button("登録(R)")]
+    for window, focus in ((forms, button("登録(R)")), (SAVE_PROMPT, None), (win(), button("キャンセル"))):
+        assert p.check_key(key("d"), window, focus, controls=controls).allowed, window.title
+        assert p.check_key(key("alt+d"), window, focus, controls=controls).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+        assert access_key_targets(key("f"), controls, focus) == [] and access_key_targets(key("alt+f"), controls, focus) == bar[:1]
+        assert access_key_targets(key("r"), controls, focus) == controls[2:]
+    # in an open menu (the focus on its entry, or a menu the executor follows) the letter chooses the entry
+    entry = button("ファイル(F)", role="MenuItem")
+    assert p.check_key(key("d"), forms, entry, controls=controls).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+    assert access_key_targets(key("f"), controls, entry) == bar[:1]
+    assert access_key_targets(key("f"), controls, None, (forms, None)) == bar[:1]
+
+
+def test_a_letter_of_text_typed_in_a_wpf_or_windows_forms_window_is_checked_only_with_a_button_focused():
+    """A1-2-1: text typed into a grid's cell goes into the box the cell opens for it, and text typed into a list
+    searches its rows: their letters press no button, so they are not checked as access keys (nor asked about as
+    keys the controls of which cannot be read). With a button focused they are, as in any program."""
+    wpf = WindowInfo(4, "経費精算", "Expense.exe", Rect(0, 0, 800, 600), class_name="HwndWrapper[Expense.exe;;4f1b6c]")
+    forms = WindowInfo(5, "顧客管理", "Crm.exe", Rect(0, 0, 800, 600), class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1")
+    for window in (wpf, forms):
+        for focus in (ElementInfo(name="金額 行 1", role="Custom"), ElementInfo(name="金額 行 1", role="DataItem"),
+                      item("経費", role="TreeItem"), item("2024-12 交通費"), item("明細", role="TabItem"), None):
+            assert not access_keys_matter(key("d"), window, focus, typed=True), (window.title, focus)
+        assert access_keys_matter(key("d"), window, button("登録(R)"), typed=True), window.title
+    # a dialog box takes a typed letter as its buttons' access key, as before (but in its list: see the test above)
+    assert access_keys_matter(key("d"), term("notepad.exe", "メモ帳", "#32770"), None, typed=True)
 
 
 # ---- the helpers part 2 uses --------------------------------------------------------------------------

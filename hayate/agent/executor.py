@@ -54,8 +54,8 @@ from ..desktop.keys import KeyCombo, parse_combo
 from ..events import Emit, Notice, PointerFeedback, StepFinished, StepStarted
 from ..safety.guard import RunGuard, RunStopped, StopReason
 from ..safety.policy import (
-    ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _access_key, _code_focus_unknown,
-    _focus_unknown, _is_paste_item, _palette_in_window, access_keys_matter, in_terminal_palette, is_access_key_press,
+    ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _code_focus_unknown, _focus_unknown,
+    _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette, is_access_key_press,
     is_double_click, is_paste_combo, opens_menu, takes_commands,
 )
 from .actions import CLICKS, PASSIVE_ACTIONS, Action, ActionError, parse_actions
@@ -140,6 +140,8 @@ SPACE = KeyCombo((), "space")
 _MENU_KEY = KeyCombo((), "menu")  # stands for a context menu opened with a right click
 MENU_ROLES = frozenset({"menuitem", "menu", "menubar"})
 TEXT_ROLES = frozenset({"edit", "document", "combobox"})
+#: the focused controls that a typed space presses, as the Space key does (``_check_letters``)
+SPACE_PRESS_ROLES = frozenset({"button", "splitbutton", "checkbox", "radiobutton"})
 #: the class of the classic pop-up menus of Windows, and of its dialog boxes (which are no menus)
 MENU_CLASS = "#32768"
 DIALOG_CLASS = "#32770"
@@ -269,7 +271,9 @@ class _Menu:
     pop-ups, ``popups`` the ones seen since. ``depth``: the levels open as far as the keys tell (Esc
     closes one; a key that may choose an entry may open a submenu, so it counts one more). ``ran``:
     VS Code's quick input opened from its terminal (``in_terminal_palette``) took an Enter, which ran
-    its highlighted entry; ``ran_on``: the control that had the focus then (see ``_palette_left``)."""
+    its highlighted entry; ``ran_on``: the control that had the focus then (see ``_palette_left``).
+    ``left``: its pop-ups (handle: place) as the last request ended, while it is carried into the
+    next one (``_menu_left_open``, ``_menu_carried``)."""
 
     target: tuple[WindowInfo | None, ElementInfo | None]
     opener: KeyCombo | None
@@ -280,6 +284,7 @@ class _Menu:
     depth: int = 1
     ran: bool = False
     ran_on: ElementInfo | None = None
+    left: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -337,6 +342,15 @@ def _same_control(a: ElementInfo | None, b: ElementInfo | None) -> bool:
     if a is None or b is None:
         return a is None and b is None
     return a.name == b.name and _role_name(a) == _role_name(b)
+
+
+def _typed_on(before: ElementInfo | None, after: ElementInfo | None) -> bool:
+    """After a character that may press a control was typed into ``before`` (the focused control then), whether the
+    rest may go to ``after`` (the focused control now): the same control, or a focus that cannot be read. Anything
+    else is a press that moved the focus (EXA-1, EXA1-4): the rest would go to a control nothing was checked for.
+    Typing that moves the focus by itself (a list's type-ahead, the box a grid's cell opens for the text) is never
+    checked as presses (``access_keys_matter``: those controls take the letters, A1-2-1)."""
+    return before is None or after is None or _same_control(before, after)
 
 
 def _in_text_field(element: ElementInfo | None) -> bool:
@@ -647,6 +661,7 @@ class ActionExecutor:
         self._esc_refused: Exception | None = None  # the model's Esc refused with a button down (``_key_down``)
         self._press_letters: frozenset[str] = frozenset()  # of the text about to be typed (``_check_letters``)
         self._press_known = True
+        self._press_done: dict[str, frozenset[str]] = {}
         self._blocked_policy: Policy | None = None  # the policy _blocked_seen was filled with
         self._blocked_seen: dict[tuple[str, str], bool] = {}
         self._clicking = False  # between the presses of a double or triple click
@@ -697,7 +712,7 @@ class ActionExecutor:
         self._task_id = task_id
         self._step_id = 0
         self._retry_point = None
-        if self._menu is not None and not self._menu.popups:
+        if self._menu is not None and not self._menu.left:
             self._menu = None  # only one whose pop-up was on the screen as the last request ended (``end_task``)
         self._clipboard_approved.clear()  # one question per request for the same clipboard text
         self._agent_sequence = self._agent_digest = None
@@ -924,6 +939,8 @@ class ActionExecutor:
         self._copied_in_batch = False
         obs = self._obs
         self._keys_windows = {_handle(obs.foreground) if obs is not None else None}
+        if self._menu is not None and self._menu.left and not self._menu_carried(self._menu):
+            self._menu = None
         if self._menu is not None:
             try:
                 still = self._menu_still_open(self._menu, self._foreground())
@@ -938,21 +955,58 @@ class ActionExecutor:
     def _menu_left_open(self) -> _Menu | None:
         """As a request ends: the menu followed, kept for the next request while one of its pop-ups is on the
         screen (A1-3: the model left it open, and the next request, asked by voice without the panel taking the
-        keyboard, may choose in it with a letter); None otherwise. Never raises."""
+        keyboard, may choose in it with a letter), with where its pop-ups are (``left``, for ``_menu_carried``);
+        None otherwise. Never raises."""
         menu = self._menu
-        if menu is None:
+        if menu is None or menu.before is None:
             return None
         try:
-            return menu if self._menu_evidence(menu) is True else None
+            listed = self._all_windows()
+            left = {w.handle: w.rect for w in listed or () if self._is_popup(w, menu)}
         except Exception:
             log.debug("could not look for the menu's pop-ups", exc_info=True)
             return None
+        if not left:
+            return None
+        menu.popups |= set(left)
+        menu.left = left
+        return menu
+
+    def _menu_carried(self, menu: _Menu) -> bool:
+        """At the first batch of a request: whether the menu the last request left open (``_menu_left_open``) is
+        still the one on the screen: each of its pop-ups still there and where it was, and the focus on its
+        target, on a menu's entry, or not known. Else the user may have closed it and opened another since (shown
+        by the same classic menu window, or by a new pop-up of the same program, which would count as its own):
+        the one open now is picked up instead, for the control it was opened on (A13-1, VX-1). A submenu opened
+        since counts as a level (A13-2). Never raises."""
+        left, menu.left = menu.left, {}
+        try:
+            listed = self._all_windows()
+            if listed is None:
+                return False
+            now = {w.handle: w.rect for w in listed if not w.minimized}
+            if any(now.get(handle) != rect for handle, rect in left.items()):
+                return False
+            focus = self._focused()
+            target = menu.target[1]
+            if focus is not None and _role_name(focus) not in MENU_ROLES and not (
+                target is not None and _same_control(focus, target)
+            ):
+                return False
+            menus = sum(1 for w in listed if w.class_name == MENU_CLASS and not w.minimized)
+            menu.depth = max(menu.depth, min(menus, MENU_DEPTH_LIMIT))
+            return True
+        except Exception:
+            log.debug("could not look at the menu left open", exc_info=True)
+            return False
 
     def _pick_up_open_menu(self) -> None:
         """A classic pop-up menu ("#32768") on the screen as a batch starts with no menu followed (opened by a
-        press on a drop-down button, by the user, or left open by an earlier request): followed from here on, for
-        the window in front and its focus, so that a letter is checked as the entry it chooses there (A1-3).
-        Menus that are no such window are not known here. Never raises."""
+        press on a drop-down button, by the user, or by an earlier request that could not carry it over:
+        ``_menu_carried``): followed from here on, for the window in front and its focus, so that a letter is
+        checked as the entry it chooses there (A1-3). A focus on an entry of the menu tells nothing of the control
+        it was opened on (A13-3), and each pop-up open is a level that Esc closes (A13-2). Menus that are no such
+        window are not known here. Never raises."""
         try:
             listed = self._all_windows()
             menus = {w.handle for w in listed or () if w.class_name == MENU_CLASS and not w.minimized}
@@ -961,10 +1015,13 @@ class ActionExecutor:
             assert listed is not None
             front = self._foreground()
             focus = self._focused()
+            if _role_name(focus) in MENU_ROLES:
+                focus = None
             before = frozenset(w.handle for w in listed if w.handle not in menus)
             self._start_menu((front, focus), None, _handle(front), before, focus)
             assert self._menu is not None
             self._menu.popups |= menus
+            self._menu.depth = min(len(menus), MENU_DEPTH_LIMIT)
         except Exception:
             log.debug("could not look for a menu on the screen", exc_info=True)
 
@@ -989,7 +1046,7 @@ class ActionExecutor:
         self._cached_point = None
         self._release = None
         self._actions = []
-        self._press_letters, self._press_known = frozenset(), True
+        self._press_letters, self._press_known, self._press_done = frozenset(), True, {}
 
     def _before_action(self, action: Action) -> None:
         """S15: a copy key's effect on the clipboard is looked at before the next action (unless
@@ -1294,8 +1351,7 @@ class ActionExecutor:
                 elif access_keys_matter(combo, front, focus, menu):
                     if controls is None:
                         controls = self._access_controls() or []
-                    letter = combo.key.casefold()
-                    matched = [c for c in controls if c.enabled and _access_key(c) == letter]
+                    matched = access_key_targets(combo, controls, focus, menu)
                     if matched:
                         pressed = True
                         detail = S.CARD_ON.format(what=what, name="、".join(_card_name(c.name) for c in matched))
@@ -2330,6 +2386,8 @@ class ActionExecutor:
                     if asked and enter and _code_focus_unknown(window, focus):  # its question showed the Enter too
                         self._run = _Run((number, k + 1), (number, len(pieces)), handle, False, False, loose=True)
             moves = piece.kind in ("tab", "paste", "enter") or (
+                piece.kind == "text" and run is None and bool(self._press_letters)  # a character may press a control
+            ) or (
                 piece.combo is not None and (
                     piece.combo.key in ("tab", "enter", "space")
                     or access_keys_matter(piece.combo, window, focus, self._menu_target)
@@ -2483,8 +2541,8 @@ class ActionExecutor:
         checked with them, and with the action's final line break when ``enter`` says that one follows it
         (the caller lets that question cover it). The letters and digits of typed text may press a button
         through its access key where a letter alone does (``access_keys_matter``: a dialog box, a focused
-        button; Windows types them as the characters a key gives): each is checked as that key first
-        (R3-TYPE-AKEY)."""
+        button; Windows types them as the characters a key gives), and a space presses a focused button:
+        each is checked as that key first (R3-TYPE-AKEY, ``_check_letters``)."""
         if piece.kind == "tab":
             return False
         if piece.kind in ("text", "paste"):
@@ -2507,37 +2565,72 @@ class ActionExecutor:
             return True
         return False
 
-    def _check_letters(self, text: str, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
-        """R3-TYPE-AKEY: each letter or digit of ``text`` (once) that may press a control through its access
-        key here is checked as that key, the controls searched for once. Where they cannot be read every
-        letter asks the same question: the first one asks it, saying that the others may press a button too.
-        True when the user was asked (and said yes).
-        Sets ``_press_letters``, the letters of ``text`` that may press a control (those of a control found,
-        or all of those checked when the controls cannot be read), and ``_press_known``, whether they could:
-        ``_send`` types up to each of them and looks again before the rest (EXA-1)."""
-        self._press_letters, self._press_known = frozenset(), True
-        combos = [
-            KeyCombo((), ch) for ch in dict.fromkeys(text.casefold())
-            if ch.isascii() and ch.isalnum() and access_keys_matter(KeyCombo((), ch), window, focus, self._menu_target)
+    def _check_letters(
+        self, text: str, window: WindowInfo | None, focus: ElementInfo | None,
+        done: dict[str, frozenset[str]] | None = None, whole: str | None = None,
+    ) -> bool:
+        """R3-TYPE-AKEY: the characters of ``text`` that may press a control are checked as the keys they are
+        typed with, each once, in the order they come: a letter or digit that may press one through its access
+        key here (``access_keys_matter``), and a space, which presses a focused button, check box or radio button
+        as Space does (``SPACE_PRESS_ROLES``). The controls are searched for once. Where they can be read, the
+        characters are checked up to the first one that presses something: ``_send`` types up to it and checks
+        the rest then, against the window and the focus as they are then (EXA-1). ``done``: the characters
+        already checked in the same text (``_type_pressing``), with the names of what they pressed then; one is
+        neither checked again nor typed apart while it presses the same (EXA1-2, EXA1-3). Where the controls
+        cannot be read every letter asks the same question: the first one asks it, saying that the others may
+        press a button too (it shows ``whole``, the action's text, else ``text``). True when the user was asked
+        (and said yes).
+        Sets ``_press_letters``, the characters ``_send`` types up to and looks again after (the first that
+        presses something new, or, when the controls cannot be read, all of those checked), ``_press_known``,
+        whether they could be read, and ``_press_done``, ``done`` with the characters checked here."""
+        done = {} if done is None else done
+        self._press_letters, self._press_known, self._press_done = frozenset(), True, done
+        space = " " in text and _role_name(focus) in SPACE_PRESS_ROLES
+        chars = [
+            ch for ch in dict.fromkeys(text.casefold())
+            if (ch == " " and space) or (
+                ch.isascii() and ch.isalnum()
+                and access_keys_matter(KeyCombo((), ch), window, focus, self._menu_target, typed=True)
+            )
         ]
-        if not combos:
+        if not chars:
             return False
-        controls = self._access_controls()
+        controls = self._access_controls() if any(ch != " " for ch in chars) else []
         if controls is None:
-            self._press_letters, self._press_known = frozenset(c.key for c in combos), False
+            check = [ch for ch in chars if done.get(ch) != frozenset()]  # what each presses cannot be told
+            self._press_letters, self._press_known = frozenset(check), False
+            done.update(dict.fromkeys(check, frozenset()))
         else:
-            keys = {_access_key(control) for control in controls if control.enabled}
-            self._press_letters = frozenset(c.key for c in combos if c.key in keys)
-        asked = False
-        for combo in combos:
-            verdict, names, clip = self._key_check(combo, window, focus, searched=(controls,))
-            if controls is None and len(combos) > 1 and verdict.kind == "confirm":
-                verdict = replace(verdict, detail=f"{verdict.detail}\n{S.TYPE_KEYS_UNKNOWN_NOTE.format(text=_card_text(text))}")
+            pressed: dict[str, frozenset[str]] = {}
+            for ch in chars:
+                targets = access_key_targets(KeyCombo((), ch), controls, focus, self._menu_target) if ch != " " else []
+                if targets:
+                    pressed[ch] = frozenset(name for control in targets for name in (_names(control) or {"?"}))
+            if space:
+                assert focus is not None
+                pressed[" "] = frozenset({f"{_role_name(focus)}:{_flat(focus.name)}"})
+            cut = next((n for n, ch in enumerate(chars) if ch in pressed and done.get(ch) != pressed[ch]), None)
+            upto = chars if cut is None else chars[: cut + 1]
+            check = [ch for ch in upto if ch not in pressed or done.get(ch) != pressed[ch]]
+            if cut is not None:
+                self._press_letters = frozenset({chars[cut]})
+                done[chars[cut]] = pressed[chars[cut]]
+        letters = sum(1 for ch in check if ch != " ")
+        asked = unknown_asked = False
+        for ch in check:
+            if ch == " ":
+                verdict, names, clip = self._key_check(SPACE, window, focus)
+            elif unknown_asked:
+                continue
+            else:
+                verdict, names, clip = self._key_check(KeyCombo((), ch), window, focus, searched=(controls,))
+                if controls is None and letters > 1 and verdict.kind == "confirm":
+                    note = S.TYPE_KEYS_UNKNOWN_NOTE.format(text=_card_text(whole or text))
+                    verdict = replace(verdict, detail=f"{verdict.detail}\n{note}")
             if self._enforce(verdict, covered_by_batch=self._on_card(names)):
                 self._recheck_keys(window, focus, clip)
                 asked = True
-                if controls is None:
-                    break
+                unknown_asked = unknown_asked or (controls is None and ch != " ")
         return asked
 
     def _card_shows_message(self, verdict: Verdict, focus: ElementInfo | None) -> bool:
@@ -2601,8 +2694,7 @@ class ActionExecutor:
         if combo.key in ("enter", "space"):
             names = _names(focus)
         elif controls:
-            letter = combo.key.casefold()
-            names = frozenset(name for c in controls if c.enabled and _access_key(c) == letter for name in _names(c))
+            names = frozenset(name for c in access_key_targets(combo, controls, focus, self._menu_target) for name in _names(c))
         else:
             names = frozenset()
         return verdict, names, clip
@@ -2616,13 +2708,12 @@ class ActionExecutor:
         question. Not into a password field."""
         menu = self._menu_target
         asks = True
-        letter = combo.key.casefold()
         if is_paste_combo(combo, window):
             into = (window, focus)
         elif combo.key in ("enter", "space") and _is_paste_item(focus):
             into = menu or (window, None)
         elif controls and is_access_key_press(combo, focus) and any(
-            c.enabled and _access_key(c) == letter and _is_paste_item(c) for c in controls
+            _is_paste_item(c) for c in access_key_targets(combo, controls, focus, menu)
         ):
             into = menu or (window, None)
         elif menu is not None and verdict.kind == "confirm" and S.CLIPBOARD_PLACEHOLDER in verdict.detail:
@@ -2653,10 +2744,10 @@ class ActionExecutor:
 
     def _send(self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None, run: _Run | None) -> None:
         if piece.kind == "text":
-            letters, known = self._press_letters, self._press_known  # from ``_check_piece`` for this piece
-            self._press_letters, self._press_known = frozenset(), True
+            letters, known, done = self._press_letters, self._press_known, self._press_done  # from ``_check_piece``
+            self._press_letters, self._press_known, self._press_done = frozenset(), True, {}
             if run is None and letters:
-                self._type_pressing(piece.text, window, focus, letters, known)
+                self._type_pressing(piece.text, window, focus, letters, known, done)
             else:
                 self._type_chunks(piece.text, window, run)
         elif piece.kind == "tab":
@@ -2701,13 +2792,18 @@ class ActionExecutor:
 
     def _type_pressing(
         self, text: str, window: WindowInfo | None, focus: ElementInfo | None, letters: frozenset[str], known: bool,
+        done: dict[str, frozenset[str]],
     ) -> None:
-        """EXA-1: ``text`` where some of its letters may press a control through its access key (``letters``,
-        from ``_check_letters``): it is typed up to and including each of them, and then the same window and
-        focused control must still be there for the rest, which is not typed when either changed (the letter
-        pressed a button: a dialog closed, the focus moved; the questions were about the window as it was).
-        Where the controls could be read (``known``), the rest is checked again first, against the controls
-        as they are then: a press can show others."""
+        """EXA-1: ``text`` where some of its characters may press a control (``letters``, from
+        ``_check_letters``; ``done``: those checked so far): it is typed up to and including the first of
+        them, and the rest only into the same window (a press may have closed a dialog; the questions were
+        about the window as it was) and the same focused control (``_typed_on``: a press may have moved the
+        focus to another control; one that could not be read for a moment is compared with the last one read).
+        Where the controls could be read (``known``), the rest
+        is checked first as ``_check_letters`` checks text, against the controls and the focused control as
+        they are then (a press can show other controls); where they could not, each character is typed apart
+        only once, the first time it comes (later ones press what it pressed)."""
+        whole = text
         handle = _handle(window)
         first = True
         while text:
@@ -2717,15 +2813,19 @@ class ActionExecutor:
             first = False
             if not text:
                 break
-            self.guard.sleep(self.timing.after_key)  # what the letter pressed shows before the look
+            self.guard.sleep(self.timing.after_key)  # what the character pressed shows before the look
             self._check_same_window(handle)
             now = self._focused()
-            if not _same_control(now, focus):
+            if not _typed_on(focus, now):
                 raise _Stop(_INPUT_TARGET_CHANGED, note=S.STEP_INPUT_TARGET_CHANGED)
             if known:
-                self._check_letters(text, window, now)
+                self._check_letters(text, window, now, done, whole)
                 letters, known = self._press_letters, self._press_known
-                self._press_letters, self._press_known = frozenset(), True
+                self._press_letters, self._press_known, self._press_done = frozenset(), True, {}
+            else:
+                letters = letters - {part[-1].casefold()}
+            if now is not None:  # a focus that could not be read for a moment is compared with the last one read
+                focus = now
 
     def _type_in_menu(self, number: int, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
         """A ``type`` while a menu is open and the focus is not in a text field: its letters choose
