@@ -435,16 +435,30 @@ def text_to_events(text: str) -> list[TextEvent]:
     return events
 
 
+def starts_pair(step: TextEvent) -> bool:
+    """Whether ``step`` is the first half of a character outside the BMP."""
+    kind, value = step
+    return kind == "unicode" and 0xD800 <= value <= 0xDBFF
+
+
 def batch_text_events(events: Sequence[TextEvent], limit: int) -> Iterator[list[TextEvent]]:
-    """Consecutive chunks of at most ``limit`` steps that never separate a surrogate pair."""
-    start = 0
-    while start < len(events):
-        end = min(start + limit, len(events))
-        kind, value = events[end - 1]
-        if end < len(events) and end - start > 1 and kind == "unicode" and 0xD800 <= value <= 0xDBFF:
-            end -= 1
-        yield list(events[start:end])
-        start = end
+    """Consecutive chunks of at most ``limit`` steps, each for one ``SendInput`` call.
+
+    A surrogate pair is never separated, and in its chunk it only ever follows other pairs.
+    Qt applications take in such a character at once while the keys sent before it still
+    wait in their queue, so the sender has to pause before a chunk that starts with a pair.
+    """
+    chunk: list[TextEvent] = []
+    pairs_only = True  # the chunk holds nothing but surrogate pairs so far
+    for event in events:
+        pair = starts_pair(event)
+        if chunk and (len(chunk) + (2 if pair else 1) > limit or (pair and not pairs_only)):
+            yield chunk
+            chunk, pairs_only = [], True
+        chunk.append(event)
+        pairs_only = pairs_only and event[0] == "unicode" and 0xD800 <= event[1] <= 0xDFFF
+    if chunk:
+        yield chunk
 
 
 # ----------------------------------------------------------------------------- strings

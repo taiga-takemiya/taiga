@@ -55,6 +55,7 @@ _SPARE_LIMIT = 16  # key codes borrowed at most
 _SETTLE = 0.25  # s a borrowed key code rests before it is rebound, when the client cannot confirm
 _PING_TIMEOUT = 1.0  # s the focused client gets to confirm that it has caught up
 _FOCUS_TIMEOUT = 0.5  # s a window manager gets to activate a window
+_REGRAB_TIMEOUT = 3.0  # s a window manager gets at most to take in keyboard map changes
 _CLICK_TIMEOUT = 0.3  # s a window manager gets to pass a click on to the application
 _SELECTION_TIMEOUT = 0.5  # s a clipboard owner gets to answer
 _HELPER_TIMEOUT = 10.0  # s the clipboard child gets for one command
@@ -175,6 +176,13 @@ def _text(reply: Any) -> str:
         return data.decode("latin-1")
 
 
+def _window_manager_present(display: Any) -> bool:
+    """True if a live EWMH window manager runs (its check window must point back at itself)."""
+    check = display.get_atom("_NET_SUPPORTING_WM_CHECK")
+    handle = _cardinals(display.screen().root, check)[:1]
+    return bool(handle) and _cardinals(display.create_resource_object("window", handle[0]), check)[:1] == handle
+
+
 def _keycodes_for(display: Any, keysym: int) -> list[int]:
     setup = display.display.info
     rows = display.get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
@@ -225,6 +233,7 @@ class _Keyboard:
         self._spares: list[_Spare] | None = None  # claimed on first need
         self._bound: dict[int, _Spare] = {}
         self._owner: Any = None  # window that tells other instances this one is alive
+        self._changes = 0  # keyboard map changes the window manager may still be working on
         self._held: dict[str, _HeldKey] = {}
         self._released_last = 0  # key code of the last key that went up
         self._ping_serial = int(time.time() * 1000) & 0x3FFFFFFF
@@ -239,8 +248,11 @@ class _Keyboard:
         spare = None
         found = self._tables[self._group()].get(keysym)
         if found is None:
+            if "shift" in self._held and len(key.upper()) == 1:
+                keysym = _char_keysym(key.upper())  # a borrowed key code has no Shift level: give it the capital
             spare = self._bind([keysym])[keysym]
             found = (spare.keycode, False)
+        self._let_window_manager_catch_up()  # a shortcut it has for the key must be grabbed on the new key code
         keycode, shifted = found
         shifted = shifted and "shift" not in self._held
         if shifted and not self._borrowing_shift():
@@ -288,15 +300,16 @@ class _Keyboard:
         group = min(mask >> 13 & 3, 2)
         if not mask & X.LockMask:
             self._type(keysyms, group)
-            return
-        # Caps Lock capitalises what is typed, also on borrowed key codes: switch it off meanwhile.
-        self._tap_lock()
-        if self._root.query_pointer().mask & X.LockMask:
-            raise BackendError("Caps Lock is on and could not be switched off for typing.")
-        try:
-            self._type(keysyms, group)
-        finally:
+        else:
+            # Caps Lock capitalises what is typed, also on borrowed key codes: switch it off meanwhile.
             self._tap_lock()
+            if self._root.query_pointer().mask & X.LockMask:
+                raise BackendError("Caps Lock is on and could not be switched off for typing.")
+            try:
+                self._type(keysyms, group)
+            finally:
+                self._tap_lock()
+        self._let_window_manager_catch_up()
 
     def restore(self, display: Any) -> None:
         """Release held keys and empty the borrowed key codes, through ``display``."""
@@ -473,6 +486,7 @@ class _Keyboard:
                 if self._bound.get(spare.keysym) is spare:
                     del self._bound[spare.keysym]
                 self._d.change_keyboard_mapping(spare.keycode, [(keysym, keysym)])
+                self._changes += 1
                 spare.keysym = keysym
                 self._bound[keysym] = spare
             try:
@@ -499,6 +513,7 @@ class _Keyboard:
         ]
         for code in abandoned:
             d.change_keyboard_mapping(code, [_NO_SYMBOLS])
+        self._changes += len(abandoned)
         if abandoned:
             self._sync()
             self._stale = True
@@ -509,7 +524,8 @@ class _Keyboard:
         kept = [value for owner, code in pairs if alive[owner] for value in (owner, code)]
         mine: list[int] = []
         if chosen:
-            self._owner = root.create_window(-1, -1, 1, 1, 0, X.CopyFromParent)
+            # It also receives the window manager's answers, see _let_window_manager_catch_up.
+            self._owner = root.create_window(-1, -1, 1, 1, 0, X.CopyFromParent, event_mask=X.PropertyChangeMask)
             self._owner.change_property(journal, Xatom.CARDINAL, 32, chosen)  # marks the window as ours
             mine = [value for code in chosen for value in (self._owner.id, code)]
         if recorded is not None and (recorded.format != 32 or len(kept) != len(entries)):
@@ -535,6 +551,30 @@ class _Keyboard:
         rest = last_used + _SETTLE - time.monotonic()
         if rest > 0:
             time.sleep(rest)
+
+    def _let_window_manager_catch_up(self) -> None:
+        """Wait until the window manager has taken in the keyboard map changes made so far.
+
+        Window managers read the keyboard anew and grab their shortcuts again for every
+        change (openbox is busy for some 15 ms each time). Until then a click that they look
+        at first or a request to activate a window waits in their queue, and keys sent in the
+        meantime overtake it. They handle events in order, so the answer to a question asked
+        now tells that the changes are behind them.
+        """
+        changes, self._changes = self._changes, 0
+        if not changes or self._owner is None:
+            return
+        d, root = self._d, self._root
+        question, answer = d.get_atom("_NET_REQUEST_FRAME_EXTENTS"), d.get_atom("_NET_FRAME_EXTENTS")
+        if question not in _cardinals(root, d.get_atom("_NET_SUPPORTED")) or not _window_manager_present(d):
+            return
+        message = xevent.ClientMessage(window=self._owner, client_type=question, data=(32, [0] * 5))
+        root.send_event(message, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        d.sync()
+        self._await(
+            lambda event: event.type == X.PropertyNotify and event.window == self._owner and event.atom == answer,
+            time.monotonic() + min(_REGRAB_TIMEOUT, 0.1 + 0.05 * changes),
+        )
 
     def _focused_client_answers(self) -> bool:
         """Ping the client that has the keyboard focus and wait for its answer.
@@ -732,13 +772,17 @@ class _Clipboard:
         return 5.0 if self._outgoing else None
 
     def pump(self) -> None:
-        """Answer everything other clients have asked for so far."""
+        """Answer everything other clients have asked for so far.
+
+        The caller then waits on the socket, so the look for events that finds none must be
+        the last exchange with the server: an event read after it would lie unnoticed in
+        python-xlib's queue until something else arrives.
+        """
+        self._drop_stalled()
         while self._d.pending_events():
             while self._d.pending_events():
                 self._handle(self._d.next_event())
             self._d.sync()  # sends the answers; may bring in more requests
-        if self._outgoing:
-            self._drop_stalled()
 
     def set_text(self, data: bytes) -> None:
         now = self._server_time()
@@ -853,10 +897,13 @@ class _Clipboard:
             transfer.window.change_attributes(event_mask=X.NoEventMask)
 
     def _drop_stalled(self) -> None:
+        """Give up on requestors that stopped fetching their pieces."""
         limit = time.monotonic() - 10.0
-        for window, where in [key for key, transfer in self._outgoing.items() if transfer.touched < limit]:
+        stalled = [key for key, transfer in self._outgoing.items() if transfer.touched < limit]
+        for window, where in stalled:
             self._finish_transfer(window, where)
-        self._d.sync()
+        if stalled:
+            self._d.sync()
 
     # --------------------------------------------------------------- reading
     def _convert(self, kind: int, deadline: float) -> bytes | None:
@@ -877,7 +924,7 @@ class _Clipboard:
         reply = self._take()
         if reply is None or reply.property_type != self._incr:
             return bytes(reply.value) if reply is not None and reply.format == 8 else None
-        pieces = []
+        pieces: list[bytes] = []
         while True:  # taking (deleting) the property asked the owner for the next piece
             arrived = self._await(
                 lambda event: event.type == X.PropertyNotify
@@ -947,7 +994,7 @@ def _operation(method: Callable[..., Any]) -> Callable[..., Any]:
     """Run a public method under the backend lock and report X failures as ``BackendError``."""
 
     @wraps(method)
-    def wrapper(self: "X11Backend", *args: Any, **kwargs: Any) -> Any:
+    def wrapper(self: X11Backend, *args: Any, **kwargs: Any) -> Any:
         with self._lock:
             if self._closed:
                 raise BackendError("The desktop connection is closed.")
@@ -1190,7 +1237,7 @@ class X11Backend(DesktopBackend):
     # ----------------------------------------------------------------- windows
     @_operation
     def list_windows(self) -> list[WindowInfo]:
-        managed = self._window_manager_present()
+        managed = _window_manager_present(self._display)
         if managed:
             handles = self._root_list("_NET_CLIENT_LIST_STACKING") or self._root_list("_NET_CLIENT_LIST")
         else:
@@ -1202,7 +1249,7 @@ class X11Backend(DesktopBackend):
 
     @_operation
     def foreground_window(self) -> WindowInfo | None:
-        managed = self._window_manager_present()
+        managed = _window_manager_present(self._display)
         active = self._active_handle(managed)
         if not active:
             return None
@@ -1215,7 +1262,7 @@ class X11Backend(DesktopBackend):
             attributes = window.get_attributes()
         except xerror.XError:
             return False  # no such window (any more)
-        managed = self._window_manager_present()
+        managed = _window_manager_present(self._display)
         gone = xerror.CatchError()
         if attributes.map_state == X.IsUnmapped:
             window.map(onerror=gone)  # also how a client asks to leave the iconic state
@@ -1235,12 +1282,6 @@ class X11Backend(DesktopBackend):
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.01)
-
-    def _window_manager_present(self) -> bool:
-        """True if a live EWMH window manager runs (its check window must point back at itself)."""
-        check = self._display.get_atom("_NET_SUPPORTING_WM_CHECK")
-        handle = _cardinals(self._root, check)[:1]
-        return bool(handle) and _cardinals(self._display.create_resource_object("window", handle[0]), check)[:1] == handle
 
     def _root_list(self, name: str) -> list[int]:
         return _cardinals(self._root, self._display.get_atom(name))
@@ -1319,7 +1360,7 @@ class X11Backend(DesktopBackend):
     def open_target(self, target: str) -> None:
         target = target.strip()
         path = os.path.expanduser(target)
-        if not _URI.match(target):
+        if not _URI.match(target) or os.path.exists(path):  # a file name may contain a colon too
             # A bare word is an application name first, even if the working directory happens to
             # hold a file of that name. Anything written as a path is opened, never executed.
             program = shutil.which(target) if target and os.sep not in target and not target.startswith("~") else None

@@ -143,6 +143,9 @@ class Recorder(QWidget):
     def mouseMoveEvent(self, event: Any) -> None:
         self._mouse("move", event)
 
+    def enterEvent(self, event: Any) -> None:
+        self._mouse("enter", event)
+
     def contextMenuEvent(self, event: Any) -> None:
         event.accept()  # a right click must not open anything
 
@@ -395,11 +398,17 @@ def test_moving_the_pointer_is_real_mouse_input(backend, worker, make_window):
     recorder = Recorder()
     make_window(recorder)
     area = screen_rect(recorder)
-    start, end = (area.left + 12, area.top + 12), (area.right - 12, area.bottom - 12)
-    worker.call(backend.move, *start)
-    wait_until(lambda: any(near(event[2], start) for event in recorder.of("move")), "the first mouse-move event")
-    worker.call(backend.move, *end)
-    wait_until(lambda: any(near(event[2], end) for event in recorder.of("move")), "the second mouse-move event")
+    arrival = (area.left + 12, area.top + 12)
+    worker.call(backend.move, *arrival)
+    # Qt on Windows reports the move that brings the pointer into its window as "entered" only.
+    wait_until(lambda: any(near(event[2], arrival) for event in recorder.of("enter", "move")), "the pointer to arrive in the window")
+    for point in (area.center, (area.right - 12, area.bottom - 12)):
+        worker.call(backend.move, *point)
+        wait_until(
+            lambda point=point: any(near(event[2], point) for event in recorder.of("move")),
+            f"a mouse-move event at {point}",
+            got=lambda: recorder.of("enter", "move")[-3:],
+        )
 
 
 def test_left_right_middle_and_double_clicks(backend, worker, make_window, app):
@@ -639,16 +648,19 @@ def test_open_target_finds_a_start_menu_shortcut_by_its_japanese_name(backend, w
     programs = tmp_path / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "ハヤテ"
     programs.mkdir(parents=True)
     notepad = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "notepad.exe")
-    if not create_shortcut(programs / "ハヤテ試験用メモ帳.lnk", notepad):
+    plain = tmp_path / "shortcut.lnk"  # the Script Host did not write the Japanese name on an English Windows
+    if not create_shortcut(plain, notepad):
         pytest.skip("could not create a shortcut file on this machine")
+    plain.rename(programs / "ハヤテ試験用メモ帳.lnk")
     monkeypatch.setenv("AppData", str(tmp_path))  # the per-user Start menu, for this check only
     worker.call(backend.open_target, "ハヤテ試験用メモ帳")
     wait_until(new_notepads, "Notepad, opened through the shortcut", timeout=30)
 
 
 def test_start_menu_applications_are_listed_and_open_through_the_apps_folder(backend, worker, new_notepads):
+    backend._start_apps_until = 0.0  # ask now: an earlier check may have got no answer, and that is kept for a while
     entries = worker.call(backend._start_app_entries)
-    assert entries, "PowerShell's Get-StartApps returned nothing usable"
+    assert entries, "PowerShell's Get-StartApps returned nothing usable; the captured log says why"
     assert all(name and target.startswith("shell:AppsFolder\\") for name, target in entries)
     notepad = [target for _name, target in entries if target.lower().endswith(("\\notepad.exe", "microsoft.windowsnotepad_8wekyb3d8bbwe!app"))]
     if not notepad:

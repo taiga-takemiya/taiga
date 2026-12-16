@@ -36,7 +36,7 @@ MSG_DENIED = (
     "マイクを使えません。Windows の「設定 → プライバシーとセキュリティ → マイク」で、"
     "デスクトップ アプリからのマイクへのアクセスを許可してください。"
 )
-MSG_BUSY = "マイクを使用できません。ほかのアプリが使用中の可能性があります。そのアプリを閉じてから、もう一度お試しください。"
+MSG_BUSY = "マイクを使用できません。ほかのアプリが使っている場合は、そのアプリを閉じてからお試しください。"
 MSG_FAILED = (
     "マイクを開けませんでした。マイクの接続と、Windows の「設定 → プライバシーとセキュリティ → マイク」の"
     "許可を確認してください。"
@@ -208,9 +208,15 @@ def _sounddevice() -> Any:
 
 
 def _rescan(sd: Any, *, force: bool = False) -> bool:
-    """Make PortAudio look at the sound devices again; False when that is not possible now."""
+    """Make PortAudio look at the sound devices again; False when that is not possible now.
+
+    Only on the main thread: PortAudio sets up COM for the thread that starts it, and a
+    short-lived thread (the self-test) must not be the one the sound system hangs on.
+    """
     global _scanned_at
-    if _open_streams or not (force or time.monotonic() - _scanned_at >= _RESCAN_SECONDS):
+    if _open_streams or threading.current_thread() is not threading.main_thread():
+        return False
+    if not force and time.monotonic() - _scanned_at < _RESCAN_SECONDS:
         return False
     try:
         try:

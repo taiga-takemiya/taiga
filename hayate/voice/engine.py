@@ -34,7 +34,7 @@ class Recognizer:
     """A loaded model. Loading takes a second or two, so create it on a worker thread."""
 
     def __init__(self, directory: Path | None = None, *, num_threads: int | None = None):
-        import sherpa_onnx  # imported here so that the module loads without the voice packages in use
+        import sherpa_onnx  # here, not at the top: loading its native library takes a moment
 
         folder = Path(directory) if directory is not None else models.model_dir()
         paths = {f.name: folder / f.name for f in models.FILES}
@@ -53,7 +53,7 @@ class Recognizer:
             decoding_method="greedy_search",
             provider="cpu",
         )
-        # The first decode is several times slower than the following ones: pay for it now.
+        # One decode now, so that nothing set up on first use is paid for by the first utterance.
         self.transcribe(np.zeros(int(_WARM_UP_SECONDS * MODEL_SAMPLE_RATE), dtype=np.float32), MODEL_SAMPLE_RATE)
 
     def transcribe(self, samples: np.ndarray, sample_rate: int) -> str:

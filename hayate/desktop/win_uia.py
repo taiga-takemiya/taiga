@@ -99,8 +99,9 @@ class UiaClient:
 
     The look-ups run before every click, so a process that keeps answering slowly is left
     alone for a while. One slow answer is forgiven: a program prepares its accessibility
-    data on the first request, and on the test machines a freshly started browser lost the
-    check of its buttons for a whole minute that way.
+    data on the first request. Skipping it for a minute right away is the likely reason why
+    a freshly started browser sometimes went without the check of its buttons on the test
+    machines.
     """
 
     def __init__(self, automation: Any, point_type: Any) -> None:

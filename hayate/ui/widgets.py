@@ -797,6 +797,7 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         self._interim_base: str | None = None  # the typed text while interim speech is shown after it
         self._interim_start = 0
         self._fitting = False
+        self._line_limit = self.MAX_LINES  # lines shown before the field scrolls (see set_line_limit)
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
         self.textChanged.connect(self._fit_height)
         self._fit_height()
@@ -865,7 +866,22 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
             block = block.next()
         return max(1, count)
 
-    def _fit_height(self, *_args: object) -> None:
+    def shown_lines(self) -> int:
+        """Lines the field shows now (the rest scrolls)."""
+        return min(self._line_count(), self._line_limit)
+
+    def set_line_limit(self, lines: int) -> None:
+        """Show at most ``lines`` lines (1 to ``MAX_LINES``) before the field scrolls.
+
+        For the panel on a screen that is too small for everything at once. The height
+        changes without ``height_changed``: the caller is in the middle of its layout.
+        """
+        lines = max(1, min(lines, self.MAX_LINES))
+        if lines != self._line_limit:
+            self._line_limit = lines
+            self._fit_height(quiet=True)
+
+    def _fit_height(self, *_args: object, quiet: bool = False) -> None:
         if self._fitting:  # laying out a block reports a new document size, which calls this again
             return
         self._fitting = True
@@ -873,17 +889,20 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
             lines = self._line_count()
         finally:
             self._fitting = False
+        limit = self._line_limit
         self.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded if lines > self.MAX_LINES else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if lines > limit else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        height = math.ceil(min(lines, self.MAX_LINES) * self._line_height() + 2 * self.document().documentMargin())
+        height = math.ceil(min(lines, limit) * self._line_height() + 2 * self.document().documentMargin())
         if height != self.maximumHeight():
             self.setFixedHeight(height)
-            self.height_changed.emit()
+            if not quiet:
+                self.height_changed.emit()
 
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)
         self._fit_height()
+        self.ensureCursorVisible()  # a field that got lower keeps showing the line being typed
 
     # ------------------------------------------------------------------- input
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -1278,7 +1297,12 @@ class NoticeBanner(RoundBox):
         self.text = ScrollText(max_lines=self.MAX_LINES, point_size=theme.SMALL_PT)
         text_holder = QVBoxLayout()
         text_holder.setContentsMargins(0, 5, 0, 5)
+        # A single line can be lower than the close button beside it. The room that is left
+        # goes above and below the text: the text itself stays a whole number of lines high,
+        # so no sliver of the next line shows when it scrolls.
+        text_holder.addStretch(1)
         text_holder.addWidget(self.text)
+        text_holder.addStretch(1)
         layout.addLayout(text_holder, 1)
         self.close_button = IconButton("close", S.TIP_CLOSE, icon_size=12)
         layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)

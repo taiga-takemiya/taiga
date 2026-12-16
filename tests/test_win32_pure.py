@@ -228,16 +228,25 @@ def test_text_to_events_drops_control_characters_but_keeps_format_characters():
     assert win32.text_to_events("") == []
 
 
-def test_batch_text_events_respects_the_limit_and_surrogate_pairs():
+def test_batch_text_events_respects_the_limit_and_starts_a_chunk_for_a_pair_after_other_steps():
     events = win32.text_to_events("ab😀cd😀")
     batches = list(win32.batch_text_events(events, 3))
-    assert [len(batch) for batch in batches] == [2, 3, 3]  # the first chunk stops before the pair
+    assert [len(batch) for batch in batches] == [2, 3, 1, 2]
     assert [event for batch in batches for event in batch] == events
-    for batch in batches:
-        assert not 0xD800 <= batch[-1][1] <= 0xDBFF
-    assert list(win32.batch_text_events(events, 100)) == [events]
+    assert not any(win32.starts_pair(batch[-1]) for batch in batches)  # no chunk ends with half a character
+    assert [len(batch) for batch in win32.batch_text_events(events, 100)] == [2, 4, 2]
+    assert [len(batch) for batch in win32.batch_text_events(win32.text_to_events("a\n😀\tb"), 100)] == [2, 4]  # Enter counts
+    pairs = win32.text_to_events("😀👍𠮷")
+    assert list(win32.batch_text_events(pairs, 100)) == [pairs]  # a pair may follow a pair
+    assert [len(batch) for batch in win32.batch_text_events(pairs, 5)] == [4, 2]  # the limit never separates one
     assert list(win32.batch_text_events([], 100)) == []
     assert [len(batch) for batch in win32.batch_text_events(win32.text_to_events("😀😀"), 1)] == [1, 1, 1, 1]
+
+
+def test_starts_pair_tells_the_first_half_of_a_character_outside_the_bmp():
+    high, low = win32.text_to_events("😀")
+    assert win32.starts_pair(high) and not win32.starts_pair(low)
+    assert not win32.starts_pair(("unicode", 0x3042)) and not win32.starts_pair(("vk", win32.VK_RETURN))
 
 
 def test_utf16_until_nul():
@@ -559,12 +568,12 @@ class FakeMonitor:
 
 @dataclass
 class FakeIme:
-    """A Japanese IME.
+    """A Japanese IME, behaving as the Microsoft IME did in the checks on the Windows machines.
 
-    What an unfinished composition does to input is what the checks on the Windows machines
-    showed with the Microsoft IME: typed text and key presses go into it, and a click on the
-    control below it goes to its suggestion window. That closing the IME ends the composition,
-    a moment later, is what the backend relies on and those checks have yet to confirm.
+    While a composition is unfinished, typed text and key presses go into it and a click on
+    the control below goes to its suggestion window. Switching the IME off ends the
+    composition and keeps what was typed; the suggestion window is gone a moment later
+    (how soon is a guess here: there, a click 0.1 s afterwards reached the control below).
     """
 
     open: bool = True
@@ -605,6 +614,7 @@ class FakeWindows:
         self.layout_keys = {"/": 0x00BF, "?": 0x01BF, "-": 0x00BD, "!": 0x0131, "{": 0x06DB}
         self.scan_codes = {0x10: 0x2A, 0x11: 0x1D, 0x12: 0x38, 0x0D: 0x1C, 0x09: 0x0F, 0x41: 0x1E, 0x25: 0x4B, VK_OEM_2: 0x35}
         self.input_limit: int | None = None  # SendInput accepts at most this many events
+        self.queue_delay = 0.0  # a Qt application: it takes in a surrogate pair at once, any other key this much later
         self.imes: dict[int, FakeIme] = {}
         self.ime_of_window: dict[int, int] = {}
         self.focus = 0
@@ -668,6 +678,13 @@ class FakeWindows:
 
     def _focused_ime(self) -> FakeIme | None:
         return self.imes.get(self.ime_of_window.get(self.focus, 0))
+
+    def _type(self, unit: int) -> None:
+        """A character, Enter or Tab reaches the application."""
+        if self.queue_delay and not 0xD800 <= unit <= 0xDFFF:
+            self.clock.after(self.queue_delay, lambda: self.typed.append(unit))
+        else:
+            self.typed.append(unit)
 
     def _end_composition(self, ime: FakeIme) -> None:
         """The IME confirms what the user typed; its suggestion window lingers a little longer."""
@@ -736,7 +753,7 @@ class FakeWindows:
                 ime.composing += chr(key.wScan)
                 ime.taken.append(("char", key.wScan))
             elif direction == "down":
-                self.typed.append(key.wScan)
+                self._type(key.wScan)
             self.timeline.append(("char", key.wScan, direction))
             return
         assert key.wVk != 0
@@ -746,7 +763,7 @@ class FakeWindows:
             if composing and key.wVk not in MODIFIER_KEYS:
                 ime.taken.append(("key", key.wVk))
             elif key.wVk in (win32.VK_RETURN, win32.VK_TAB):
-                self.typed.append({win32.VK_RETURN: 0x0A, win32.VK_TAB: 0x09}[key.wVk])
+                self._type({win32.VK_RETURN: 0x0A, win32.VK_TAB: 0x09}[key.wVk])
         else:
             self.injected_down.discard(key.wVk)
         self.timeline.append(("key", key.wVk, direction, key.wScan, bool(key.dwFlags & win32.KEYEVENTF_EXTENDEDKEY)))
@@ -796,7 +813,9 @@ class FakeWindows:
             assert (wparam, lparam) == (0, 0)
             return 0 if self.windows[window].hung else 1
         assert message == win32.WM_IME_CONTROL and timeout == 100
-        ime = self.imes[window]
+        ime = self.imes.get(window)
+        if ime is None:  # its application is gone
+            return self._fail(1400)  # ERROR_INVALID_WINDOW_HANDLE
         if ime.hung:
             return 0
         if wparam == win32.IMC_GETOPENSTATUS:
@@ -804,7 +823,7 @@ class FakeWindows:
         else:
             assert wparam == win32.IMC_SETOPENSTATUS and lparam in (0, 1)
             ime.open = bool(lparam)
-            self.timeline.append(("ime", "open" if lparam else "close"))
+            self.timeline.append(("ime", "on" if lparam else "off", window))
             if not ime.open and ime.composing:
                 self.clock.after(0.02, lambda: self._end_composition(ime))
         return 1
@@ -1729,23 +1748,53 @@ def ime(fake: FakeWindows, backend: WindowsBackend) -> FakeIme:
     return fake.imes[0x900]
 
 
-def test_an_open_ime_is_closed_around_a_printable_key(fake, backend, ime):
-    backend.key_down("a")
-    assert not ime.open
+def ime_switches(fake: FakeWindows) -> list[tuple]:
+    return [event[1:] for event in fake.timeline if event[0] == "ime"]
+
+
+def test_prepare_input_switches_an_open_ime_off_until_restore_input(fake, backend, ime):
     started = fake.clock.now
+    backend.prepare_input()
+    assert not ime.open and fake.timeline == [("ime", "off", 0x900)]
+    backend.key_down("a")
     backend.key_up("a")
-    assert ime.open and fake.clock.now - started > 0.029  # the application gets time to read the key
-    assert [event[:3] for event in fake.timeline] == [("ime", "close"), ("key", 0x41, "down"), ("key", 0x41, "up"), ("ime", "open")]
+    backend.prepare_input()  # before the next action: nothing is left to do
+    backend.type_text("b")
+    backend.mouse_down()
+    backend.mouse_up()
+    assert ime_switches(fake) == [("off", 0x900)] and not ime.open
+    assert fake.clock.now - started == pytest.approx(0.2)  # the wait for the IME is paid once, not at every step
+    backend.restore_input()
+    assert ime.open and ime_switches(fake) == [("off", 0x900), ("on", 0x900)]
+    backend.restore_input()  # nothing is remembered any more
+    assert len(ime_switches(fake)) == 2
 
 
-def test_space_and_punctuation_also_bypass_the_ime(fake, backend, ime):
-    for key in ("space", "?", "~"):
+def test_an_unfinished_composition_is_ended_before_the_keys(fake, backend, ime):
+    ime.composing = "か"
+    backend.prepare_input()
+    backend.type_text("abc")
+    backend.key_down("ctrl")
+    backend.key_down("a")
+    backend.key_up("a")
+    backend.key_up("ctrl")
+    backend.key_down("enter")
+    backend.key_up("enter")
+    assert fake.typed_text() == "かabc\n" and not ime.taken  # what the user typed is kept; the IME took nothing
+
+
+def test_a_printable_key_switches_the_ime_off_by_itself(fake, backend, ime):
+    for key in ("a", "space", "?"):
+        ime.open = True  # switched on again, as some applications do whenever a control gets the focus
         backend.key_down(key)
+        assert not ime.open
         backend.key_up(key)
-    assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")] * 3
+    assert fake.timeline[0] == ("ime", "off", 0x900) and ime_switches(fake) == [("off", 0x900)] * 3
+    backend.restore_input()
+    assert ime.open and ime_switches(fake)[3:] == [("on", 0x900)]  # remembered once, not per key
 
 
-def test_shortcuts_and_named_keys_are_pressed_with_the_ime_on(fake, backend, ime):
+def test_keys_that_start_no_composition_leave_the_ime_alone(fake, backend, ime):
     backend.key_down("ctrl")
     backend.key_down("a")
     backend.key_up("a")
@@ -1753,48 +1802,8 @@ def test_shortcuts_and_named_keys_are_pressed_with_the_ime_on(fake, backend, ime
     for key in ("enter", "left", "f7", "hankaku_zenkaku"):
         backend.key_down(key)
         backend.key_up(key)
-    kinds = [event[0] for event in fake.timeline]
-    assert kinds[:2] == ["ime", "ime"] and set(kinds[2:]) == {"key"}  # looked after once, before the first key
-    assert ime.open and not ime.taken
-
-
-def test_a_closed_or_silent_ime_changes_nothing(fake, backend, ime):
-    ime.open = False
-    backend.key_down("a")
-    backend.key_up("a")
-    backend.mouse_down()
-    backend.mouse_up()
-    backend.type_text("b")
-    assert "ime" not in [event[0] for event in fake.timeline] and not ime.open
-    events = len(fake.timeline)
-    fake.clock.sleep(2)
-    ime.open, ime.hung = True, True
-    backend.key_down("b")
-    backend.key_up("b")
-    backend.mouse_down()
-    backend.mouse_up()
-    assert ime.open and [event[0] for event in fake.timeline[events:]] == ["key", "key", "mouse", "mouse"]
-
-
-def test_ime_trouble_never_blocks_the_input(fake, backend, ime):
-    fake.missing |= {"ImmGetDefaultIMEWnd"}
-    backend.key_down("a")
-    backend.key_up("a")
-    backend.type_text("x")
-    fake.missing |= {"GetGUIThreadInfo"}
-    backend.key_down("b")
-    backend.key_up("b")
-    backend.mouse_down()
-    backend.mouse_up()
-    assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up"), (0x78, "down"), (0x78, "up"), (0x42, "down"), (0x42, "up")]
-    assert len(fake.mouse()) == 2
-
-
-def test_the_ime_is_reopened_when_the_key_press_fails(fake, backend, ime):
-    fake.input_limit = 0
-    with pytest.raises(BackendError):
-        backend.key_down("a")
-    assert ime.open
+    backend.type_text("x")  # characters sent as such pass an idle IME untouched
+    assert ime.open and not ime_switches(fake)
 
 
 def test_a_click_first_ends_what_the_user_was_composing(fake, backend, ime):
@@ -1802,68 +1811,92 @@ def test_a_click_first_ends_what_the_user_was_composing(fake, backend, ime):
     backend.mouse_down()
     backend.mouse_up()
     assert fake.typed_text() == "か" and ime.composing == ""  # confirmed, not lost
-    assert not ime.taken and ime.open  # the click reached the window, and the IME is on as the user left it
+    assert not ime.taken  # the click reached the window
     assert [event[:2] for event in fake.timeline] == [
-        ("ime", "close"), ("ime", "open"), ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("mouse", win32.MOUSEEVENTF_LEFTUP),
+        ("ime", "off"), ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("mouse", win32.MOUSEEVENTF_LEFTUP),
     ]  # fmt: skip
+    backend.restore_input()
+    assert ime.open
 
 
-def test_typed_text_is_not_mixed_into_a_composition(fake, backend, ime):
-    ime.composing = "か"
-    backend.type_text("abc")
-    assert fake.typed_text() == "かabc" and not ime.taken and ime.open
-
-
-def test_a_shortcut_is_not_swallowed_by_a_composition(fake, backend, ime):
-    ime.composing = "か"
-    backend.key_down("ctrl")
-    backend.key_down("a")
-    backend.key_up("a")
-    backend.key_up("ctrl")
-    backend.key_down("enter")
-    backend.key_up("enter")
-    assert fake.typed_text() == "か\n" and not ime.taken and ime.open
-
-
-def test_a_printable_key_waits_for_the_composition_to_end(fake, backend, ime):
-    ime.composing = "か"
-    backend.key_down("a")
-    assert not ime.taken and ime.composing == "" and not ime.open
-    backend.key_up("a")
-    assert ime.open and fake.typed_text() == "か"  # the fake does not type plain keys; "か" was confirmed first
-
-
-def test_the_ime_is_looked_after_once_per_run_of_input(fake, backend, ime):
+def test_a_click_leaves_the_ime_of_the_assistants_own_windows_alone(fake, backend, ime):
+    fake.windows[0x100].pid = fake.windows[0x101].pid = fake.own_pid  # the user typed the request there
     backend.mouse_down()
     backend.mouse_up()
-    backend.type_text("a")
-    backend.key_down("enter")
-    backend.key_up("enter")
+    assert ime.open and not ime_switches(fake)
+    backend.key_down("a")  # the assistant never types there, but whoever does gets the key that was pressed
+    backend.key_up("a")
+    assert not ime.open
+
+
+def test_a_closed_or_silent_ime_changes_nothing(fake, backend, ime):
+    started = fake.clock.now
+    ime.open = False
+    backend.prepare_input()
+    backend.mouse_down()
+    backend.mouse_up()
+    backend.key_down("a")
+    backend.key_up("a")
+    ime.open, ime.hung = True, True  # switched on, but its window does not answer
+    backend.prepare_input()
     backend.mouse_down("right")
     backend.mouse_up("right")
-    assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")]
-    fake.clock.sleep(1.5)  # the model thinks; the user has time to type again
-    ime.composing = "に"
-    backend.type_text("b")
-    assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")] * 2
-    assert fake.typed_text() == "a\nにb" and not ime.taken
+    ime.hung = False
+    backend.restore_input()
+    assert not ime_switches(fake) and ime.open and fake.clock.now == started  # nothing switched, nothing waited for
+    assert len(fake.keys()) == 2 and len(fake.mouse()) == 4
 
 
-def test_each_window_gets_its_own_look_at_the_ime(fake, backend, ime):
-    backend.type_text("a")
+def test_ime_trouble_never_blocks_the_input(fake, backend, ime):
+    fake.missing |= {"ImmGetDefaultIMEWnd"}
+    backend.prepare_input()
+    backend.key_down("a")
+    backend.key_up("a")
+    fake.missing |= {"GetGUIThreadInfo"}
+    backend.prepare_input()
+    backend.key_down("b")
+    backend.key_up("b")
+    backend.mouse_down()
+    backend.mouse_up()
+    backend.restore_input()
+    assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up"), (0x42, "down"), (0x42, "up")]
+    assert len(fake.mouse()) == 2 and ime.open
+
+
+def test_every_ime_that_was_switched_off_is_switched_on_again(fake, backend, ime):
+    backend.prepare_input()
     fake.add_window(0x300, "Chat", thread=41)
     fake.imes[0x901] = FakeIme(open=True, composing="も")
     fake.ime_of_window[0x300] = 0x901
-    fake.foreground = fake.focus = 0x300  # the click before this moved the focus to another program
+    fake.foreground = fake.focus = 0x300  # a click moved the focus to another program
+    backend.prepare_input()
     backend.type_text("b")
-    assert fake.typed_text() == "aもb" and not fake.imes[0x901].taken and fake.imes[0x901].open
+    assert fake.typed_text() == "もb" and not fake.imes[0x901].taken
+    fake.add_window(0x400, "Mail", thread=42)
+    fake.imes[0x902] = FakeIme(open=True)
+    fake.ime_of_window[0x400] = 0x902
+    fake.foreground = fake.focus = 0x400
+    backend.prepare_input()
+    del fake.imes[0x901]  # the chat program was closed in the meantime
+    backend.restore_input()
+    assert ime.open and fake.imes[0x902].open
+    assert ime_switches(fake) == [("off", 0x900), ("off", 0x901), ("off", 0x902), ("on", 0x900), ("on", 0x902)]
+
+
+def test_closing_the_backend_hands_the_ime_back(fake, backend, ime):
+    backend.prepare_input()
+    backend.close()
+    assert ime.open
+    backend.close()
+    assert ime_switches(fake) == [("off", 0x900), ("on", 0x900)]
 
 
 # ------------------------------------------------------------------------------- text
 def test_type_text_sends_unicode_key_pairs(fake, backend):
+    started = fake.clock.now
     backend.type_text("Aあ")
     assert fake.keys() == [("char", 0x41, "down"), ("char", 0x41, "up"), ("char", 0x3042, "down"), ("char", 0x3042, "up")]
-    assert fake.batches == [4]
+    assert fake.batches == [4] and fake.clock.now == started  # ordinary text goes out at once
 
 
 @pytest.mark.parametrize(
@@ -1893,16 +1926,25 @@ def test_type_text_enter_and_tab_are_real_keys(fake, backend):
 
 
 def test_type_text_sends_at_most_200_events_per_call_and_keeps_surrogate_pairs_together(fake, backend):
-    text = "a" * 99 + "😀" * 150 + "\n" * 3
+    text = "a" * 150 + "😀" * 120 + "\n" * 3 + "𠮷b"
     backend.type_text(text)
     assert fake.typed_text() == text
-    assert max(fake.batches) <= 200 and sum(fake.batches) == 2 * (99 + 300 + 3)
-    assert fake.batches[0] == 198  # stops before the pair that would straddle the boundary
+    assert fake.batches == [200, 100, 200, 200, 86, 6]  # full calls, and a new one for a pair that follows other keys
     position = 0
     for size in fake.batches:
         position += size
         last = fake.keys()[position - 1]
         assert not (last[0] == "char" and 0xD800 <= last[1] <= 0xDBFF)
+
+
+def test_a_character_outside_the_bmp_does_not_overtake_the_keys_before_it(fake, backend):
+    fake.queue_delay = 0.004  # seen on Windows with a Qt text field: "😀👍 𠮷野家" arrived as "😀👍𠮷 野家"
+    started = fake.clock.now
+    backend.type_text("😀👍 𠮷野家\n𩸽")
+    fake.clock.sleep(0.01)
+    assert fake.typed_text() == "😀👍 𠮷野家\n𩸽"
+    assert fake.batches == [10, 10, 4]
+    assert fake.clock.now - started == pytest.approx(3 * 0.05 + 0.01)  # a pause before each call that starts with a pair
 
 
 def test_type_text_with_nothing_to_type_does_nothing(fake, backend):
@@ -2185,13 +2227,13 @@ def start_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str
 @pytest.fixture
 def powershell(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Replaces the PowerShell call that lists the Start-menu applications."""
-    state = SimpleNamespace(apps=[], calls=[], error=None)
+    state = SimpleNamespace(apps=[], calls=[], error=None, exit_code=0)
 
     def run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
         state.calls.append((command, options))
         if state.error is not None:
             raise state.error
-        return subprocess.CompletedProcess(command, 0, _start_apps_output(state.apps), b"")
+        return subprocess.CompletedProcess(command, state.exit_code, _start_apps_output(state.apps), b"")
 
     monkeypatch.setattr(subprocess, "run", run)
     return state
@@ -2247,7 +2289,7 @@ def test_open_target_explains_a_matched_application_that_does_not_start(fake, ba
         backend.open_target("denied")
 
 
-def test_open_target_finds_store_apps_by_their_japanese_names(fake, backend, start_menu, powershell):
+def test_open_target_finds_store_apps_by_their_japanese_names(fake, backend, start_menu, powershell, caplog):
     powershell.apps = [
         {"Name": "メモ帳", "AppID": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"},
         {"Name": "電卓", "AppID": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},
@@ -2259,6 +2301,7 @@ def test_open_target_finds_store_apps_by_their_japanese_names(fake, backend, sta
         backend.open_target(name)
     assert fake.opened == ["shell:AppsFolder\\" + app["AppID"] for app in powershell.apps]
     assert len(powershell.calls) == 1  # listed once, then remembered
+    assert not caplog.records
 
 
 def test_open_target_runs_powershell_hidden_without_a_shell(fake, backend, start_menu, powershell):
@@ -2270,7 +2313,7 @@ def test_open_target_runs_powershell_hidden_without_a_shell(fake, backend, start
     assert options == {
         "stdin": subprocess.DEVNULL,
         "capture_output": True,
-        "timeout": 6.0,
+        "timeout": 15.0,
         "creationflags": 0x08000000,
         "check": False,
     }
@@ -2292,19 +2335,31 @@ def test_open_target_lists_the_candidates_when_the_name_is_ambiguous(fake, backe
     assert fake.opened == []
 
 
-def test_open_target_tolerates_a_failing_powershell_and_retries_later(fake, backend, start_menu, powershell):
-    powershell.error = subprocess.TimeoutExpired("powershell", 6)
+def test_open_target_tolerates_a_failing_powershell_and_retries_later(fake, backend, start_menu, powershell, caplog):
+    powershell.error = subprocess.TimeoutExpired("powershell", 15)
     with pytest.raises(BackendError, match="Could not find anything"):
         backend.open_target("電卓")
     with pytest.raises(BackendError, match="Could not find anything"):
         backend.open_target("電卓")
     assert len(powershell.calls) == 1  # not asked again right away
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "The Start-menu applications could not be listed: TimeoutExpired")
+    ]
     powershell.error = None
     powershell.apps = [{"Name": "電卓", "AppID": "Calc!App"}]
     fake.shell_results["shell:AppsFolder\\Calc!App"] = 0
     fake.clock.sleep(31)
     backend.open_target("電卓")
     assert fake.opened == ["shell:AppsFolder\\Calc!App"]
+
+
+def test_the_log_says_why_no_application_was_listed_but_not_what_was_asked_for(fake, backend, start_menu, powershell, caplog):
+    powershell.exit_code = 1
+    with pytest.raises(BackendError, match="Could not find anything"):
+        backend.open_target("秘密の家計簿")
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "PowerShell listed no Start-menu applications (exit code 1)")
+    ]
 
 
 def test_open_target_notices_applications_installed_later(fake, backend, start_menu, powershell):
@@ -2318,6 +2373,16 @@ def test_open_target_notices_applications_installed_later(fake, backend, start_m
     fake.clock.sleep(301)
     backend.open_target("新しいアプリ")
     assert fake.opened == ["shell:AppsFolder\\New!App"] and len(powershell.calls) == 2
+
+
+def test_a_failed_refresh_keeps_the_applications_known_so_far(fake, backend, start_menu, powershell):
+    powershell.apps = [{"Name": "電卓", "AppID": "Calc!App"}]
+    fake.shell_results["shell:AppsFolder\\Calc!App"] = 0
+    backend.open_target("電卓")
+    fake.clock.sleep(301)
+    powershell.error = subprocess.TimeoutExpired("powershell", 15)
+    backend.open_target("電卓")
+    assert fake.opened == ["shell:AppsFolder\\Calc!App"] * 2 and len(powershell.calls) == 2
 
 
 @pytest.mark.parametrize(

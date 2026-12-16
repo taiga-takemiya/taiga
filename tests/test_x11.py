@@ -1,0 +1,1414 @@
+"""The X11 backend against a real X server.
+
+These checks take over the pointer, the keyboard and the clipboard of the display in
+``DISPLAY``. They therefore run on a virtual server (Xvfb) only; on any other display they
+are skipped unless ``HAYATE_DESKTOP_TESTS=1`` says that taking it over is fine.
+
+The windows being operated belong to a helper process: this file, run as a script, shows
+two practice windows and reports over a pipe what reaches them. They cannot live in the
+test process, where Qt already runs without a display for the other tests, and a process
+of their own also reads its input while the backend is still sending, like a real
+application does.
+
+Checks that change server-wide settings (keyboard layout, Caps Lock, a left-handed mouse)
+or need a display without a window manager start a private Xvfb for it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+TITLE_A = "Hayate X11 練習窓 A"
+TITLE_B = "Hayate X11 練習窓 B"
+PATCH_COLOUR = (200, 30, 90)
+
+
+def _show_practice_windows() -> int:
+    """Body of the helper process: JSON commands on stdin, one JSON answer per command on stdout."""
+    from PySide6.QtCore import QPoint, QSocketNotifier, Qt
+    from PySide6.QtWidgets import QApplication, QFrame, QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QWidget
+
+    buttons = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right", Qt.MouseButton.MiddleButton: "middle"}
+    modifiers = (
+        (Qt.KeyboardModifier.ControlModifier, "ctrl"), (Qt.KeyboardModifier.ShiftModifier, "shift"),
+        (Qt.KeyboardModifier.AltModifier, "alt"), (Qt.KeyboardModifier.MetaModifier, "win"),
+    )
+
+    def held(event) -> list[str]:
+        return [name for flag, name in modifiers if event.modifiers() & flag]
+
+    class Pad(QWidget):
+        """Records every mouse and key event it receives."""
+
+        def __init__(self, parent: QWidget) -> None:
+            super().__init__(parent)
+            self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+            self.mouse: list[dict] = []
+            self.wheel: list[list[int]] = []
+            self.keys: list[dict] = []
+
+        def _mouse(self, kind: str, event) -> None:
+            at = event.globalPosition().toPoint()
+            button = buttons.get(event.button(), "other")
+            self.mouse.append({"type": kind, "button": button, "at": [at.x(), at.y()], "mods": held(event)})
+
+        def mousePressEvent(self, event) -> None:
+            self._mouse("press", event)
+
+        def mouseReleaseEvent(self, event) -> None:
+            self._mouse("release", event)
+
+        def mouseDoubleClickEvent(self, event) -> None:
+            self._mouse("double", event)
+
+        def mouseMoveEvent(self, event) -> None:  # only delivered while a button is held
+            self._mouse("drag", event)
+
+        def wheelEvent(self, event) -> None:
+            self.wheel.append([event.angleDelta().x(), event.angleDelta().y()])
+            event.accept()
+
+        def _key(self, kind: str, event) -> None:
+            try:
+                name = Qt.Key(event.key()).name
+            except ValueError:
+                name = hex(event.key())
+            repeat = event.isAutoRepeat()
+            self.keys.append({"type": kind, "key": name, "text": event.text(), "mods": held(event), "repeat": repeat})
+
+        def keyPressEvent(self, event) -> None:
+            self._key("press", event)
+
+        def keyReleaseEvent(self, event) -> None:
+            self._key("release", event)
+
+        def focusNextPrevChild(self, _forward: bool) -> bool:
+            return False  # Tab is a key like any other here
+
+    app = QApplication(sys.argv[:1])
+    first = QWidget()
+    first.setWindowTitle(TITLE_A)
+    patch = QFrame(first)
+    patch.setStyleSheet("background: rgb(%d, %d, %d); border: none;" % PATCH_COLOUR)
+    patch.setGeometry(20, 20, 80, 60)
+    clicks = [0]
+    button = QPushButton("押す", first)
+    button.setGeometry(120, 20, 120, 40)
+    button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    button.clicked.connect(lambda: clicks.__setitem__(0, clicks[0] + 1))
+    pad = Pad(first)
+    pad.setGeometry(260, 20, 360, 150)
+    line = QLineEdit(first)
+    line.setGeometry(20, 190, 600, 34)
+    text = QPlainTextEdit(first)
+    text.setGeometry(20, 240, 300, 180)
+    rows = QListWidget(first)
+    rows.setGeometry(340, 240, 280, 180)
+    rows.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    rows.addItems([f"{number:02d} " + "横に長い行 " * 20 for number in range(1, 61)])
+    second = QWidget()
+    second.setWindowTitle(TITLE_B)
+    other = QLineEdit(second)
+    other.setGeometry(20, 20, 280, 34)
+    widgets = {"patch": patch, "button": button, "pad": pad, "line": line, "text": text, "rows": rows, "other": other}
+    windows = {"a": first, "b": second}
+    for name, widget in widgets.items():
+        widget.setObjectName(name)
+    first.resize(640, 440)
+    first.move(80, 60)
+    second.resize(320, 140)
+    second.move(800, 80)
+    first.show()
+    second.show()
+
+    def state() -> dict:
+        focus = QApplication.focusWidget()
+        geometry = {}
+        for name, widget in widgets.items():
+            origin = widget.mapToGlobal(QPoint(0, 0))
+            geometry[name] = [origin.x(), origin.y(), widget.width(), widget.height()]
+        described = {}
+        for name, window in windows.items():
+            frame, inner = window.frameGeometry(), window.geometry()
+            described[name] = {
+                "id": int(window.winId()), "title": window.windowTitle(),
+                "frame": [frame.x(), frame.y(), frame.width(), frame.height()],
+                "inner": [inner.x(), inner.y(), inner.width(), inner.height()],
+                "shown": window.windowHandle().isExposed(), "active": window.isActiveWindow(),
+                "minimized": window.isMinimized(), "maximized": window.isMaximized(),
+            }
+        return {
+            "pid": os.getpid(), "windows": described, "geometry": geometry,
+            "focus": focus.objectName() if focus is not None else "",
+            "clicks": clicks[0], "mouse": pad.mouse, "wheel": pad.wheel, "keys": pad.keys,
+            "line": line.text(), "text": text.toPlainText(), "other": other.text(),
+            "scroll": [rows.horizontalScrollBar().value(), rows.verticalScrollBar().value()],
+        }
+
+    def reset() -> None:
+        for field in (line, text, other):
+            field.clear()
+        clicks[0] = 0
+        pad.mouse, pad.wheel, pad.keys = [], [], []
+        rows.horizontalScrollBar().setValue(0)
+        rows.verticalScrollBar().setValue(0)
+
+    def obey(command: dict) -> dict:
+        do = command["do"]
+        if do == "reset":
+            reset()
+        elif do == "copy":
+            QApplication.clipboard().setText(command["text"])
+        elif do == "clear_clipboard":
+            QApplication.clipboard().clear()
+        elif do == "clipboard":
+            return {"text": QApplication.clipboard().text()}
+        elif do == "window":
+            getattr(windows[command["name"]], command["call"])()  # showMinimized, showMaximized, showNormal
+        elif do != "state":  # "sleep" is handled after answering
+            raise ValueError(do)
+        return state()
+
+    pending = bytearray()
+
+    def read_commands() -> None:
+        chunk = os.read(0, 1 << 16)
+        if not chunk:  # the tests are gone
+            app.quit()
+            return
+        pending.extend(chunk)
+        while (end := pending.find(b"\n")) >= 0:
+            command = json.loads(bytes(pending[:end]))
+            del pending[: end + 1]
+            answer = {} if command["do"] == "sleep" else obey(command)
+            sys.stdout.write(json.dumps(answer) + "\n")
+            sys.stdout.flush()
+            if command["do"] == "sleep":
+                time.sleep(command["seconds"])  # a busy application: nothing is read meanwhile
+
+    notifier = QSocketNotifier(0, QSocketNotifier.Type.Read)
+    notifier.activated.connect(read_commands)
+    return app.exec()
+
+
+if __name__ == "__main__":  # the tests below start this file as the helper process
+    sys.exit(_show_practice_windows())
+
+import pytest  # noqa: E402
+
+pytest.importorskip("Xlib", reason="the X11 backend needs python-xlib")
+if not os.environ.get("DISPLAY"):
+    pytest.skip("needs an X display (DISPLAY is not set)", allow_module_level=True)
+
+from Xlib import X  # noqa: E402
+from Xlib import display as xdisplay  # noqa: E402
+from Xlib import error as xerror  # noqa: E402
+from Xlib.ext import xinput  # noqa: E402
+
+from hayate.desktop.base import BackendError, Rect, UserInput  # noqa: E402
+from hayate.desktop.keys import NAMED_KEYS  # noqa: E402
+from hayate.desktop.x11 import X11Backend  # noqa: E402
+
+pytestmark = pytest.mark.x11
+
+ROOT = Path(__file__).resolve().parents[1]
+JOURNAL = "_HAYATE_SPARE_KEYCODES"
+IROHA = "いろはにほへとちりぬるをわかよたれそつねならむうゐのおくやまけふこえてあさきゆめみしゑひもせす"
+
+
+# ------------------------------------------------------------------------------ helpers
+def wait_until(condition, timeout: float = 2.0, what: str = "the condition"):
+    """Poll ``condition`` until it returns something true and return that."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = condition()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.01)
+
+
+@contextlib.contextmanager
+def time_limit(seconds: float):
+    """Fail instead of hanging the whole run when an X connection never answers."""
+
+    def expired(*_):
+        raise TimeoutError("the call did not return")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+class Server:
+    """A connection of our own, to see the server's state without asking the backend."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.d = xdisplay.Display(name)
+        self.d.display.error_classes = dict(xerror.xerror_class)  # python-xlib 0.33 hangs on some errors otherwise
+        self.root = self.d.screen().root
+        setup = self.d.display.info
+        self.first, self.count = setup.min_keycode, setup.max_keycode - setup.min_keycode + 1
+
+    def keymap(self) -> list[tuple[int, ...]]:
+        return [tuple(row) for row in self.d.get_keyboard_mapping(self.first, self.count)]
+
+    def keys_down(self) -> list[int]:
+        return [index * 8 + bit for index, bits in enumerate(self.d.query_keymap()) for bit in range(8) if bits >> bit & 1]
+
+    def mask(self) -> int:
+        return self.root.query_pointer().mask
+
+    def size(self) -> tuple[int, int]:
+        geometry = self.root.get_geometry()
+        return (geometry.width, geometry.height)
+
+    def journal(self) -> list[int] | None:
+        found = self.root.get_full_property(self.d.get_atom(JOURNAL), X.AnyPropertyType)
+        return None if found is None else list(found.value)
+
+    def has_window_manager(self) -> bool:
+        check = self.d.get_atom("_NET_SUPPORTING_WM_CHECK")
+        try:
+            named = self.root.get_full_property(check, X.AnyPropertyType)
+            if named is None:
+                return False
+            window = self.d.create_resource_object("window", named.value[0])
+            return window.get_full_property(check, X.AnyPropertyType) is not None
+        except xerror.XError:
+            return False  # the window it names is gone, and the window manager with it
+
+    def is_virtual(self) -> bool:
+        if not self.d.has_extension("XInputExtension"):
+            return False
+        return any(device.name.startswith("Xvfb") for device in self.d.xinput_query_device(xinput.AllDevices).devices)
+
+    def close(self) -> None:
+        self.d.close()
+
+
+class Bench:
+    """The practice windows, running in their own process on ``display``."""
+
+    def __init__(self, display: str) -> None:
+        unwanted = ("QT_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS", "QT_IM_MODULE", "XMODIFIERS")
+        env = {key: value for key, value in os.environ.items() if key not in unwanted}
+        env.update(DISPLAY=display, QT_QPA_PLATFORM="xcb", QT_ENABLE_HIGHDPI_SCALING="0")
+        self.process = subprocess.Popen([sys.executable, __file__], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.wait(lambda s: all(window["shown"] for window in s["windows"].values()), "the practice windows", timeout=30)
+            settled = self.state()
+            for _ in range(100):  # until the window manager has finished placing them
+                time.sleep(0.05)
+                settled, before = self.state(), settled
+                if settled["windows"] == before["windows"]:
+                    break
+        except BaseException:
+            self.close()
+            raise
+
+    def ask(self, do: str, **details) -> dict:
+        assert self.process.stdin is not None and self.process.stdout is not None
+        try:
+            self.process.stdin.write((json.dumps({"do": do, **details}) + "\n").encode())
+            self.process.stdin.flush()
+        except OSError:
+            raise AssertionError("the practice windows are gone") from None
+        if not select.select([self.process.stdout], [], [], 20)[0]:
+            raise AssertionError(f"the practice windows did not answer '{do}'")
+        answer = self.process.stdout.readline()
+        assert answer, "the practice windows are gone"
+        return json.loads(answer)
+
+    def state(self) -> dict:
+        return self.ask("state")
+
+    def wait(self, condition, what: str = "the practice windows to react", timeout: float = 2.0) -> dict:
+        seen: dict = {}
+
+        def check():
+            seen.update(self.state())
+            return seen if condition(seen) else None
+
+        try:
+            return wait_until(check, timeout, what)
+        except AssertionError:
+            shown = {key: value for key, value in seen.items() if key not in ("geometry", "windows")}
+            raise AssertionError(f"timed out waiting for {what}; got {json.dumps(shown, ensure_ascii=False)[:2000]}") from None
+
+    def expect(self, field: str, value) -> dict:
+        """Wait until ``field`` of the state equals ``value``; show the difference if it never does."""
+        seen: dict = {}
+
+        def check():
+            seen.update(self.state())
+            return seen[field] == value
+
+        try:
+            wait_until(check)
+        except AssertionError:
+            assert seen[field] == value
+        return seen
+
+    def rect(self, name: str) -> Rect:
+        return Rect(*self.state()["geometry"][name])
+
+    def center(self, name: str) -> tuple[int, int]:
+        return self.rect(name).center
+
+    def window(self, name: str) -> dict:
+        return self.state()["windows"][name]
+
+    def close(self) -> None:
+        for pipe in (self.process.stdin, self.process.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()  # the helper leaves when its command pipe closes
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+def click(backend: X11Backend, point: tuple[int, int], button: str = "left") -> None:
+    backend.move(*point)
+    backend.mouse_down(button)
+    backend.mouse_up(button)
+
+
+def focus(backend: X11Backend, bench: Bench, name: str) -> None:
+    """Give a field of the practice windows the keyboard, by a click if it does not have it yet."""
+    window = "b" if name == "other" else "a"
+
+    def focused(state: dict) -> bool:
+        return state["focus"] == name and state["windows"][window]["active"]
+
+    if not backend.focus_window(bench.window(window)["id"]):
+        raise AssertionError(f"window {window} could not be brought to the front")
+    if not focused(bench.state()):
+        click(backend, bench.center(name))
+        bench.wait(focused, f"'{name}' to take the keyboard focus")
+
+
+def find_window(backend: X11Backend, handle: int):
+    """The window as ``list_windows`` reports it, or None."""
+    return next((window for window in backend.list_windows() if window.handle == handle), None)
+
+
+def press(backend: X11Backend, *keys: str) -> None:
+    """Press a combination the way the executor does: down in order, up in reverse."""
+    try:
+        for key in keys:
+            backend.key_down(key)
+    finally:
+        for key in reversed(keys):
+            backend.key_up(key)
+
+
+def run_python(code: str, display: str, **kwargs) -> subprocess.Popen:
+    env = {key: value for key, value in os.environ.items() if key not in ("QT_IM_MODULE", "XMODIFIERS")}
+    env.update(DISPLAY=display, QT_QPA_PLATFORM="xcb", QT_ENABLE_HIGHDPI_SCALING="0")
+    return subprocess.Popen([sys.executable, "-c", code], env=env, cwd=ROOT, **kwargs)
+
+
+# ----------------------------------------------------------------------------- fixtures
+@pytest.fixture(scope="module")
+def server():
+    """The display under test, reserved for this run and checked to be left as it was found."""
+    name = os.environ["DISPLAY"]
+    connection = Server(name)
+    if not connection.is_virtual() and os.environ.get("HAYATE_DESKTOP_TESTS") != "1":
+        connection.close()
+        pytest.skip("takes over pointer, keyboard and clipboard: runs on Xvfb, elsewhere only with HAYATE_DESKTOP_TESTS=1")
+    # Two runs on one display would fight over the pointer and the keyboard focus.
+    lock = open(Path(tempfile.gettempdir()) / f"hayate-x11-tests-{name.replace('/', '_')}.lock", "w")
+    try:
+        wait_until(lambda: _try_lock(lock), timeout=120, what="another run of these checks on the same display to finish")
+        keymap, journal = connection.keymap(), connection.journal()
+        yield connection
+        assert connection.keys_down() == [], "keys were left pressed"
+        assert connection.keymap() == keymap, "the keyboard map was not restored"
+        assert connection.journal() == journal, "the record of borrowed key codes was not cleaned up"
+    finally:
+        lock.close()
+        connection.close()
+
+
+def _try_lock(file) -> bool:
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.fixture(scope="module")
+def bench(server):
+    practice = Bench(server.name)
+    yield practice
+    practice.close()
+
+
+@pytest.fixture(scope="module")
+def backend(server):
+    """One long-lived backend, like the application has."""
+    desktop = X11Backend()
+    yield desktop
+    desktop.close()
+
+
+@pytest.fixture(autouse=True)
+def tidy(request, server):
+    """Every check starts on empty practice windows and must leave no key or button pressed."""
+    if "bench" in request.fixturenames:
+        request.getfixturevalue("bench").ask("reset")
+    yield
+    assert server.keys_down() == [], "keys were left pressed"
+    assert not server.mask() & 0x1F00, "mouse buttons were left pressed"
+
+
+# ------------------------------------------------------------------------------- screen
+def test_monitors_describe_the_screen(backend, server):
+    monitors = backend.monitors()
+    width, height = server.size()
+    assert [m.index for m in monitors] == list(range(len(monitors)))
+    assert [m.primary for m in monitors] == [True] + [False] * (len(monitors) - 1)
+    assert all(m.scale == 1.0 and m.rect.width > 0 and m.rect.height > 0 for m in monitors)
+    assert all(Rect(0, 0, width, height).intersection(m.rect) == m.rect for m in monitors)
+    assert backend.monitors() == monitors  # the numbering is stable
+    virtual = backend.virtual_rect()
+    assert virtual.right <= width and virtual.bottom <= height
+    assert backend.primary_monitor() == monitors[0]
+    if len(monitors) == 1:  # Xvfb: one screen that is the whole root window
+        assert virtual == Rect(0, 0, width, height)
+
+
+def test_monitors_without_randr_are_the_root_window(backend, server, monkeypatch):
+    monkeypatch.setattr(backend._display, "has_extension", lambda name: name != "RANDR")
+    width, height = server.size()
+    (monitor,) = backend.monitors()
+    assert (monitor.index, monitor.rect, monitor.primary, monitor.scale) == (0, Rect(0, 0, width, height), True, 1.0)
+
+
+def test_monitors_with_an_old_randr_come_from_the_crtcs(backend, monkeypatch):
+    expected = [(m.rect, m.primary) for m in backend.monitors()]
+    window_class = type(backend._root)
+    if not hasattr(window_class, "xrandr_get_monitors"):
+        pytest.skip("this server's RANDR has no monitor list anyway")
+    monkeypatch.delattr(window_class, "xrandr_get_monitors")  # what python-xlib offers for RANDR < 1.5
+    assert [(m.rect, m.primary) for m in backend.monitors()] == expected
+
+
+def test_capture_shows_what_is_on_the_screen(backend, bench):
+    focus(backend, bench, "line")  # brings the window to the front
+    patch = bench.rect("patch")
+    backend.move(patch.right + 200, patch.bottom + 300)  # the pointer is not part of a capture, but keep it away
+    image = backend.capture(patch)
+    assert image.mode == "RGB" and image.size == (patch.width, patch.height)
+    points = ((0, 0), (patch.width // 2, patch.height // 2), (patch.width - 1, patch.height - 1))
+    assert {image.getpixel(point) for point in points} == {PATCH_COLOUR}
+    around = backend.capture(patch.inflated(3))
+    assert around.size == (patch.width + 6, patch.height + 6)
+    assert around.getpixel((3, 3)) == PATCH_COLOUR and around.getpixel((1, 1)) != PATCH_COLOUR
+
+
+def test_capture_pads_what_lies_off_screen(backend, server):
+    width, height = server.size()
+    whole = backend.capture(Rect(0, 0, width, height))
+    assert whole.size == (width, height)
+    corner = backend.capture(Rect(-10, -20, 50, 60))
+    assert corner.size == (50, 60)
+    assert corner.getpixel((0, 0)) == (0, 0, 0) and corner.getpixel((9, 59)) == (0, 0, 0)
+    assert corner.crop((10, 20, 50, 60)).tobytes() == whole.crop((0, 0, 40, 40)).tobytes()
+    edge = backend.capture(Rect(width - 5, height - 5, 30, 30))
+    assert edge.size == (30, 30) and edge.getpixel((29, 29)) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("rect", [Rect(10, 10, 0, 5), Rect(10, 10, 5, -1), Rect(-500, 0, 100, 100), Rect(0, 100000, 10, 10)])
+def test_capture_refuses_an_area_without_pixels(backend, rect):
+    with pytest.raises(BackendError):
+        backend.capture(rect)
+
+
+# ------------------------------------------------------------------------------ pointer
+def test_move_puts_the_pointer_where_asked(backend, server):
+    width, height = server.size()
+    for point in ((0, 0), (width - 1, height - 1), (width // 2, height // 3), (17, 301)):
+        backend.move(*point)
+        assert backend.cursor_pos() == point
+        pointer = server.root.query_pointer()
+        assert (pointer.root_x, pointer.root_y) == point
+    backend.move(-50, 10**6)  # outside: the server keeps the pointer on the screen
+    assert backend.cursor_pos() == (0, height - 1)
+
+
+def test_left_click_presses_a_button(backend, bench):
+    focus(backend, bench, "line")
+    click(backend, bench.center("button"))
+    bench.expect("clicks", 1)
+    click(backend, bench.center("button"))
+    bench.expect("clicks", 2)
+
+
+def test_each_mouse_button_arrives_as_itself(backend, bench):
+    focus(backend, bench, "line")
+    point = bench.center("pad")
+    for button in ("left", "right", "middle"):
+        click(backend, point, button)
+    state = bench.wait(lambda s: len(s["mouse"]) == 6, "three clicks")
+    assert [(e["type"], e["button"]) for e in state["mouse"]] == [
+        ("press", "left"), ("release", "left"),
+        ("press", "right"), ("release", "right"),
+        ("press", "middle"), ("release", "middle"),
+    ]
+    assert all(e["at"] == list(point) and e["mods"] == [] for e in state["mouse"])
+
+
+def test_two_quick_clicks_are_a_double_click(backend, bench):
+    focus(backend, bench, "line")
+    backend.move(*bench.center("pad"))
+    for _ in range(2):
+        backend.mouse_down("left")
+        backend.mouse_up("left")
+    state = bench.wait(lambda s: len(s["mouse"]) == 4, "a double click")
+    assert [e["type"] for e in state["mouse"]] == ["press", "release", "double", "release"]
+
+
+def test_a_held_button_drags(backend, bench):
+    focus(backend, bench, "line")
+    pad = bench.rect("pad")
+    start, end = (pad.left + 20, pad.top + 20), (pad.left + 120, pad.top + 70)
+    backend.move(*start)
+    backend.mouse_down("left")
+    try:
+        for step in range(1, 6):
+            backend.move(start[0] + step * 20, start[1] + step * 10)
+    finally:
+        backend.mouse_up("left")
+    state = bench.wait(lambda s: s["mouse"] and s["mouse"][-1]["type"] == "release", "the end of the drag")
+    kinds = [e["type"] for e in state["mouse"]]
+    assert kinds[0] == "press" and kinds[-1] == "release" and set(kinds[1:-1]) == {"drag"}
+    assert state["mouse"][0]["at"] == list(start) and state["mouse"][-1]["at"] == list(end)
+
+
+def test_modifiers_held_by_key_down_apply_to_clicks(backend, bench):
+    focus(backend, bench, "line")
+    backend.key_down("ctrl")
+    try:
+        click(backend, bench.center("pad"))
+    finally:
+        backend.key_up("ctrl")
+    state = bench.wait(lambda s: len(s["mouse"]) == 2, "a click")
+    assert state["mouse"][0]["mods"] == ["ctrl"]
+
+
+def test_scroll_turns_the_wheel_the_right_way(backend, bench):
+    focus(backend, bench, "line")
+    backend.move(*bench.center("pad"))
+    backend.scroll(0, 2)  # down
+    backend.scroll(0, -1)  # up
+    backend.scroll(1, 0)  # right
+    backend.scroll(-2, 0)  # left
+    backend.scroll(0, 0)
+    state = bench.wait(lambda s: len(s["wheel"]) >= 6, "six wheel notches")
+    assert state["wheel"] == [[0, -120], [0, -120], [0, 120], [-120, 0], [120, 0], [120, 0]]
+
+
+def test_scroll_moves_the_content(backend, bench):
+    focus(backend, bench, "line")
+    backend.move(*bench.center("rows"))
+    backend.scroll(0, 1)
+    step = bench.wait(lambda s: s["scroll"][1] > 0, "the list to scroll down")["scroll"][1]
+    backend.scroll(0, 2)
+    bench.expect("scroll", [0, 3 * step])
+    backend.scroll(1, 0)
+    bench.wait(lambda s: s["scroll"][0] > 0 and s["scroll"][1] == 3 * step, "the list to scroll right")
+    backend.scroll(-1, -3)
+    bench.expect("scroll", [0, 0])
+
+
+def test_an_unknown_mouse_button_is_refused(backend):
+    with pytest.raises(BackendError, match="Unknown mouse button"):
+        backend.mouse_down("fourth")
+    with pytest.raises(BackendError, match="Unknown mouse button"):
+        backend.mouse_up("fourth")
+    backend.mouse_up("left")  # releasing what is not held is harmless
+
+
+# ----------------------------------------------------------------------------- keyboard
+def test_typing_ascii(backend, bench):
+    focus(backend, bench, "line")
+    text = "Hello, World! 0123456789 ~`!@#$%^&*()_+-={}[]|\\:;\"'<>,.?/ aAzZ"
+    backend.type_text(text)
+    bench.expect("line", text)
+
+
+def test_typing_japanese_symbols_and_emoji(backend, bench):
+    focus(backend, bench, "line")
+    text = "日本語のテキスト、ｶﾅ、「全角」！ café ½ € → ✓ 🎉👍🏽 終わり。"
+    backend.type_text(text)
+    bench.expect("line", text)
+
+
+def test_typing_newlines_and_tabs(backend, bench):
+    focus(backend, bench, "text")
+    backend.type_text("一行目\n\t二行目\r\nthird line\n")
+    bench.expect("text", "一行目\n\t二行目\nthird line\n")
+
+
+def test_typing_goes_on_where_the_last_call_stopped(backend, bench):
+    focus(backend, bench, "line")
+    for piece in ("あい", "いう", "う", "", "abc", "cあ"):
+        backend.type_text(piece)
+    bench.expect("line", "あいいううabccあ")
+
+
+def test_typing_more_different_characters_than_there_are_spare_key_codes(backend, bench):
+    focus(backend, bench, "line")
+    text = IROHA + "、" + IROHA[::-1]
+    backend.type_text(text)
+    bench.expect("line", text)
+
+
+def test_typing_into_a_busy_application(backend, bench):
+    """Borrowed key codes must not get new symbols before the application has read the old keys."""
+    focus(backend, bench, "line")
+    bench.ask("sleep", seconds=0.4)
+    backend.type_text(IROHA)
+    bench.expect("line", IROHA)
+
+
+def test_repeated_characters_are_separate_key_presses(backend, bench):
+    focus(backend, bench, "pad")
+    backend.type_text("aaa")
+    backend.type_text("a")
+    backend.type_text("ああ")
+    state = bench.wait(lambda s: len(s["keys"]) == 12, "six key presses and releases")
+    assert [k["type"] for k in state["keys"]] == ["press", "release"] * 6
+    assert "".join(k["text"] for k in state["keys"] if k["type"] == "press") == "aaaaああ"
+    assert not any(k["repeat"] for k in state["keys"])
+
+
+def test_typing_skips_what_is_not_text(backend, bench):
+    focus(backend, bench, "line")
+    backend.type_text("")
+    backend.type_text("a\x00b\x07c\x7f\u0085d")
+    bench.expect("line", "abcd")
+
+
+def test_shortcut_then_typing_replaces_the_selection(backend, bench):
+    focus(backend, bench, "line")
+    backend.type_text("old text")
+    bench.expect("line", "old text")
+    press(backend, "ctrl", "a")
+    backend.type_text("新")
+    bench.expect("line", "新")
+
+
+def test_shift_and_a_letter_types_the_capital(backend, bench):
+    focus(backend, bench, "line")
+    press(backend, "shift", "a")
+    press(backend, "b")
+    press(backend, "shift", "1")
+    bench.expect("line", "Ab!")
+
+
+def test_keys_that_need_shift_get_it_by_themselves(backend, bench):
+    focus(backend, bench, "line")
+    for key in ("?", "A", "+", "a", "/"):
+        press(backend, key)
+    press(backend, "shift", "?")  # already held: must not be released by the key
+    press(backend, "A", "B")  # two at once share the Shift
+    bench.expect("line", "?A+a/?AB")
+
+
+def test_shortcuts_arrive_with_their_modifiers(backend, bench):
+    focus(backend, bench, "pad")
+    press(backend, "ctrl", "shift", "t")
+    press(backend, "alt", "enter")
+    press(backend, "ctrl", "+")
+    press(backend, "f5")
+    state = bench.wait(lambda s: sum(k["type"] == "release" for k in s["keys"]) == 9, "four shortcuts")
+    pressed = [(k["key"], k["mods"]) for k in state["keys"] if k["type"] == "press"]
+    assert pressed == [
+        ("Key_Control", ["ctrl"]), ("Key_Shift", ["ctrl", "shift"]), ("Key_T", ["ctrl", "shift"]),
+        ("Key_Alt", ["alt"]), ("Key_Return", ["alt"]),
+        ("Key_Control", ["ctrl"]), ("Key_Shift", ["ctrl", "shift"]), ("Key_Plus", ["ctrl", "shift"]),
+        ("Key_F5", []),
+    ]
+
+
+QT_NAMES = {
+    "enter": "Key_Return", "esc": "Key_Escape", "tab": "Key_Tab", "space": "Key_Space", "backspace": "Key_Backspace",
+    "delete": "Key_Delete", "insert": "Key_Insert", "home": "Key_Home", "end": "Key_End", "pageup": "Key_PageUp",
+    "pagedown": "Key_PageDown", "up": "Key_Up", "down": "Key_Down", "left": "Key_Left", "right": "Key_Right",
+    "ctrl": "Key_Control", "shift": "Key_Shift", "alt": "Key_Alt", "win": "Key_Meta",
+    "printscreen": "Key_Print", "capslock": "Key_CapsLock", "numlock": "Key_NumLock", "scrolllock": "Key_ScrollLock",
+    "pause": "Key_Pause", "menu": "Key_Menu",
+    "volumeup": "Key_VolumeUp", "volumedown": "Key_VolumeDown", "volumemute": "Key_VolumeMute",
+    "medianext": "Key_MediaNext", "mediaprev": "Key_MediaPrevious", "mediaplaypause": "Key_MediaPlay",
+    "hankaku_zenkaku": "Key_Zenkaku_Hankaku", "henkan": "Key_Henkan", "muhenkan": "Key_Muhenkan",
+    "kana": "Key_Hiragana_Katakana",
+    **{f"f{number}": f"Key_F{number}" for number in range(1, 25)},
+}
+# Keys a window manager or desktop acts on itself (openbox answers Print with a dialog that takes the focus).
+TAKEN_BY_DESKTOPS = {"win", "printscreen", "volumeup", "volumedown", "volumemute", "medianext", "mediaprev", "mediaplaypause"}
+
+
+def press_named_keys(backend, bench, server, names) -> None:
+    """Press each key once (lock keys twice, to leave them as they were) and check which key arrives."""
+    locks = server.mask() & (X.LockMask | X.Mod2Mask)
+    arrived = {}
+    for name in names:
+        before = sum(k["type"] == "press" for k in bench.state()["keys"])
+        for _ in range(2 if name.endswith("lock") else 1):
+            backend.key_down(name)
+            backend.key_up(name)
+        try:
+            state = bench.wait(lambda s: sum(k["type"] == "press" for k in s["keys"]) > before, timeout=1.0)
+            arrived[name] = [k["key"] for k in state["keys"] if k["type"] == "press"][before]
+        except AssertionError:
+            arrived[name] = None
+    assert arrived == {name: QT_NAMES[name] for name in names}
+    assert server.mask() & (X.LockMask | X.Mod2Mask) == locks
+
+
+def test_the_named_keys_arrive_as_themselves(backend, bench, server):
+    assert set(QT_NAMES) == set(NAMED_KEYS)
+    focus(backend, bench, "pad")
+    press_named_keys(backend, bench, server, sorted(set(NAMED_KEYS) - TAKEN_BY_DESKTOPS))
+
+
+def test_an_unknown_key_is_refused(backend, bench):
+    focus(backend, bench, "line")
+    for key in ("nonsense", "", "ab", "\x01"):
+        with pytest.raises(BackendError, match="Unknown key"):
+            backend.key_down(key)
+        with pytest.raises(BackendError, match="Unknown key"):
+            backend.key_up(key)
+    backend.key_up("a")  # releasing what is not held is harmless
+    backend.type_text("ok")
+    bench.expect("line", "ok")
+
+
+def test_a_key_pressed_twice_goes_down_once(backend, bench):
+    focus(backend, bench, "pad")
+    backend.key_down("x")
+    backend.key_down("x")
+    backend.key_up("x")
+    backend.key_up("x")
+    state = bench.wait(lambda s: any(k["type"] == "release" for k in s["keys"]), "the key to come up")
+    assert [(k["type"], k["key"], k["repeat"]) for k in state["keys"]] == [("press", "Key_X", False), ("release", "Key_X", False)]
+
+
+# ---------------------------------------------------------------------------- clipboard
+def test_clipboard_text_comes_back(backend):
+    for text in ("plain", "日本語のテキスト ✓ 🎉\n二行目\tタブ", ""):
+        backend.set_clipboard_text(text)
+        assert backend.get_clipboard_text() == text
+
+
+def test_an_application_pastes_what_was_set(backend, bench):
+    text = "貼り付けるテキスト 🎉 with ASCII"
+    backend.set_clipboard_text(text)
+    assert bench.ask("clipboard")["text"] == text
+    focus(backend, bench, "line")
+    press(backend, "ctrl", "v")
+    bench.expect("line", text)
+
+
+def test_text_copied_by_an_application_is_read(backend, bench):
+    bench.ask("copy", text="アプリがコピーした text ✓")
+    assert backend.get_clipboard_text() == "アプリがコピーした text ✓"
+    focus(backend, bench, "line")
+    backend.type_text("選んでコピー")
+    bench.expect("line", "選んでコピー")
+    press(backend, "ctrl", "a")
+    press(backend, "ctrl", "c")
+    wait_until(lambda: backend.get_clipboard_text() == "選んでコピー", what="the copy to reach the clipboard")
+    backend.set_clipboard_text("ours again")
+    assert bench.ask("clipboard")["text"] == "ours again"
+
+
+def test_a_clipboard_without_text_reads_as_none(backend, bench):
+    bench.ask("copy", text="something")
+    bench.ask("clear_clipboard")
+    assert backend.get_clipboard_text() is None
+
+
+def test_long_clipboard_text_is_transferred_in_pieces(backend, bench):
+    text = "".join(f"{number:06d} 長いテキスト\n" for number in range(60000))  # larger than one X request
+    backend.set_clipboard_text(text)
+    assert bench.ask("clipboard")["text"] == text
+    bench.ask("copy", text=text[::-1])
+    assert backend.get_clipboard_text() == text[::-1]
+
+
+SAME_PROCESS = """
+import json, threading, time
+from PySide6.QtWidgets import QApplication
+from hayate.desktop.x11 import X11Backend
+
+app = QApplication([])
+backend = X11Backend()
+backend.set_clipboard_text("同じプロセス ✓")
+started = time.monotonic()
+seen = QApplication.clipboard().text()
+took = time.monotonic() - started
+QApplication.clipboard().setText("Qt から")
+read = []
+worker = threading.Thread(target=lambda: read.append(backend.get_clipboard_text()))
+worker.start()
+while worker.is_alive():  # the worker thread reads while the interface thread runs its event loop
+    app.processEvents()
+    time.sleep(0.005)
+backend.close()
+print(json.dumps({"seen": seen, "took": took, "read": read[0]}))
+"""
+
+
+def test_the_clipboard_works_inside_a_qt_application(server):
+    """Hayate's own windows live in the backend's process; a paste there must not wait for the backend."""
+    process = run_python(SAME_PROCESS, server.name, stdout=subprocess.PIPE)
+    out, _ = process.communicate(timeout=60)
+    assert process.returncode == 0
+    result = json.loads(out)
+    assert result["seen"] == "同じプロセス ✓" and result["read"] == "Qt から"
+    assert result["took"] < 1.0
+
+
+# ------------------------------------------------------------------------------ windows
+@pytest.fixture
+def managed(server):
+    if not server.has_window_manager():
+        pytest.skip("needs a window manager")
+
+
+def test_windows_are_listed_with_what_they_are(backend, bench, managed):
+    state = bench.state()
+    listed = {window.handle: window for window in backend.list_windows()}
+    for name, title in (("a", TITLE_A), ("b", TITLE_B)):
+        shown = state["windows"][name]
+        window = listed[shown["id"]]
+        assert window.title == title
+        assert window.pid == state["pid"]
+        assert window.app == os.path.basename(os.path.realpath(sys.executable))
+        assert window.rect == Rect(*shown["frame"])
+        assert window.rect.intersection(Rect(*shown["inner"])) == Rect(*shown["inner"])
+        assert not window.minimized and not window.maximized
+
+
+def test_focus_window_brings_a_window_to_the_front(backend, bench, managed):
+    a, b = bench.window("a")["id"], bench.window("b")["id"]
+    for wanted, other, name in ((b, a, "b"), (a, b, "a")):
+        assert backend.focus_window(wanted) is True
+        bench.wait(lambda s: s["windows"][name]["active"], f"window {name} to become active")
+        handles = [window.handle for window in backend.list_windows()]
+        assert handles.index(wanted) < handles.index(other)
+        foreground = backend.foreground_window()
+        assert foreground is not None and foreground.handle == wanted and foreground.foreground
+        assert [window.handle for window in backend.list_windows() if window.foreground] == [wanted]
+
+
+def test_typing_goes_to_the_focused_window(backend, bench, managed):
+    focus(backend, bench, "other")
+    backend.type_text("二番目")
+    focus(backend, bench, "line")
+    backend.type_text("一番目")
+    state = bench.expect("line", "一番目")
+    assert state["other"] == "二番目"
+
+
+def test_a_click_right_after_long_typing_is_not_overtaken(backend, bench, managed):
+    """Every borrowed key code keeps the window manager busy for a while; what follows has to wait for it."""
+    focus(backend, bench, "line")
+    backend.type_text(IROHA)
+    assert backend.focus_window(bench.window("b")["id"]) is True
+    click(backend, bench.center("other"))
+    backend.type_text("次")
+    state = bench.expect("other", "次")
+    assert state["line"] == IROHA
+
+
+def test_focus_window_restores_a_minimized_window(backend, bench, managed):
+    b = bench.window("b")["id"]
+    bench.ask("window", name="b", call="showMinimized")
+    wait_until(lambda: find_window(backend, b).minimized, what="the window to be minimized")
+    assert backend.foreground_window() is None or backend.foreground_window().handle != b
+    assert backend.focus_window(b) is True
+    bench.wait(lambda s: s["windows"]["b"]["active"] and not s["windows"]["b"]["minimized"], "the window to come back")
+    assert not find_window(backend, b).minimized
+
+
+def test_a_maximized_window_is_reported_as_such(backend, bench, server, managed):
+    a = bench.window("a")["id"]
+    bench.ask("window", name="a", call="showMaximized")
+    try:
+        wait_until(lambda: find_window(backend, a).maximized, what="the window to be maximized")
+        assert find_window(backend, a).rect.width == server.size()[0]
+    finally:
+        bench.ask("window", name="a", call="showNormal")
+    wait_until(lambda: not find_window(backend, a).maximized, what="the window to be normal again")
+
+
+def test_focus_window_reports_a_window_that_does_not_exist(backend):
+    assert backend.focus_window(0x7FFFFFF) is False
+
+
+# ------------------------------------------------------------------- the takeover watch
+def test_poll_user_input_follows_the_pointer_from_another_thread(backend):
+    path = [(100 + step * 7, 200 + step * 3) for step in range(60)]
+    seen: list[UserInput] = []
+    failures: list[BaseException] = []
+    stop = threading.Event()
+
+    def watch():
+        try:
+            while not stop.is_set():
+                seen.append(backend.poll_user_input())
+                time.sleep(0.002)
+        except BaseException as exc:  # noqa: BLE001 (reported by the assertion below)
+            failures.append(exc)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        for point in path:
+            backend.move(*point)
+            time.sleep(0.004)
+    finally:
+        stop.set()
+        watcher.join()
+    assert not failures
+    assert {sample.cursor for sample in seen} <= set(path) | {seen[0].cursor}
+    assert len({sample.cursor for sample in seen}) > 10
+    assert not any(sample.escape_down for sample in seen)
+    assert backend.poll_user_input() == UserInput(path[-1], False)
+
+
+def test_poll_user_input_sees_escape_held(backend, bench):
+    focus(backend, bench, "pad")
+    backend.key_down("esc")
+    try:
+        assert backend.poll_user_input().escape_down is True
+    finally:
+        backend.key_up("esc")
+    assert backend.poll_user_input().escape_down is False
+
+
+def test_poll_user_input_survives_losing_its_connection(backend):
+    backend.move(40, 50)
+    assert backend.poll_user_input().cursor == (40, 50)
+    backend._poll_display.display.socket.close()  # what a restarted or dying server looks like
+    backend.move(60, 70)
+    assert backend.poll_user_input().cursor == (40, 50)  # the last known value, without raising
+    assert backend.poll_user_input().cursor == (60, 70)  # reconnected
+
+
+# -------------------------------------------------------------------------- open_target
+PROGRAM = """#!{python}
+import json, os, sys
+with open({report!r} + ".tmp", "w") as out:
+    leader = os.getsid(0) == os.getpid()
+    json.dump({{"args": sys.argv[1:], "leader": leader, "display": os.environ.get("DISPLAY"), "cwd": os.getcwd()}}, out)
+os.replace({report!r} + ".tmp", {report!r})
+sys.exit({status})
+"""
+
+
+def install(folder: Path, name: str, report: Path, status: int = 0) -> None:
+    script = folder / name
+    script.write_text(PROGRAM.format(python=sys.executable, report=str(report), status=status))
+    script.chmod(0o755)
+
+
+def read_report(report: Path) -> dict:
+    wait_until(report.exists, timeout=10, what="the started program to report")
+    return json.loads(report.read_text())
+
+
+def test_open_target_starts_a_program_by_name(backend, server, tmp_path, monkeypatch):
+    install(tmp_path, "hayate-practice-app", tmp_path / "report.json")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    backend.open_target("  hayate-practice-app ")
+    report = read_report(tmp_path / "report.json")
+    assert report == {"args": [], "leader": True, "display": server.name, "cwd": os.path.expanduser("~")}
+
+
+def test_open_target_opens_a_real_application(backend, bench, managed):
+    if shutil.which("xterm") is None:
+        pytest.skip("needs xterm")
+    before = {window.handle for window in backend.list_windows()}
+    backend.open_target("xterm")
+    (terminal,) = wait_until(
+        lambda: [window for window in backend.list_windows() if window.handle not in before and window.app == "xterm"],
+        timeout=10, what="the terminal window",
+    )
+    try:
+        assert terminal.pid > 0
+    finally:
+        os.kill(terminal.pid, signal.SIGTERM)
+    wait_until(lambda: find_window(backend, terminal.handle) is None, timeout=10, what="the terminal to close")
+
+
+def test_open_target_hands_files_and_links_to_xdg_open(backend, tmp_path, monkeypatch):
+    report = tmp_path / "report.json"
+    install(tmp_path, "xdg-open", report)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    document, dated = tmp_path / "報告 書.txt", tmp_path / "memo:12月.txt"
+    document.write_text("x")
+    dated.write_text("x")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for target, handed in (
+        ("https://example.com/a b?q=1&r=日本", "https://example.com/a b?q=1&r=日本"),
+        ("mailto:someone@example.com", "mailto:someone@example.com"),
+        (str(document), str(document)),
+        ("報告 書.txt", str(document)),
+        ("~/報告 書.txt", str(document)),
+        ("memo:12月.txt", str(dated)),  # a file, although it reads like a link
+        (str(tmp_path), str(tmp_path)),
+    ):
+        report.unlink(missing_ok=True)
+        backend.open_target(target)
+        assert read_report(report)["args"] == [handed]
+
+
+def test_open_target_never_splits_or_interprets_the_target(backend, tmp_path, monkeypatch):
+    install(tmp_path, "xdg-open", tmp_path / "opened.json")
+    install(tmp_path, "hayate-practice-app", tmp_path / "started.json")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    not_programs = ("hayate-practice-app --flag", "hayate-practice-app; touch pwned", "$(hayate-practice-app)", "no-such-program", "")
+    for target in not_programs:
+        with pytest.raises(BackendError, match="Could not find"):
+            backend.open_target(target)
+    script = tmp_path / "hayate-practice-app"
+    backend.open_target(str(script))  # written as a path it is a file to open, not a program to run
+    assert read_report(tmp_path / "opened.json")["args"] == [str(script)]
+    assert not (tmp_path / "started.json").exists()
+
+
+def test_open_target_reports_what_xdg_open_cannot_do(backend, tmp_path, monkeypatch):
+    document = tmp_path / "file.txt"
+    document.write_text("x")
+    monkeypatch.setenv("PATH", str(tmp_path))  # no xdg-open here
+    with pytest.raises(BackendError, match="xdg-open is not installed"):
+        backend.open_target(str(document))
+    with pytest.raises(BackendError, match="xdg-open is not installed"):
+        backend.open_target("https://example.com/")
+    install(tmp_path, "xdg-open", tmp_path / "report.json", status=3)
+    with pytest.raises(BackendError, match="could not open"):
+        backend.open_target(str(document))
+
+
+# ---------------------------------------------------------------------------- lifecycle
+def test_close_is_final_and_can_be_repeated(server):
+    desktop = X11Backend()
+    assert desktop.name == "x11" and desktop.supports_capture_exclusion is False
+    assert desktop.element_at(10, 10) is None and desktop.focused_element() is None
+    desktop.set_clipboard_text("kept by the helper")
+    helper = desktop._clipboard._process
+    last = desktop.poll_user_input()
+    desktop.close()
+    desktop.close()
+    assert helper.poll() is not None  # the clipboard helper has left
+    assert desktop.poll_user_input() == last
+    calls = (desktop.monitors, desktop.cursor_pos, desktop.list_windows, lambda: desktop.type_text("x"), lambda: desktop.move(1, 1))
+    for call in calls:
+        with pytest.raises(BackendError, match="closed"):
+            call()
+
+
+def test_close_gives_the_keyboard_back(server, backend, bench):
+    focus(backend, bench, "line")
+    keymap, journal = server.keymap(), server.journal()
+    desktop = X11Backend()
+    desktop.type_text("かきくけこ")
+    assert server.keymap() != keymap and server.journal() != journal  # key codes are borrowed
+    desktop.key_down("shift")
+    desktop.key_down("henkan")
+    desktop.move(*bench.center("patch"))  # where a stray button press does nothing
+    desktop.mouse_down("right")
+    assert server.keys_down() and server.mask() & X.Button3Mask
+    desktop.close()
+    assert server.keys_down() == [] and not server.mask() & X.Button3Mask
+    assert server.keymap() == keymap and server.journal() == journal
+    bench.expect("line", "かきくけこ")
+
+
+def test_close_works_after_an_interrupted_call(server, backend, bench):
+    focus(backend, bench, "line")
+    keymap, journal = server.keymap(), server.journal()
+    desktop = X11Backend()
+    desktop.type_text("さしすせそ")
+    desktop.key_down("shift")
+    desktop._display.display.recv_active = 1  # what Ctrl+C in the middle of a reply leaves behind in python-xlib
+    with time_limit(10):
+        desktop.close()
+    assert server.keys_down() == []
+    assert server.keymap() == keymap and server.journal() == journal
+
+
+KILLED = """
+import time
+from hayate.desktop.x11 import X11Backend
+
+backend = X11Backend()
+backend.type_text("たちつ")
+backend.key_down("shift")
+backend.mouse_down("left")
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def test_what_a_killed_instance_left_behind_is_cleaned_up(server, backend, bench):
+    focus(backend, bench, "line")
+    backend.move(*bench.center("patch"))  # where a stray button press does nothing
+    keymap, journal = server.keymap(), server.journal()
+    process = run_python(KILLED, server.name, stdout=subprocess.PIPE)
+    try:
+        assert process.stdout.readline().strip() == b"ready"
+    finally:
+        process.kill()
+        process.wait()
+    assert server.keymap() != keymap and server.keys_down() and server.mask() & X.Button1Mask
+    desktop = X11Backend()
+    try:
+        assert server.keys_down() == [] and not server.mask() & X.Button1Mask  # let go when the next one starts
+        desktop.type_text("てと")  # borrowing key codes gives back the dead instance's first
+    finally:
+        desktop.close()
+    assert server.keymap() == keymap and server.journal() == journal
+    bench.expect("line", "たちつてと")
+
+
+def test_two_backends_do_not_take_each_others_key_codes(server, backend, bench):
+    focus(backend, bench, "line")
+    keymap = server.keymap()
+    backend.type_text("あ")
+    desktop = X11Backend()
+    try:
+        desktop.type_text("い")
+        backend.type_text("あう")
+        desktop.type_text("いえ")
+    finally:
+        desktop.close()
+    backend.type_text("あお")
+    bench.expect("line", "あいあういえあお")
+    mine = server.keymap()
+    assert mine != keymap or backend._keyboard._spares  # the long-lived backend still holds its key codes
+
+
+def test_a_refused_request_is_an_error_not_a_hang(backend):
+    """python-xlib 0.33 cannot decode BadValue once RANDR is loaded and then spins forever."""
+    with time_limit(10):
+        with pytest.raises(xerror.BadValue):
+            backend._display.get_keyboard_mapping(1, 1)  # key code 1 never exists
+        assert backend.cursor_pos() == backend.cursor_pos()
+
+
+def test_a_missing_display_is_reported(monkeypatch):
+    with pytest.raises(BackendError, match="Could not connect"):
+        X11Backend(":4711")
+
+
+# ------------------------------------------------- a private server without window manager
+@pytest.fixture(scope="module")
+def bare():
+    """A private Xvfb without a window manager: (server, practice windows, backend)."""
+    xvfb = shutil.which("Xvfb")
+    if xvfb is None:
+        pytest.skip("needs Xvfb")
+    read_end, write_end = os.pipe()
+    process = subprocess.Popen(
+        [xvfb, "-displayfd", str(write_end), "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
+        pass_fds=[write_end], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    os.close(write_end)
+    try:
+        if not select.select([read_end], [], [], 20)[0]:
+            pytest.skip("Xvfb did not start")
+        name = ":" + os.read(read_end, 64).decode().strip()
+        connection = Server(name)
+        practice = Bench(name)
+        desktop = X11Backend(name)
+        try:
+            yield connection, practice, desktop
+        finally:
+            desktop.close()
+            practice.close()
+            connection.close()
+    finally:
+        os.close(read_end)
+        process.terminate()
+        process.wait()
+
+
+def test_without_a_window_manager_windows_are_still_found_and_focused(bare):
+    _, bench, backend = bare
+    state = bench.state()
+    a, b = state["windows"]["a"], state["windows"]["b"]
+    listed = {window.handle: window for window in backend.list_windows()}
+    assert set(listed) == {a["id"], b["id"]}
+    assert listed[a["id"]].title == TITLE_A and listed[a["id"]].pid == state["pid"]
+    assert listed[a["id"]].rect == Rect(*a["inner"]) and listed[b["id"]].rect == Rect(*b["inner"])
+    for wanted, other, field in ((b, a, "other"), (a, b, "line")):
+        assert backend.focus_window(wanted["id"]) is True
+        assert [window.handle for window in backend.list_windows()] == [wanted["id"], other["id"]]
+        foreground = backend.foreground_window()
+        assert foreground is not None and foreground.handle == wanted["id"] and foreground.foreground
+        click(backend, bench.center(field))
+        bench.wait(lambda s: s["focus"] == field, "the field to take the focus")
+        backend.type_text(f"窓 {field}")
+        bench.expect(field, f"窓 {field}")
+    assert backend.focus_window(0x7FFFFFF) is False
+
+
+def bare_focus(bare, name: str = "line"):
+    server, bench, backend = bare
+    bench.ask("reset")
+    assert backend.focus_window(bench.window("a")["id"])
+    click(backend, bench.center(name))
+    bench.wait(lambda s: s["focus"] == name, "the field to take the focus")
+    return server, bench, backend
+
+
+def test_every_named_key_can_be_pressed(bare):
+    server, bench, backend = bare_focus(bare, "pad")
+    press_named_keys(backend, bench, server, sorted(NAMED_KEYS))
+
+
+def test_a_left_handed_mouse_still_clicks_left(bare):
+    server, bench, backend = bare_focus(bare)
+    mapping = list(server.d.get_pointer_mapping())
+    swapped = [3, 2, 1] + mapping[3:]
+    server.d.set_pointer_mapping(swapped)
+    server.d.sync()
+    try:
+        point = bench.center("pad")
+        for button in ("left", "right"):
+            click(backend, point, button)
+        backend.scroll(0, 1)
+        state = bench.wait(lambda s: len(s["mouse"]) == 4 and s["wheel"], "two clicks and a wheel notch")
+        assert [(e["type"], e["button"]) for e in state["mouse"]] == [
+            ("press", "left"), ("release", "left"), ("press", "right"), ("release", "right"),
+        ]
+        assert state["wheel"] == [[0, -120]]
+    finally:
+        server.d.set_pointer_mapping(mapping)
+        server.d.sync()
+
+
+def test_typing_with_caps_lock_on_keeps_the_case(bare):
+    server, bench, backend = bare_focus(bare)
+    press(backend, "capslock")
+    assert server.mask() & X.LockMask
+    try:
+        backend.type_text("Hello World, é É あ ab")
+        bench.expect("line", "Hello World, é É あ ab")
+        assert server.mask() & X.LockMask  # still on for the user
+    finally:
+        press(backend, "capslock")
+    assert not server.mask() & X.LockMask
+
+
+def set_layout(server: Server, *arguments: str) -> None:
+    setxkbmap = shutil.which("setxkbmap")
+    if setxkbmap is None:
+        pytest.skip("needs setxkbmap")
+    done = subprocess.run([setxkbmap, "-display", server.name, *arguments], capture_output=True, timeout=30, check=False)
+    if done.returncode != 0:
+        pytest.skip(f"setxkbmap cannot load this layout: {done.stderr.decode(errors='replace').strip()}")
+
+
+@pytest.mark.parametrize("layout", ["jp", "de", "fr"])
+def test_typing_does_not_depend_on_the_keyboard_layout(bare, layout):
+    server, bench, backend = bare_focus(bare)
+    text = "Hello, World! @[]{}:;^~\\|_\"'#&*()+-=<>?/ yzYZ äöüß éàç 日本語 🎉"
+    try:
+        backend.type_text("あ")  # borrow key codes on the old layout first
+        set_layout(server, "-layout", layout)
+        backend.type_text(text)
+        bench.expect("line", "あ" + text)
+        press(backend, "ctrl", "a")
+        press(backend, "shift", "a")
+        press(backend, "?")
+        bench.expect("line", "A?")
+    finally:
+        set_layout(server, "-layout", "us")
+
+
+def test_typing_while_the_second_layout_group_is_active(bare):
+    server, bench, backend = bare_focus(bare)
+    try:
+        set_layout(server, "-layout", "us,ru")
+        spare = next(code for code, row in enumerate(server.keymap(), server.first) if not any(row))
+        server.d.change_keyboard_mapping(spare, [(0xFE08, 0xFE08)])  # ISO_Next_group
+        server.d.sync()
+        server.d.xtest_fake_input(X.KeyPress, spare)
+        server.d.xtest_fake_input(X.KeyRelease, spare)
+        server.d.sync()
+        if server.mask() >> 13 & 3 != 1:
+            pytest.skip("could not switch to the second layout group")
+        backend.type_text("Hello привет, Мир! 123 日本")
+        bench.expect("line", "Hello привет, Мир! 123 日本")
+        press(backend, "ctrl", "a")
+        press(backend, "shift", "a")
+        bench.expect("line", "A")
+    finally:
+        set_layout(server, "-layout", "us")
+
+
+def test_several_monitors_are_numbered_primary_first(bare):
+    """Last here: the practice windows' toolkit sees its screens come and go."""
+    server, _, backend = bare
+    xrandr = shutil.which("xrandr")
+    if xrandr is None:
+        pytest.skip("needs xrandr")
+    (whole,) = backend.monitors()
+    half, height = whole.rect.width // 2, whole.rect.height
+    wanted = {  # name -> (place, what xrandr calls it, the outputs it shows)
+        "main": (Rect(half, 0, half, 500), "*main", whole.name),  # the star makes it the primary one
+        "west": (Rect(0, 0, half, height), "west", "none"),
+        "copy": (Rect(0, 0, half, height), "copy", "none"),  # shows the same pixels as "west"
+        "south": (Rect(half, 500, half, height - 500), "south", "none"),
+    }
+    added = []
+    try:
+        for name, (rect, spelled, outputs) in wanted.items():
+            size = f"{rect.width}/{rect.width // 4}x{rect.height}/{rect.height // 4}+{rect.left}+{rect.top}"
+            command = [xrandr, "-d", server.name, "--setmonitor", spelled, size, outputs]
+            if subprocess.run(command, capture_output=True, timeout=30, check=False).returncode != 0:
+                pytest.skip("this server cannot be given several monitors")
+            added.append(name)
+        monitors = backend.monitors()
+        assert [(m.index, m.rect, m.primary, m.scale) for m in monitors] == [
+            (0, wanted["main"][0], True, 1.0), (1, wanted["west"][0], False, 1.0), (2, wanted["south"][0], False, 1.0),
+        ]
+        assert [m.name for m in monitors if m.index != 1] == ["main", "south"]
+        assert backend.primary_monitor().name == "main" and backend.virtual_rect() == whole.rect
+        assert backend.capture(monitors[2].rect).size == (half, height - 500)
+    finally:
+        for name in added:
+            subprocess.run([xrandr, "-d", server.name, "--delmonitor", name], capture_output=True, timeout=30, check=False)
+    assert backend.monitors() == [whole]

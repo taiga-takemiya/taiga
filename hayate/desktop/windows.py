@@ -11,6 +11,7 @@ Importing this module is harmless on any OS. Constructing ``WindowsBackend`` nee
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import subprocess
 import sys
@@ -25,6 +26,8 @@ from PIL import Image
 
 from . import win32, win_uia
 from .base import BackendError, DesktopBackend, ElementInfo, Monitor, MouseButton, Rect, UserInput, WindowInfo
+
+log = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
@@ -53,15 +56,14 @@ _NO_FOREGROUND_WAIT_S = 0.3  # a switch between windows reports "no foreground w
 _CLIPBOARD_WAIT_S = 0.3
 _CLIPBOARD_RETRY_S = 0.03
 _TEXT_BATCH = 100  # typing steps per SendInput call; each step is a key-down and a key-up
+_PAIR_PAUSE_S = 0.05  # before a character outside the BMP, so that it cannot overtake the keys sent before it
 _IME_TIMEOUT_MS = 100
-_IME_REOPEN_DELAY_S = 0.03
-_IME_SETTLE_S = 0.1  # for a composition to end and the IME's suggestion window to leave the screen
-_IME_QUIET_S = 1.0  # agent input closer together than this leaves the user no time to type
+_IME_SETTLE_S = 0.2  # after switching an IME off; on the test machines its suggestion window was gone after 0.1 s
 _RESTORE_WAIT_S = 0.5
 _FOREGROUND_WAIT_S = 0.6
 _HUNG_PROBE_MS = 200
 _SHELL_TIMEOUT_S = 20.0
-_START_APPS_TIMEOUT_S = 6.0
+_START_APPS_TIMEOUT_S = 15.0  # generous: with 6 s the first query on a busy test machine once came back empty
 _START_APPS_KEEP_S = 300.0
 _START_APPS_RETRY_S = 30.0
 _CAPTURE_EXCLUSION_BUILD = 19041  # Windows 10 2004 introduced WDA_EXCLUDEFROMCAPTURE
@@ -102,7 +104,6 @@ class _Press:
     down: win32.INPUT
     up: win32.INPUT
     shift: "_Press | None" = None  # Shift pressed around the key because its character needs it
-    ime_window: int = 0  # IME that was closed for this key and is opened again on release
 
     def down_events(self) -> list[win32.INPUT]:
         return [self.shift.down, self.down] if self.shift else [self.down]
@@ -132,7 +133,7 @@ class WindowsBackend(DesktopBackend):
         self._mss: Any = None
         self._last_input = UserInput(self._cursor() or (0, 0))
         self._held: dict[str, _Press] = {}
-        self._ime_seen: tuple[int, float] = (0, 0.0)  # IME window the agent last dealt with, and when
+        self._ime_off: list[int] = []  # IME windows switched off for the agent's input, to switch on again
         self._out_of_reach: _TimedCache[bool] = _TimedCache(_PROCESS_CACHE_S)
         self._process_names: _TimedCache[str] = _TimedCache(_PROCESS_CACHE_S)
         self._start_apps: list[tuple[str, str]] | None = None
@@ -330,7 +331,7 @@ class WindowsBackend(DesktopBackend):
 
     def mouse_down(self, button: MouseButton = "left") -> None:
         down, _up = win32.button_flags(button, self._buttons_swapped())
-        self._finish_composition()  # the IME's suggestion window may cover the very spot to click
+        self._switch_ime_off(own_windows=False)  # the IME's suggestion window may cover the very spot to click
         self._check_pointer_target()
         self._send([win32.mouse_input(down)])
 
@@ -365,14 +366,11 @@ class WindowsBackend(DesktopBackend):
         self._check_keyboard_target()
         press = self._plan_press(key)
         if (key == "space" or len(key) == 1) and not self._agent_modifiers() & {"ctrl", "alt", "win"}:
-            press.ime_window = self._close_ime()  # an open IME would start a composition
-        else:
-            self._finish_composition()
+            self.prepare_input()  # an IME that is switched on would turn this key into a composition
         try:
             self._send(press.down_events())
         except BackendError:
             self._release_quietly(press.up_events())  # a partly inserted press must not leave Shift down
-            self._open_ime(press.ime_window)
             raise
         self._held[key] = press
 
@@ -382,9 +380,6 @@ class WindowsBackend(DesktopBackend):
             return
         self._send(press.up_events())
         del self._held[key]
-        if press.ime_window:
-            time.sleep(_IME_REOPEN_DELAY_S)  # let the application read the key before the IME is back
-            self._open_ime(press.ime_window)
 
     def type_text(self, text: str) -> None:
         steps = win32.text_to_events(text)
@@ -392,9 +387,10 @@ class WindowsBackend(DesktopBackend):
             return
         self._wait_for_user_modifiers()
         self._check_keyboard_target()
-        self._finish_composition()
         layout = self._keyboard_layout()
         for batch in win32.batch_text_events(steps, _TEXT_BATCH):
+            if win32.starts_pair(batch[0]):
+                time.sleep(_PAIR_PAUSE_S)
             events: list[win32.INPUT] = []
             for kind, value in batch:
                 if kind == "vk":
@@ -470,63 +466,46 @@ class WindowsBackend(DesktopBackend):
         elif not self._on_default_desktop():
             raise BackendError(_LOCKED)
 
-    # The IME steps are best effort by design: whatever goes wrong in them, the input itself
-    # must still happen.
-    def _finish_composition(self) -> None:
-        """End what the user was typing through an IME before the agent clicks or types.
+    # --------------------------------------------------------------------- IME
+    def prepare_input(self) -> None:
+        self._switch_ime_off(own_windows=True)
 
-        Seen with the Japanese IME on the test machines: while a composition is unfinished,
-        typed text and shortcuts such as Ctrl+A go into it, and a click on the control below
-        does not arrive. Closing the IME ends the composition; it is switched on again
-        afterwards because that is how the user left it, and idle it lets typed text through.
-        """
-        try:
-            ime = self._focused_ime()
-            if ime and self._user_may_have_typed(ime) and self._ime_control(ime, win32.IMC_GETOPENSTATUS, 0):
-                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 0)
-                time.sleep(_IME_SETTLE_S)
-                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 1)
-        except Exception:
-            pass
-
-    def _close_ime(self) -> int:
-        """Close the IME of the focused control if it is open; returns its window, else 0."""
-        try:
-            ime = self._focused_ime()
-            unfinished = bool(ime) and self._user_may_have_typed(ime)
-            if ime and self._ime_control(ime, win32.IMC_GETOPENSTATUS, 0):
-                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 0)
-                if unfinished:
-                    time.sleep(_IME_SETTLE_S)
-                return ime
-        except Exception:
-            pass
-        return 0
-
-    def _focused_ime(self) -> int:
-        """The IME window serving the control that has the keyboard focus; 0 without one."""
-        info = win32.GUITHREADINFO()
-        info.cbSize = ctypes.sizeof(info)
-        focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
-        target = focus or self._user32.GetForegroundWindow()
-        return (win32.imm32().ImmGetDefaultIMEWnd(target) if target else None) or 0
-
-    def _user_may_have_typed(self, ime: int) -> bool:
-        """Whether the user had time to start a composition since the agent last used this IME.
-
-        Keeps a run of clicks and keystrokes from switching the IME off and on at every step.
-        """
-        now = time.monotonic()
-        last_ime, last_time = self._ime_seen
-        self._ime_seen = (ime, now)
-        return ime != last_ime or now - last_time > _IME_QUIET_S
-
-    def _open_ime(self, ime: int) -> None:
-        if ime:
+    def restore_input(self) -> None:
+        switched_off, self._ime_off = self._ime_off, []
+        for ime in switched_off:
             try:
                 self._ime_control(ime, win32.IMC_SETOPENSTATUS, 1)
-            except Exception:  # best effort, like closing it
+            except Exception:  # best effort, like switching it off
                 pass
+
+    def _switch_ime_off(self, own_windows: bool) -> None:
+        """Switch off the IME of the control that has the keyboard focus, until ``restore_input``.
+
+        Measured with the Japanese IME on the test machines: switched on, it turns key presses
+        into a composition, and while one is unfinished it takes typed text and shortcuts such
+        as Ctrl+A for itself, and its suggestion window takes a click on whatever it covers.
+        Switching the IME off ends the composition (what the user had typed stays) and lets
+        keys through as written. It stays off until the request is over: there, a Ctrl+A sent
+        right after the IME had been switched on again did not select anything.
+
+        A click leaves the assistant's own windows alone: the user types the next request there.
+        Best effort by design: whatever goes wrong here, the input itself must still happen.
+        """
+        try:
+            info = win32.GUITHREADINFO()
+            info.cbSize = ctypes.sizeof(info)
+            focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
+            focus = focus or self._user32.GetForegroundWindow()
+            if not focus or (not own_windows and self._window_pid(focus) == self._own_pid):
+                return
+            ime = win32.imm32().ImmGetDefaultIMEWnd(focus)
+            if ime and self._ime_control(ime, win32.IMC_GETOPENSTATUS, 0):
+                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 0)
+                if ime not in self._ime_off:
+                    self._ime_off.append(ime)
+                time.sleep(_IME_SETTLE_S)
+        except Exception:
+            pass
 
     def _ime_control(self, ime: int, command: int, value: int) -> int:
         """Answer of the IME window to WM_IME_CONTROL; 0 when it does not answer in time."""
@@ -810,8 +789,8 @@ class WindowsBackend(DesktopBackend):
     def _start_app_entries(self) -> list[tuple[str, str]]:
         """(display name, shell target) of the Start-menu applications, Store apps included.
 
-        Asking PowerShell takes about a second, so the answer is kept; it is refreshed now and
-        then because applications get installed while the assistant runs.
+        Asking PowerShell takes seconds, so the answer is kept; it is refreshed now and then
+        because applications get installed while the assistant runs.
         """
         now = time.monotonic()
         if self._start_apps is None or now >= self._start_apps_until:
@@ -847,6 +826,7 @@ class WindowsBackend(DesktopBackend):
         for press in self._held.values():
             self._release_quietly(press.up_events())
         self._held.clear()
+        self.restore_input()
         self._drop_grabber()
         if self._uia is not None:
             self._uia.close()
@@ -883,6 +863,10 @@ def _query_start_apps() -> list[tuple[str, str]]:
             creationflags=subprocess.CREATE_NO_WINDOW,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as error:
+        log.warning("The Start-menu applications could not be listed: %s", type(error).__name__)
         return []
-    return [(name, "shell:AppsFolder\\" + app_id) for name, app_id in win32.parse_start_apps(finished.stdout)]
+    apps = [(name, "shell:AppsFolder\\" + app_id) for name, app_id in win32.parse_start_apps(finished.stdout)]
+    if not apps:
+        log.warning("PowerShell listed no Start-menu applications (exit code %d)", finished.returncode)
+    return apps

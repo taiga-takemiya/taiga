@@ -42,8 +42,8 @@ MSG_DOWNLOAD_FAILED = "音声モデルをダウンロードできませんでし
 MSG_MICROPHONE_FAILED = "マイクを開けませんでした。マイクの接続を確認して、もう一度お試しください。"
 MSG_DECODE_FAILED = "音声を文字に変換できませんでした。もう一度お試しください。"
 MSG_SILENT = (
-    "マイクから音が届いていません。マイクがミュートになっていないか、"
-    "Windows の「設定 → プライバシーとセキュリティ → マイク」で許可されているかを確認してください。"
+    "マイクから音が届いていません。ミュートと、"
+    "Windows の「設定 → プライバシーとセキュリティ → マイク」を確認してください。"
 )
 NOT_READY = {
     "off": "音声入力の準備ができていません。",
@@ -365,7 +365,7 @@ class VoiceInput(QObject):
             self._worker.submit(lambda: self._final_job(take, recognizer, samples, rate))
             return
         self._deliver(take, "")
-        if listened >= SILENT_SECONDS and not samples.any():
+        if listened >= SILENT_SECONDS and not samples.any() and not self._closed:
             self.error.emit(MSG_SILENT)  # real microphones are never perfectly silent
 
     def _partial_job(self, take: int, recognizer: Any, samples: Any, rate: int) -> None:  # worker thread

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import sys
+
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QInputMethodEvent, QMouseEvent
@@ -1428,7 +1431,7 @@ def whole(panel: Panel, widget) -> bool:
 
 
 def editor_height(panel: Panel, lines: int) -> int:
-    return round(lines * panel._edit._line_height() + 2 * panel._edit.document().documentMargin())
+    return math.ceil(lines * panel._edit._line_height() + 2 * panel._edit.document().documentMargin())
 
 
 def nothing_squeezed(panel: Panel) -> bool:
@@ -1459,8 +1462,7 @@ def test_panel_never_exceeds_its_caps(make, screens, box):
     fill(panel, voice)
     check()
     assert panel.width() == max_width
-    if box is LAPTOP:
-        assert panel.height() == max_height  # this much content hits the cap on the small screen
+    assert not panel._feed.isVisibleTo(panel) or panel._feed.height() < theme.FEED_MAX_HEIGHT  # the limit was felt
     panel._header.collapse.click()
     check()
     assert (panel.width(), panel.height()) == (340, 40)
@@ -1495,7 +1497,58 @@ def test_when_the_cap_is_hit_the_feed_shrinks_and_the_card_and_editor_keep_their
     assert whole(panel, panel._box) and whole(panel, panel._send)
 
 
-def test_on_a_crowded_small_screen_the_feed_goes_and_the_card_shows_less_text(make, screens):
+@pytest.fixture
+def room(monkeypatch):
+    """Lets a test set the height limit of the panel directly (None = the rule for the screen)."""
+    limit: list[int | None] = [None]
+    rule = Panel.size_limits
+
+    def limits(box: ScreenBox) -> tuple[int, int]:
+        width, height = rule(box)
+        return width, height if limit[0] is None else limit[0]
+
+    def use(height: int | None) -> None:
+        limit[0] = height
+
+    monkeypatch.setattr(Panel, "size_limits", staticmethod(limits))
+    return use
+
+
+def concessions(panel: Panel) -> tuple[bool, int, int, int, bool]:
+    """What gave way: (the feed is gone, lines of the card's text, of the notice, of the request field, the card is cut)."""
+    card, area, notice, edit = panel._card, panel._card_area, panel._notice.text, panel._edit
+    detail = card.detail
+    # Text that scrolls always shows whole lines: no sliver of the next line.
+    assert detail.height() % detail.block.line_height() == 0, (detail.height(), detail.block.line_height())
+    assert notice.height() % notice.block.line_height() == 0, (notice.height(), notice.block.line_height())
+    typed = round((edit.height() - 2 * edit.document().documentMargin()) / edit._line_height())
+    assert edit.height() == editor_height(panel, typed), (edit.height(), typed)
+    return (
+        not panel._feed.isVisibleTo(panel),
+        detail.height() // detail.block.line_height(),
+        notice.height() // notice.block.line_height(),
+        typed,
+        area.height() < card.height(),
+    )
+
+
+def gave_way_in_order(state: tuple[bool, int, int, int, bool], regular: tuple[bool, int, int, int, bool]) -> bool:
+    """A part gives way only after the ones before it gave all they can.
+
+    The order: the feed, the card's text, the notice, the request field, and last the card as a whole.
+    ``regular`` is what the parts show when nothing presses them.
+    """
+    feed_gone, detail, notice, typed, cut = state
+    if detail < regular[1] and not feed_gone:
+        return False
+    if notice < regular[2] and detail > 1:
+        return False
+    if typed < regular[3] and notice > 1:
+        return False
+    return not (cut and typed > 1)
+
+
+def test_on_a_crowded_small_screen_the_feed_goes_first(make, screens):
     """1366x768 with a four-line notice, a long confirmation and a full editor: more than the feed can give."""
     screens(LAPTOP)
     panel, _actions, _store = make()
@@ -1504,38 +1557,137 @@ def test_on_a_crowded_small_screen_the_feed_goes_and_the_card_shows_less_text(ma
     settle()
     assert panel.height() <= Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
     card = panel._card
-    assert not panel._feed.isVisibleTo(panel)
-    assert panel._card_area.height() == card.height()  # the card is not cut ...
-    assert panel._card_area.verticalScrollBar().maximum() == 0
-    assert card.detail.height() == card.detail.block.line_height()  # ... its detail is down to one line
-    assert card.detail.verticalScrollBar().maximum() > 0  # that scrolls
-    assert whole(panel, card.title) and whole(panel, card.approve) and whole(panel, card.deny)
-    assert panel._notice.text.height() == 4 * panel._notice.text.block.line_height()  # the notice was not touched
-    assert panel._edit.height() == editor_height(panel, 4)
+    state = concessions(panel)
+    assert state[0]  # the feed is gone; how much the others had to give depends on the font, the order does not
+    assert gave_way_in_order(state, (False, state[1], 4, 4, False))
+    assert card.detail.verticalScrollBar().maximum() > 0  # the long text of the card scrolls
+    if not state[4]:
+        assert panel._card_area.verticalScrollBar().maximum() == 0
+        assert whole(panel, card.title) and whole(panel, card.approve) and whole(panel, card.deny)
     assert whole(panel, panel._box) and whole(panel, panel._send)
 
 
-def test_with_everything_open_on_a_small_screen_the_notice_and_then_the_card_give_way(make, screens):
+def test_with_everything_open_on_a_small_screen_the_parts_give_way_in_order(make, screens):
     screens(LAPTOP)
     voice = FakeVoice()
     panel, _actions, _store = make(voice=voice)
     idle(panel)
     fill(panel, voice)
     settle()
-    assert panel.height() == Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
+    assert panel.height() <= Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
     card, area = panel._card, panel._card_area
-    assert panel._notice.text.height() == panel._notice.text.block.line_height()  # one line, the rest scrolls
+    state = concessions(panel)
+    assert state[0] and state[1] == 1 and state[2] < 4  # feed gone, one line of the card's text, a shorter notice
+    assert gave_way_in_order(state, (False, state[1], 4, 4, False))
     assert panel._notice.text.verticalScrollBar().maximum() > 0
-    assert 96 <= area.height() < card.height() and area.verticalScrollBar().maximum() > 0  # the card can be scrolled
+    if state[4]:  # the card can be scrolled as a whole
+        assert panel.height() == Panel.size_limits(LAPTOP)[1]
+        assert panel_module._CARD_MIN_HEIGHT <= area.height() and area.verticalScrollBar().maximum() > 0
+    else:  # the confirmation can be read and answered without scrolling
+        assert whole(panel, card.title) and whole(panel, card.approve) and whole(panel, card.deny)
     assert whole(panel, panel._voice_prompt) and whole(panel, panel._box) and whole(panel, panel._send)
-    assert panel._edit.height() == editor_height(panel, 4)
 
-    panel._voice_prompt.close_button.click()  # room again: the card is whole, the notice has its lines back
+    panel._voice_prompt.close_button.click()  # room again: the card is whole, notice and field have their lines back
     panel._edit.setPlainText("")
     settle()
     assert area.height() == card.height() and area.verticalScrollBar().maximum() == 0
     assert panel._notice.text.height() == 4 * panel._notice.text.block.line_height()
     assert nothing_squeezed(panel)
+
+
+def test_as_the_room_gets_smaller_the_parts_give_way_one_after_the_other(make, room):
+    """The height limit goes down in small steps from "all it wants" to "impossible".
+
+    Which limit triggers which step depends on the font; the order of the steps and what stays
+    whole do not, so this holds on every machine. (The content is small enough for the window
+    to stay lower than any screen when nothing limits it.)
+    """
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel, 1, "インストーラーを実行して")
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    for index in range(2):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", f"「項目 {index}」"))
+        panel.handle_event(StepFinished(1, index, True, ""))
+    panel.handle_event(ConfirmRequested(3, "プログラムを実行します", "C:\\Users\\user\\Downloads\\setup.exe\n" + "補足\n" * 30, "policy"))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+    panel.handle_event(Notice("warn", "プランの利用上限が近づいています。" * 2))
+    panel._edit.setPlainText("一行目\n二行目\n三行目")
+    room(5000)  # nothing limits it
+    panel._relayout()
+    settle()
+    wanted = panel.height()
+    card, area, feed_view = panel._card, panel._card_area, panel._feed
+    regular = concessions(panel)
+    assert regular == (False, regular[1], 2, 3, False) and regular[1] >= 2
+    assert feed_view.height() > 2 * panel_module._FEED_MIN_HEIGHT and nothing_squeezed(panel)
+    stages: list[int] = []
+    feed_regular = feed_view.height()
+    sizes = (feed_regular, regular[1], regular[2], regular[3], area.height())
+    for limit in range(wanted, 100, -3):
+        room(limit)
+        panel._relayout()
+        settle()
+        if not nothing_squeezed(panel):
+            break  # nothing is left that could give way
+        assert panel.height() <= limit
+        state = concessions(panel)
+        assert gave_way_in_order(state, regular), (limit, state)
+        feed_gone, detail, notice, typed, cut = state
+        assert feed_gone or feed_view.height() >= panel_module._FEED_MIN_HEIGHT
+        now = (0 if feed_gone else feed_view.height(), detail, notice, typed, area.height())
+        assert all(after <= before for after, before in zip(now, sizes)), (limit, now, sizes)  # nothing grows back
+        if cut:
+            stages.append(5)
+            assert area.height() >= panel_module._CARD_MIN_HEIGHT and area.verticalScrollBar().maximum() > 0
+        elif typed < regular[3]:
+            stages.append(4)
+            assert panel._edit.verticalScrollBar().maximum() > 0  # the rest of the typed text scrolls
+        elif notice < regular[2]:
+            stages.append(3)
+            assert panel._notice.text.verticalScrollBar().maximum() > 0
+        elif detail < regular[1]:
+            stages.append(2)
+        else:
+            stages.append(1 if now[0] < feed_regular else 0)
+        sizes = now
+        if not cut:  # the card is whole: its title and both buttons can be seen
+            assert whole(panel, card.title) and whole(panel, card.approve) and whole(panel, card.deny)
+        # The request field with its buttons and the status line are never covered or cut off.
+        assert whole(panel, panel._box) and whole(panel, panel._send) and whole(panel, panel._status_line)
+    else:
+        pytest.fail("the panel never ran out of parts that can give way")
+    assert stages == sorted(stages) and set(stages) == {0, 1, 2, 3, 4, 5}  # every step was taken, in this order
+    # Only when everything has given all it can is the window smaller than its content.
+    assert concessions(panel) == (True, 1, 1, 1, True) and area.height() == panel_module._CARD_MIN_HEIGHT
+
+
+def test_the_request_field_gets_its_lines_back_when_there_is_room_again(make, room, qtbot):
+    panel, _actions, _store = make()
+    idle(panel)
+    panel._edit.setPlainText("\n".join(str(index) for index in range(8)))
+    panel._edit.moveCursor(panel._edit.textCursor().MoveOperation.End)
+    settle()
+    full = panel.height()
+    edit = panel._edit
+    assert edit.height() == editor_height(panel, 4)
+    low = full - math.ceil(1.5 * edit._line_height())  # too low for three lines; nothing else is open to give way
+    room(low)
+    panel._relayout()
+    settle()
+    assert panel.height() <= low and nothing_squeezed(panel)
+    assert edit.height() == editor_height(panel, 2) and edit.verticalScrollBar().maximum() > 0
+    assert edit.viewport().rect().contains(edit.cursorRect().center())  # the line being typed stays in view
+    qtbot.keyClick(edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)  # typing goes on in the lower field:
+    qtbot.keyClicks(edit, "9")  # it scrolls, and the panel keeps its height
+    assert edit.toPlainText().endswith("7\n9")
+    settle()
+    assert edit.height() == editor_height(panel, 2) and panel.height() <= low
+    assert edit.viewport().rect().contains(edit.cursorRect().center())
+    room(None)
+    panel.handle_event(Notice("info", "お知らせ"))  # anything that lays the panel out again
+    settle()
+    assert edit.height() == editor_height(panel, 4) and nothing_squeezed(panel)
 
 
 def test_the_window_system_gets_no_reason_to_change_the_size_the_panel_asks_for(make, screens, monkeypatch):
@@ -1970,12 +2122,15 @@ def test_a_move_by_the_window_system_outside_a_drag_is_undone(make, qtbot):
     assert corner(panel, "br") == (home.right() + 1, home.bottom() + 1)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="on Windows the state of the real buttons is asked, which a test cannot press")
 def test_mouse_button_state_comes_from_qt_off_windows(make, qtbot):
     panel, _actions, _store = make()
     assert panel_module._mouse_button_down() is False
     qtbot.mousePress(panel._header, LEFT)
-    assert panel_module._mouse_button_down() is True
-    qtbot.mouseRelease(panel._header, LEFT)
+    try:
+        assert panel_module._mouse_button_down() is True
+    finally:
+        qtbot.mouseRelease(panel._header, LEFT)  # (Qt remembers the button for the tests that follow)
     assert panel_module._mouse_button_down() is False
 
 
@@ -2000,8 +2155,12 @@ def test_mouse_button_state_is_asked_of_windows_itself(monkeypatch):
     down.add(0x01)
     assert panel_module._mouse_button_down() is True
     # If the call is not there after all, Qt's idea of the buttons is used.
+    buttons = [Qt.MouseButton.NoButton]
+    monkeypatch.setattr(panel_module, "QGuiApplication", SimpleNamespace(mouseButtons=lambda: buttons[0]))
     monkeypatch.setattr(panel_module, "ctypes", SimpleNamespace())
     assert panel_module._mouse_button_down() is False
+    buttons[0] = Qt.MouseButton.RightButton
+    assert panel_module._mouse_button_down() is True
 
 
 # ================================================================================== avoid

@@ -26,7 +26,8 @@ from . import coords, icons, strings as S, theme
 from .feed import FeedModel, FeedView, first_line
 from .widgets import (
     Card, ConfirmCard, DragArea, ElidedLabel, ErrorCard, IconButton, Line, MicButton, NoticeBanner, QuestionCard,
-    RequestBox, SignInCard, StatusDot, StatusLine, VoicePrompt, WelcomeCard, button, join_text, refresh_layout,
+    RequestBox, RequestEdit, SignInCard, StatusDot, StatusLine, VoicePrompt, WelcomeCard, button, join_text,
+    refresh_layout,
 )
 
 if TYPE_CHECKING:
@@ -64,7 +65,7 @@ _DOT = {
 }
 _VOICE_SIGNALS = ("state_changed", "level", "partial", "final", "error", "progress")
 _FEED_MIN_HEIGHT = 26  # one row; a feed with less room than this is not shown
-_CARD_MIN_HEIGHT = 96  # what is left of the card area on a screen too small for the card
+_CARD_MIN_HEIGHT = 48  # what is left of the card area on a screen too small for the card
 _OVERHANG = theme.PAD - 2  # scroll bars of the feed and the card area sit in the right padding
 _WIDGET_MAX = 16777215  # QWIDGETSIZE_MAX
 _DRAG_SETTLE_MS = 300  # a window dragged by the window system counts as dropped after resting this long
@@ -923,11 +924,14 @@ class Panel(QWidget):
         """Give every part of the full view its height and return the height of the window.
 
         When the limit is hit the feed gives way (it scrolls, and goes when not even one row
-        of it would be left). Only when that is not enough, on a small screen, the text of
-        the card and then the notice show fewer lines, and at the very last the card scrolls
-        as a whole. The request field always keeps its size.
+        of it would be left); cards and the request field keep their size. Only when that is
+        not enough, on a small screen with much open at once, the others follow one after the
+        other: the text of the card and then the notice show fewer lines, then the request
+        field does, and at the very last the card scrolls as a whole (its buttons may then be
+        out of sight, which is why it comes last).
         """
         inner = width - 2 - 2 * theme.PAD  # width of cards, banners and feed rows
+        self._edit.set_line_limit(RequestEdit.MAX_LINES)
         notice_height = self._notice.fit(inner) if not self._notice.isHidden() else 0
         if not self._voice_prompt.isHidden():
             self._voice_prompt.fit(inner)
@@ -959,6 +963,11 @@ class Panel(QWidget):
             over = self._full_height() - max_height
         if over > 0 and notice_height > 0:
             self._notice.fit(inner, notice_height - over)
+            over = self._full_height() - max_height
+        lines = self._edit.shown_lines() if over > 0 else 1
+        while over > 0 and lines > 1:
+            lines -= 1
+            self._edit.set_line_limit(lines)
             over = self._full_height() - max_height
         if over > 0 and card is not None:
             self._card_area.setFixedHeight(max(_CARD_MIN_HEIGHT, card_height - over))
