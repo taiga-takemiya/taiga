@@ -221,3 +221,6 @@ CONFIRM_SEND_MESSAGE = "メッセージを送信します"
 CONFIRM_SEND_MESSAGE_DETAIL = "「{window}」で次の内容を送信します:\n{text}"
 CONFIRM_SEND_MESSAGE_UNREAD = "「{window}」で入力欄の内容を送信します。内容は読み取れませんでした。"
 SEND_MESSAGE_MORE_NOTE = "入力欄にすでに入っている内容は読み取れませんでした。あれば、それも一緒に送信されます。"
+# ---- round 2B (executor) ----
+# ---- round 2B (session) ----
+# ---- round 2B (latency) ----

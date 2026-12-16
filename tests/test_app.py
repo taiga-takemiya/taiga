@@ -656,6 +656,49 @@ def test_holding_the_talk_key_past_the_limit_sends_nothing(world, qtbot, monkeyp
     assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"
 
 
+class EndlessDownload:
+    """A speech model download that goes on until it is cancelled."""
+
+    def __init__(self):
+        self.started = threading.Event()
+        self.ended: list[str] = []
+
+    @staticmethod
+    def is_installed():
+        return False
+
+    def download(self, progress, cancelled):
+        from hayate.voice.models import ModelError
+
+        self.started.set()
+        deadline = time.monotonic() + 10.0
+        while not cancelled():
+            if time.monotonic() > deadline:
+                self.ended.append("ran on")
+                return
+            time.sleep(0.01)
+        self.ended.append("cancelled")
+        raise ModelError("cancelled", "キャンセルしました")
+
+
+def test_turning_voice_off_cancels_a_model_download(world, qtbot):
+    """SVR-14: the 700 MB download must not go on in the background once the user has switched voice off."""
+    from hayate.voice.controller import VoiceInput
+
+    files = EndlessDownload()
+    world._voice = lambda store, parent: VoiceInput(
+        store, parent, recorder_factory=TalkMic, recognizer_factory=SaysDelete, model_files=files,
+    )
+    shell = world.started(first_run_done=True)
+    voice = shell.voice
+    assert voice.state == "needs_model"
+    voice.download_model()
+    assert files.started.wait(5.0) and voice.state == "downloading"
+    shell.apply_settings(voice_enabled=False)
+    assert shell.voice is None and voice.state == "off"
+    assert files.ended == ["cancelled"]  # stopped by the time the switch returns
+
+
 def test_voice_is_not_created_when_switched_off(world):
     shell = world.started(voice_enabled=False)
     assert world.voices == [] and shell.voice is None

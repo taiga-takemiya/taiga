@@ -21,7 +21,7 @@ import os
 import re
 import threading
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Literal, Sequence
 from urllib.parse import unquote
 
@@ -29,6 +29,11 @@ from .. import strings as S
 from ..config import DEFAULT_BLOCKED_WINDOWS
 from ..desktop.base import ElementInfo, WindowInfo
 from ..desktop.keys import KeyCombo, is_printable_key
+
+try:  # Windows: GetFullPathNameW, which resolves a path the way the shell will before it opens it
+    from nt import _getfullpathname as _get_full_path_name
+except ImportError:  # elsewhere the same rules are applied by ``_win32_path``
+    _get_full_path_name = None
 
 VerdictKind = Literal["allow", "confirm", "block"]
 
@@ -118,7 +123,7 @@ _SAFE_PHRASES = (
     "予約状況", "予約確認", "予約の確認", "予約内容", "共有フォルダ", "共有ドライブ", "共有アイテム", "上書き保存",
     "sent items", "sent mail", "deleted items", "posts", "order history", "postpone", "format painter", "format cells",
     "format shape", "format as table", "send/receive", "allowed", "payment methods", "password", "shared with me",
-    "shared drives", "toggle replace", "replace...", "cast, save, and share",
+    "shared drives", "toggle replace", "replace...", "cast, save, and share", "保存して共有",
     # the choice that keeps things as they are (保存しない / don't save stay risky: changes are lost)
     "置き換えず", "置き換えない", "上書きしない", "上書きせず", "再起動しない", "送信しない", "削除しない",
     "don't replace", "do not replace", "don't overwrite", "do not overwrite", "don't send", "do not send",
@@ -133,11 +138,25 @@ _CHECKED_ROLES = frozenset({"button", "splitbutton", "hyperlink", "link", "menui
 #: Names longer than this are paragraphs or long links (content, not commands) in these roles only.
 _LONG_TEXT_ROLES = frozenset({"text", "hyperlink", "link"})
 _LONG_TEXT = 40
+#: A link named like a news headline (at least this long, with a 、 in it: 「日銀、追加利上げを確定」) is
+#: content, unless the part before the 、 answers a question (「はい、削除します」).
+_LINK_ROLES = frozenset({"hyperlink", "link"})
+_HEADLINE = 10
+_ANSWER_WORDS = frozenset({"はい", "いいえ", "ok", "yes", "no", "了解", "同意", "承認"})
 #: Roles of a control that types what is pressed (a letter pressed there is not an access key).
 _TEXT_ROLES = frozenset({"edit", "document", "combobox"})
 #: Roles of a menu entry or button that can be a "Paste" command.
 _PASTE_ROLES = frozenset({"menuitem", "button", "splitbutton", "custom", ""})
 _PASTE_WORDS = ("貼り付け", "貼付", "ペースト")
+#: Roles of the focused control while a menu is open (keys then choose its entries).
+_MENU_ROLES = frozenset({"menuitem", "menu", "menubar"})
+#: Menu entries that open the item the menu belongs to (compared folded, without white space,
+#: access key and trailing dots): for a program item they start it, like a double click.
+#: 「プログラムから開く」 / "Open with…" only show a list of programs and are not among them.
+_OPEN_ENTRIES = frozenset({
+    "開く", "open", "実行", "run", "powershellで実行", "runwithpowershell", "結合", "merge",
+    "コマンドプロンプトで開く", "openwithcommandprompt", "修復", "repair",
+})  # fmt: skip
 
 # Windows whose keyboard input runs as commands. Program names (lower case) ...
 _TERMINAL_APPS = frozenset({
@@ -196,6 +215,30 @@ _FILE_VIEW_CLASSES = frozenset({
     "cabinetwclass", "explorewclass", "progman", "workerw", "ttotal_cmd", "winrarwindow", "dopus.lister",
     "nautilus", "org.gnome.nautilus", "nemo", "caja", "thunar", "dolphin", "pcmanfm", "xfdesktop",
 })  # fmt: skip
+
+# Apps whose message box sends what is in it at a key press (program names, lower case, without
+# ".exe"): chat apps send with Enter and Ctrl+Enter, mail apps with Ctrl+Enter and Alt+S (Enter
+# is a line break in a mail). In a browser the service is told by the window title.
+_CHAT_APPS = frozenset({
+    "ms-teams", "teams", "slack", "line", "discord", "chatwork", "whatsapp", "telegram", "signal", "skype", "zoom",
+    "lineworks", "messenger", "webex",
+    "telegram-desktop", "signal-desktop", "teams-for-linux", "skypeforlinux",
+})  # fmt: skip
+_MAIL_APPS = frozenset({"outlook", "olk", "thunderbird", "hxoutlook", "thunderbird-bin"})
+_BROWSER_APPS = frozenset({
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "iexplore",
+    "chromium", "chromium-browser", "google-chrome", "firefox-esr", "firefox-bin", "brave-browser", "vivaldi-bin",
+    "microsoft-edge",
+})  # fmt: skip
+#: Services named in a browser's window title (folded; "LINE" only in capitals, so that "online" is none).
+_CHAT_TITLES = re.compile(
+    r"(?<![a-z0-9])(?:slack|microsoft teams|teams|discord|chatwork|whatsapp|messenger|google chat|telegram)(?![a-z0-9])"
+)
+_LINE_TITLE = re.compile(r"(?<![A-Za-z0-9])LINE(?![A-Za-z0-9])")
+_MAIL_TITLES = re.compile(r"(?<![a-z0-9])(?:gmail|outlook|yahoo!? ?mail)(?![a-z0-9])|yahoo!?\s*メール")
+#: A text box with one of these in its name searches or navigates; Enter there sends no message.
+_SEARCH_BOX_WORDS = ("検索", "探す", "フィルタ", "絞り込み", "絞込", "アドレス", "移動")
+_SEARCH_BOX_NAME = re.compile(r"(?<![a-z])(?:search|find|filter|address|url|jump to)(?![a-z])")
 
 #: Files that start a program (or a shortcut or script that does) when they are opened.
 _PROGRAM_EXTENSIONS = frozenset({
@@ -470,10 +513,108 @@ def _access_key(element: ElementInfo) -> str:
     return ""
 
 
-def is_paste_combo(combo: KeyCombo) -> bool:
-    """Ctrl+V, Ctrl+Shift+V (terminals) and Shift+Insert."""
+def _is_open_entry(element: ElementInfo) -> bool:
+    """A menu entry that opens the item its menu belongs to: 開く(O), "Open", "&Open", "Open..."
+    (``_OPEN_ENTRIES``), not 「プログラムから開く」 or "Open with…"."""
+    if element.role.casefold() not in _PASTE_ROLES:  # the roles a menu entry or a button has
+        return False
+    name = _ACCESS_KEY_IN_NAME.sub("", _fold(element.name)).replace("&", "")
+    return "".join(name.split()).rstrip(".…") in _OPEN_ENTRIES
+
+
+def _is_headline(name: str) -> bool:
+    """A name with a 、 whose first part is no answer to a question: 「日銀、追加利上げを確定」 is a
+    headline, 「はい、削除します」 is not."""
+    folded = _fold(name)  # the half-width ､ becomes 、
+    if "、" not in folded:
+        return False
+    head = "".join(folded.split("、", 1)[0].split())
+    return head not in _ANSWER_WORDS
+
+
+def _in_menu(element: ElementInfo | None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None) -> bool:
+    """Whether keys now go to an open menu: the focus is on a menu entry, or the executor passes the
+    menu's target (``paste_into``: it opened a menu and nothing else happened since) and the focus
+    is not back in a text field."""
+    if element is not None:
+        role = element.role.casefold()
+        if role in _MENU_ROLES:
+            return True
+        if role in _TEXT_ROLES or element.is_password:
+            return False
+    return paste_into is not None
+
+
+def _is_menu_letter(combo: KeyCombo) -> bool:
+    """A letter or digit, with Alt or Shift at most: in an open menu it chooses the entry whose
+    access key it is."""
+    key = combo.key
+    return len(key) == 1 and key.isascii() and key.isalnum() and set(combo.modifiers) <= {"alt", "shift"}
+
+
+def _chooses_entry(combo: KeyCombo) -> bool:
+    """A key that chooses an entry of an open menu: Enter or Space (the highlighted entry) or a
+    letter (the entry with that access key)."""
+    if combo.key in ("enter", "space"):
+        return not set(combo.modifiers) & {"alt", "win"}
+    return _is_menu_letter(combo)
+
+
+def _opens_menu(combo: KeyCombo) -> bool:
+    """A key that may open a menu: Alt+Space (the window menu), Shift+F10 and the menu key (the
+    context menu), Alt or F10 alone (the menu bar)."""
     mods = set(combo.modifiers)
-    return (combo.key == "v" and mods in ({"ctrl"}, {"ctrl", "shift"})) or (combo.key == "insert" and mods == {"shift"})
+    if combo.key == "menu":
+        return True
+    if combo.key == "space":
+        return mods == {"alt"}
+    if combo.key == "f10":
+        return mods <= {"shift"}
+    return combo.key == "alt" and not mods
+
+
+def _is_x11(window: WindowInfo | None) -> bool:
+    """A window the X11 backend reports: its class is "instance\\0class", its program has no ".exe"."""
+    if window is None:
+        return False
+    app = window.app.casefold()
+    return "\0" in window.class_name or (bool(app) and not app.endswith(".exe"))
+
+
+def _message_app(window: WindowInfo | None) -> str | None:
+    """"chat" or "mail" when ``window`` belongs to an app (or a browser page of a service) that sends
+    what is in its message box at a key press, else None."""
+    if window is None:
+        return None
+    program = window.app.casefold().removesuffix(".exe")
+    if program in _CHAT_APPS:
+        return "chat"
+    if program in _MAIL_APPS:
+        return "mail"
+    if program not in _BROWSER_APPS:
+        return None
+    folded = _fold(window.title)
+    if _CHAT_TITLES.search(folded) or _LINE_TITLE.search(unicodedata.normalize("NFKC", window.title)):
+        return "chat"
+    return "mail" if _MAIL_TITLES.search(folded) else None
+
+
+def _is_message_box(element: ElementInfo | None) -> bool:
+    """An editable text control that is not a password field and not a search or address box."""
+    if element is None or element.is_password or element.role.casefold() not in _TEXT_ROLES:
+        return False
+    name = _fold(element.name)
+    compact = "".join(name.split())
+    return not any(word in compact for word in _SEARCH_BOX_WORDS) and _SEARCH_BOX_NAME.search(name) is None
+
+
+def is_paste_combo(combo: KeyCombo) -> bool:
+    """Ctrl+V, Ctrl+Shift+V (terminals), Shift+Insert, and Ctrl+Shift+Insert (the terminals built
+    on VTE and PuTTY). In an X11 terminal Shift+Insert pastes the selection, not the clipboard."""
+    mods = set(combo.modifiers)
+    if combo.key == "v":
+        return mods in ({"ctrl"}, {"ctrl", "shift"})
+    return combo.key == "insert" and mods in ({"shift"}, {"ctrl", "shift"})
 
 
 _PASTE = KeyCombo(("ctrl",), "v")

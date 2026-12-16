@@ -612,6 +612,40 @@ def test_a_new_request_is_followed_even_after_the_user_scrolled_up(make):
     assert 0 <= top and top + answer.height() <= panel._feed.viewport().height()
 
 
+@pytest.mark.parametrize("compact", [True, False])
+def test_a_long_answer_opens_at_its_start(make, compact):
+    panel, _actions, _store = make(compact_while_working=compact)
+    idle(panel)
+    start(panel)
+    for index in range(8):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", f"項目 {index}"))
+        panel.handle_event(StepFinished(1, index, True))
+    answer = "\n".join(f"{index + 1} 行目の答えです。" for index in range(40))
+    panel.handle_event(AssistantText(1, answer))
+    finish(panel, summary=answer, steps=8)
+    settle()
+    assert panel._view == "full"
+    bar = panel._feed.verticalScrollBar()
+    row = [w for w in panel._feed.widgets if isinstance(w, feed._TextRow)][-1]
+    assert row.text().startswith("1 行目")
+    assert 0 < bar.value() == row.y() < bar.maximum()  # its first line at the top of the feed, the rest below
+
+    bar.setValue(bar.maximum())  # the user reads on: the view is theirs
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    settle()
+    assert bar.value() == bar.maximum()
+
+    start(panel, 2, "次の依頼")  # a new request is followed at the end again
+    panel.handle_event(StepStarted(2, 1, "click", "クリック", "ボタン"))
+    settle()
+    assert bar.value() == bar.maximum()
+    finish(panel, 2, summary="短い答えです。")  # an answer that fits is shown whole, at the end
+    settle()
+    short = [w for w in panel._feed.widgets if isinstance(w, feed._TextRow)][-1]
+    assert short.text() == "短い答えです。" and bar.value() == bar.maximum()
+    assert short.y() + short.height() <= bar.value() + panel._feed.viewport().height()
+
+
 def test_the_requests_the_feed_knows_stay_as_few_as_its_rows(qapp):
     model = FeedModel()
     view = feed.FeedView(model)
@@ -926,6 +960,36 @@ def test_long_text_wraps_in_the_editor_and_the_panel_grows_with_it(make):
     settle()
     assert panel.height() > before
     assert corner(panel, "br") == bottom_right  # it grows upwards from the anchored corner
+
+
+def test_the_empty_field_names_the_users_hot_keys(make, monkeypatch):
+    monkeypatch.setattr(Panel, "hotkeys_shown", True)  # (on Windows, where the hot keys exist)
+    voice = FakeVoice("ready")
+    panel, _actions, store = make(voice=voice)
+    idle(panel)
+    hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space・押している間 音声入力 Ctrl+Alt+V"
+    assert panel._edit.placeholderText() == hint
+    settle()
+    hint_lines = panel._edit._placeholder_lines()
+    assert hint_lines >= 2 and panel._edit.height() == editor_height(panel, hint_lines)  # all of the hint is seen
+
+    store.update(hotkey_summon="ctrl+shift+h", voice_enabled=False)
+    panel.refresh_settings()
+    assert panel._edit.placeholderText() == f"{S.PLACEHOLDER}\n呼び出し Ctrl+Shift+H"  # the user's key; no voice key
+    panel._edit.set_text("メモ帳を開いて")
+    settle()
+    assert panel._edit.height() == editor_height(panel, 1)  # typed text: as many lines as it has
+    start(panel)
+    assert panel._edit.placeholderText() == S.PLACEHOLDER_BUSY  # while Claude works: what the field does now
+
+
+def test_the_hot_keys_are_not_named_where_there_are_none(make):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice)  # (the fixture: as on a machine without hot keys)
+    idle(panel)
+    assert panel._edit.placeholderText() == S.PLACEHOLDER
+    settle()
+    assert panel._edit.height() == editor_height(panel, 1)
 
 
 # ================================================================================== cards
