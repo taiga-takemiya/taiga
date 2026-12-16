@@ -143,3 +143,4 @@ CLIPBOARD_PLACEHOLDER = "［クリップボードの内容］"
 BLOCK_INPUT_TOO_LONG = "コマンドやパスワードとして一度に入力できるのは {limit} 文字までです（{n} 文字ありました）"
 CONFIRM_OPEN_NO_FOLDER_DETAIL = "次のフォルダーは見つかりませんでした。開くと、同じ名前のプログラム（.exe、.bat、ショートカットなど）が実行されることがあります:\n{target}"
 CONFIRM_OPEN_SAME_NAME_DETAIL = "次の場所を開くと:\n{target}\n同じ名前の次のプログラムが実行されることがあります:\n{program}"
+# ---- round 2B (policy) ----
