@@ -969,25 +969,31 @@ def test_stop_during_the_reconnect_before_a_retry(rig, monkeypatch):
 
 
 def test_escape_while_a_failed_request_hands_the_desktop_back_stops_its_retry(rig, monkeypatch):
-    in_hand_back, release = threading.Event(), threading.Event()
+    in_hand_back, release, handed_back = threading.Event(), threading.Event(), threading.Event()
     executor = rig.controller._executor
     end_task = executor.end_task
 
     def slow_end_task():  # keys released, clipboard and IME put back: it takes a moment
         in_hand_back.set()
-        release.wait(5)
+        release.wait(30)  # until the test lets it finish (far beyond its own waits)
         end_task()
+        handed_back.set()
 
     monkeypatch.setattr(executor, "end_task", slow_end_task)
+    monkeypatch.setattr(session_module, "HAND_BACK_TIMEOUT", 30.0)  # the loop waits for the whole hand-back
     rig.hub.query_errors.append(ConnectionError("pipe closed"))
     rig.script(click_ok)
     rig.controller.submit("OKを押して")
     assert in_hand_back.wait(5)
     time.sleep(0.45)  # past the grace period that ignores the Esc which closed the panel
     rig.fb.user_holds_escape(True)
-    rig.wait(lambda: rig.controller._guard.stopped, what="Esc noticed")
-    rig.fb.user_holds_escape(False)
-    release.set()
+    try:
+        # Noticed while the desktop is still being handed back, not once that is over.
+        rig.wait(lambda: rig.controller._guard.stopped, timeout=2.0, what="Esc noticed during the hand-back")
+        assert not handed_back.is_set()
+    finally:
+        rig.fb.user_holds_escape(False)
+        release.set()
     done = rig.finished()
     assert (done.task_id, done.outcome, done.summary) == (1, "stopped", S.OUTCOME_ESCAPE)
     rig.idle()
