@@ -352,8 +352,8 @@ class Bench:
         try:
             return wait_until(check, timeout, what)
         except AssertionError:
-            shown = {key: value for key, value in seen.items() if key not in ("geometry", "windows")}
-            raise AssertionError(f"timed out waiting for {what}; got {json.dumps(shown, ensure_ascii=False)[:2000]}") from None
+            got = {key: value for key, value in seen.items() if key != "geometry"}
+            raise AssertionError(f"timed out waiting for {what}; got {json.dumps(got, ensure_ascii=False)[:3000]}") from None
 
     def expect(self, field: str, value) -> dict:
         """Wait until ``field`` of the state equals ``value``; show the difference if it never does."""
@@ -776,19 +776,24 @@ TAKEN_BY_DESKTOPS = {"win", "printscreen", "volumeup", "volumedown", "volumemute
 
 def press_named_keys(backend, bench, server, names) -> None:
     """Press each key once (lock keys twice, to leave them as they were) and check which key arrives."""
+
+    def presses(state: dict) -> list[str]:
+        return [k["key"] for k in state["keys"] if k["type"] == "press"]
+
     locks = server.mask() & (X.LockMask | X.Mod2Mask)
-    arrived = {}
+    arrived, expected = {}, {}
     for name in names:
-        before = sum(k["type"] == "press" for k in bench.state()["keys"])
-        for _ in range(2 if name.endswith("lock") else 1):
+        taps = 2 if name.endswith("lock") else 1
+        expected[name] = [QT_NAMES[name]] * taps
+        before = len(presses(bench.state()))
+        for _ in range(taps):
             backend.key_down(name)
             backend.key_up(name)
         try:
-            state = bench.wait(lambda s: sum(k["type"] == "press" for k in s["keys"]) > before, timeout=1.0)
-            arrived[name] = [k["key"] for k in state["keys"] if k["type"] == "press"][before]
+            arrived[name] = presses(bench.wait(lambda s: len(presses(s)) >= before + taps, timeout=1.0))[before:]
         except AssertionError:
-            arrived[name] = None
-    assert arrived == {name: QT_NAMES[name] for name in names}
+            arrived[name] = presses(bench.state())[before:]
+    assert arrived == expected
     assert server.mask() & (X.LockMask | X.Mod2Mask) == locks
 
 
@@ -953,6 +958,7 @@ def test_focus_window_restores_a_minimized_window(backend, bench, managed):
     b = bench.window("b")["id"]
     bench.ask("window", name="b", call="showMinimized")
     wait_until(lambda: find_window(backend, b).minimized, what="the window to be minimized")
+    bench.wait(lambda s: not s["windows"]["b"]["shown"], "the application to learn that it is minimized")
     assert backend.foreground_window() is None or backend.foreground_window().handle != b
     assert backend.focus_window(b) is True
     bench.wait(lambda s: s["windows"]["b"]["active"] and not s["windows"]["b"]["minimized"], "the window to come back")
@@ -1013,6 +1019,7 @@ def test_poll_user_input_sees_escape_held(backend, bench):
     finally:
         backend.key_up("esc")
     assert backend.poll_user_input().escape_down is False
+    bench.wait(lambda s: [k["type"] for k in s["keys"]] == ["press", "release"], "the key to arrive")
 
 
 def test_poll_user_input_survives_losing_its_connection(backend):
@@ -1166,6 +1173,7 @@ def test_close_works_after_an_interrupted_call(server, backend, bench):
         desktop.close()
     assert server.keys_down() == []
     assert server.keymap() == keymap and server.journal() == journal
+    bench.expect("line", "さしすせそ")
 
 
 KILLED = """
@@ -1347,6 +1355,7 @@ def test_typing_does_not_depend_on_the_keyboard_layout(bare, layout):
     text = "Hello, World! @[]{}:;^~\\|_\"'#&*()+-=<>?/ yzYZ äöüß éàç 日本語 🎉"
     try:
         backend.type_text("あ")  # borrow key codes on the old layout first
+        bench.expect("line", "あ")  # a new layout would change what keys still on their way mean
         set_layout(server, "-layout", layout)
         backend.type_text(text)
         bench.expect("line", "あ" + text)
