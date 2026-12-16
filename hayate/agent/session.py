@@ -78,6 +78,7 @@ CONNECT_TIMEOUT = 90.0
 DISCONNECT_TIMEOUT = 5.0
 INTERRUPT_TIMEOUT = 5.0
 INTERRUPT_GRACE = 10.0  # a turn must end this soon after an interrupt
+HAND_BACK_TIMEOUT = 5.0  # for releasing keys and restoring the clipboard and IME after a request
 SILENCE_TIMEOUT = 150.0  # no sign of life from Claude Code for this long = failed
 MAX_IMAGES_PER_CONVERSATION = 40  # start a fresh conversation (with a recap) after this many
 RECAP_TURNS = 3
@@ -797,7 +798,19 @@ class AgentController:
             guard.end_task()
             self._requests.cancel_all()
             turn.finished = True
+        await self._hand_back_desktop()
         self._finish_turn(turn, settings)
+
+    async def _hand_back_desktop(self) -> None:
+        """After a request, however it ended: no key held, the user's clipboard and IME as they were."""
+        executor = self._executor
+        if executor is None:
+            return
+        try:
+            async with asyncio.timeout(HAND_BACK_TIMEOUT):
+                await self._worker.run(executor.end_task)
+        except Exception:
+            log.debug("could not hand the desktop back cleanly", exc_info=True)
 
     async def _send_interrupt(self, turn: _Turn) -> None:
         if turn.interrupted_at is not None or turn.finished:
@@ -1052,6 +1065,7 @@ class AgentController:
         client, self._client = self._client, None
         if client is not None:
             await self._close_client(client)
+        await self._hand_back_desktop()  # a request cut short by the shutdown never got there
         if self._guard is not None:
             self._guard.close()
         if self._backend is not None:

@@ -179,6 +179,17 @@ class DesktopBackend(ABC):
         ``"\\n"`` presses Enter and ``"\\t"`` presses Tab.
         """
 
+    def prepare_input(self) -> None:
+        """Keys are about to be sent to whatever has the keyboard focus.
+
+        A backend makes sure here that keys will mean what they say: an input method that is
+        switched on is switched off (which also ends a conversion the user left unfinished),
+        and what was changed is remembered for ``restore_input``. Best effort, never raises.
+        """
+
+    def restore_input(self) -> None:
+        """Undo what ``prepare_input`` changed. Called when a request ends, however it ends."""
+
     # --------------------------------------------------------------- clipboard
     @abstractmethod
     def get_clipboard_text(self) -> str | None:

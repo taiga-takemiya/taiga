@@ -16,6 +16,7 @@ Everything here runs on the single desktop worker thread.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -31,8 +32,12 @@ from ..safety.policy import Policy, Verdict
 from .actions import CLICKS, PASSIVE_ACTIONS, Action, ActionError, parse_actions
 from .observe import Observation, ScreenObserver, changed_fraction, patch_changed, signature, window_at
 
+log = logging.getLogger(__name__)
+
 NOT_EXECUTED = "Not executed: an earlier computer action in this turn failed."
 CLIPBOARD_READ_LIMIT = 4000
+COPY_KEYS = {"c", "x", "insert"}  # with Ctrl: the application puts something on the clipboard
+PASTE_COMBOS = {(("ctrl",), "v"), (("ctrl", "shift"), "v"), (("shift",), "insert")}
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,9 @@ class Timing:
     drag_hold: float = 0.08
     drag_duration: float = 0.35
     paste_wait: float = 0.15
+    paste_keep: float = 0.8  # pasted text stays on the clipboard at least this long
+    clipboard_wait: float = 0.6  # for an application to finish a copy before it is read
+    clipboard_poll: float = 0.03
     settle_min: float = 0.12
     settle_poll: float = 0.09
     settle_max: float = 1.2
@@ -178,6 +186,10 @@ class ActionExecutor:
         self._held_buttons: list[str] = []
         self._retry_point: tuple[int, int] | None = None  # allowed to skip one stale check
         self._batch_approved = False
+        self._pasted: str | None = None  # our text that a paste left on the clipboard
+        self._pasted_at = 0.0
+        self._clipboard_before_paste: str | None = None  # what the paste replaced
+        self._copied_over: tuple[str | None] | None = None  # clipboard text before a copy in this batch
 
     # ---------------------------------------------------------------- setup
     def configure(self, *, policy: Policy | None = None, confirm_every_step: bool | None = None) -> None:
@@ -191,6 +203,23 @@ class ActionExecutor:
         self._task_id = task_id
         self._step_id = 0
         self._retry_point = None
+
+    def end_task(self) -> None:
+        """The request is over, however it ended: hand the desktop back the way it was.
+
+        Nothing stays held, clipboard text that a paste replaced is put back, and the
+        backend undoes what it changed about the keyboard (an IME it switched off).
+        """
+        self.release_all()
+        self._copied_over = None
+        try:
+            self._return_clipboard(time.sleep)
+        except Exception:
+            log.debug("could not put the clipboard back", exc_info=True)
+        try:
+            self.backend.restore_input()
+        except Exception:
+            log.debug("could not restore the input state", exc_info=True)
 
     @property
     def last_observation(self) -> Observation | None:
@@ -262,6 +291,7 @@ class ActionExecutor:
 
         stale_retry, self._retry_point = self._retry_point, None
         self._batch_approved = False
+        self._copied_over = None
         stopped_early = False
         try:
             self._approve_batch(actions, confirm)
@@ -474,6 +504,7 @@ class ActionExecutor:
         if kind == "read_clipboard":
             return self._read_clipboard()
         if kind == "write_clipboard":
+            self._pasted = self._clipboard_before_paste = None  # the model's own text stays
             self.backend.set_clipboard_text(action.text or "")
             return ""
         raise ActionError(f"unknown action {kind!r}")
@@ -712,6 +743,7 @@ class ActionExecutor:
             fg = self.backend.foreground_window()
             if fg is not None and self.observer.is_own(fg):
                 raise _Stop("keyboard focus is on this assistant's own panel. Click the window you want to type in first.")
+        self.backend.prepare_input()
         return fg
 
     def _type(self, action: Action) -> str:
@@ -739,22 +771,46 @@ class ActionExecutor:
         return ""
 
     def _paste(self, text: str) -> None:
-        previous = self.backend.get_clipboard_text()
+        """Put text in through the clipboard.
+
+        The application reads the clipboard whenever it gets round to the Ctrl+V, so the
+        text it replaced is not put back right away (a slow application would paste that
+        instead) but by ``_return_clipboard``: before the clipboard is used again and when
+        the request ends.
+        """
+        current = self.backend.get_clipboard_text()
+        if self._pasted is None or current != self._pasted:
+            self._clipboard_before_paste = current
         self.backend.set_clipboard_text(text)
+        self._pasted = text
         try:
             self._press_combo(parse_combo("ctrl+v"))
-            self.guard.sleep(self.timing.paste_wait)
         finally:
-            if previous is not None:
-                try:
-                    self.backend.set_clipboard_text(previous)
-                except Exception:
-                    pass
+            self._pasted_at = time.monotonic()
+        self.guard.sleep(self.timing.paste_wait)
+
+    def _return_clipboard(self, sleep: Callable[[float], None]) -> None:
+        """Give the clipboard back the text a paste replaced, once the paste has been read."""
+        if self._pasted is None:
+            return
+        remaining = self._pasted_at + self.timing.paste_keep - time.monotonic()
+        if remaining > 0:
+            sleep(min(remaining, self.timing.paste_keep))
+        pasted, self._pasted = self._pasted, None
+        before, self._clipboard_before_paste = self._clipboard_before_paste, None
+        # Only when it still holds our text: a later copy is what the user expects to find.
+        if before is not None and self.backend.get_clipboard_text() == pasted:
+            self.backend.set_clipboard_text(before)
 
     def _key(self, action: Action) -> str:
         assert action.combo is not None
         window = self._keyboard_window()
         self._enforce(self.policy.check_key(action.combo, window))
+        combo = action.combo
+        if (tuple(sorted(combo.modifiers)), combo.key) in PASTE_COMBOS:
+            self._return_clipboard(self.guard.sleep)  # the model means what was copied, not our last paste
+        elif "ctrl" in combo.modifiers and combo.key in COPY_KEYS:
+            self._copied_over = (self._clipboard_text(),)
         for n in range(action.repeat):
             self._press_combo(action.combo)
             if n + 1 < action.repeat:
@@ -838,7 +894,20 @@ class ActionExecutor:
         self.guard.sleep(self.timing.focus_wait)
         return f'"{match.title[:60]}" is in front'
 
+    def _clipboard_text(self) -> str | None:
+        try:
+            return self.backend.get_clipboard_text()
+        except BackendError:
+            return None
+
     def _read_clipboard(self) -> str:
+        self._return_clipboard(self.guard.sleep)
+        copied_over, self._copied_over = self._copied_over, None
+        if copied_over is not None:
+            # A copy earlier in this batch: the application may not have got to it yet.
+            deadline = time.monotonic() + self.timing.clipboard_wait
+            while self._clipboard_text() == copied_over[0] and time.monotonic() < deadline:
+                self.guard.sleep(self.timing.clipboard_poll)
         text = self.backend.get_clipboard_text()
         if text is None or text == "":
             return "the clipboard has no text"

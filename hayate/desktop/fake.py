@@ -190,6 +190,14 @@ class FakeBackend(DesktopBackend):
             self.events.append(("type", text))
             self.typed.append(text)
 
+    def prepare_input(self) -> None:
+        with self._lock:
+            self.events.append(("prepare_input",))
+
+    def restore_input(self) -> None:
+        with self._lock:
+            self.events.append(("restore_input",))
+
     # ------------------------------------------------------------ clipboard
     def get_clipboard_text(self) -> str | None:
         with self._lock:

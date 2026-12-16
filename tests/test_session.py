@@ -413,6 +413,54 @@ def test_stop_interrupts_and_releases_everything(rig):
     rig.idle()
 
 
+def test_the_desktop_is_handed_back_after_every_request(rig):
+    """Whatever a request did to the keyboard state or the clipboard is undone when it ends."""
+    rig.fb.set_clipboard_text("ユーザーがコピーしていた文章")
+
+    @rig.script
+    async def write_memo(client):
+        yield tool_use()
+        await rig.hub.runtime.computer({"actions": [{"action": "type", "text": "1行目\n2行目"}]})
+        assert rig.fb.get_clipboard_text() == "1行目\n2行目"  # still ours while the request runs
+        yield assistant("書きました")
+
+    rig.controller.submit("メモを書いて")
+    assert rig.finished().outcome == "done"
+    assert rig.fb.get_clipboard_text() == "ユーザーがコピーしていた文章"
+    names = [e[0] for e in rig.fb.events]
+    assert names.index("prepare_input") < names.index("restore_input")
+
+    @rig.script
+    async def stopped_half_way(client):
+        yield tool_use()
+        await rig.hub.runtime.computer({"actions": [{"action": "type", "text": "3行目\n4行目"}, {"action": "wait", "duration": 5}]})
+        await client.wait_interrupt()
+
+    rig.fb.events.clear()
+    rig.controller.submit("もう一度")
+    rig.wait(lambda: rig.fb.get_clipboard_text() == "3行目\n4行目", what="the paste")
+    rig.controller.stop()
+    assert rig.finished(2).outcome == "stopped"
+    assert rig.fb.get_clipboard_text() == "ユーザーがコピーしていた文章"
+    assert ("restore_input",) in rig.fb.events
+
+
+def test_shutdown_in_the_middle_of_a_request_hands_the_desktop_back(rig):
+    rig.fb.set_clipboard_text("ユーザーがコピーしていた文章")
+
+    @rig.script
+    async def working(client):
+        yield tool_use()
+        await rig.hub.runtime.computer({"actions": [{"action": "type", "text": "a\nb"}]})
+        await asyncio.sleep(30)
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: rig.fb.get_clipboard_text() == "a\nb", what="the paste")
+    rig.controller.shutdown()
+    assert rig.fb.get_clipboard_text() == "ユーザーがコピーしていた文章"
+    assert ("restore_input",) in rig.fb.events
+
+
 def test_stop_before_the_request_was_sent_never_reaches_claude(rig, monkeypatch):
     original = rig.controller._executor.look
 

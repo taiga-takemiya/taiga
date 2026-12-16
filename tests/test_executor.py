@@ -229,15 +229,116 @@ def test_typing_is_chunked_and_final_newline_presses_enter():
     assert fb.events_of("key_down") == [("key_down", "enter")]
 
 
-def test_multiline_text_is_pasted_and_clipboard_restored():
+def test_multiline_text_is_pasted_and_the_users_clipboard_comes_back_when_the_request_ends():
     fb, ex, log, asker, guard = make()
     fb.set_clipboard_text("ユーザーのコピー内容")
     fb.events.clear()
     ex.run([{"action": "type", "text": "1行目\n2行目"}])
     assert fb.typed == []  # Enter is never pressed for inner line breaks
-    assert fb.events_of("clipboard") == [("clipboard", "1行目\n2行目"), ("clipboard", "ユーザーのコピー内容")]
     assert fb.events_of("key_down") == [("key_down", "ctrl"), ("key_down", "v")]
+    # A slow application reads the clipboard late: our text must still be there after the batch.
+    assert fb.get_clipboard_text() == "1行目\n2行目"
+    ex.end_task()
+    assert fb.events_of("clipboard") == [("clipboard", "1行目\n2行目"), ("clipboard", "ユーザーのコピー内容")]
     assert fb.get_clipboard_text() == "ユーザーのコピー内容"
+    ex.end_task()  # nothing left to do the second time
+    assert len(fb.events_of("clipboard")) == 2
+
+
+def test_pasted_text_stays_on_the_clipboard_long_enough_for_a_slow_application():
+    fb, ex, log, asker, guard = make(timing=Timing(**{**vars(Timing.instant()), "paste_keep": 0.25}))
+    fb.set_clipboard_text("前の内容")
+    ex.run([{"action": "type", "text": "a\nb"}])
+    started = time.monotonic()
+    ex.end_task()
+    assert fb.get_clipboard_text() == "前の内容"
+    assert time.monotonic() - started >= 0.15  # it waited before taking our text away
+
+
+def test_reading_or_pasting_the_clipboard_after_our_paste_uses_what_the_user_had():
+    fb, ex, log, asker, guard = make()
+    fb.set_clipboard_text("ユーザーのコピー内容")
+    result = ex.run([{"action": "type", "text": "1行目\n2行目"}, {"action": "read_clipboard"}])
+    assert "ユーザーのコピー内容" in result.lines[1] and "1行目" not in result.lines[1]
+
+    ex.run([{"action": "type", "text": "3行目\n4行目"}])
+    fb.events.clear()
+    ex.run([{"action": "key", "text": "ctrl+v"}])
+    assert fb.events[:3] == [("prepare_input",), ("clipboard", "ユーザーのコピー内容"), ("key_down", "ctrl")]
+
+
+def test_a_copy_or_an_explicit_write_after_our_paste_is_left_alone():
+    fb, ex, log, asker, guard = make()
+    fb.set_clipboard_text("前の内容")
+    ex.run([{"action": "type", "text": "a\nb"}])
+    fb.set_clipboard_text("あとでコピーした内容")  # an application answered a later Ctrl+C
+    ex.end_task()
+    assert fb.get_clipboard_text() == "あとでコピーした内容"
+
+    ex.run([{"action": "type", "text": "c\nd"}, {"action": "write_clipboard", "text": "モデルが置いた内容"}])
+    ex.end_task()
+    assert fb.get_clipboard_text() == "モデルが置いた内容"
+
+
+def test_two_pastes_in_a_row_still_bring_back_the_original_clipboard():
+    fb, ex, log, asker, guard = make()
+    fb.set_clipboard_text("元の内容")
+    ex.run([{"action": "type", "text": "a\nb"}, {"action": "type", "text": "c\nd"}])
+    assert fb.get_clipboard_text() == "c\nd"
+    ex.end_task()
+    assert fb.get_clipboard_text() == "元の内容"
+
+
+def test_an_empty_clipboard_is_not_invented_after_a_paste():
+    fb, ex, log, asker, guard = make()
+    ex.run([{"action": "type", "text": "a\nb"}])
+    fb.events.clear()
+    ex.end_task()
+    assert fb.events_of("clipboard") == []
+
+
+class SlowCopy(FakeBackend):
+    """An application that takes a moment to answer Ctrl+C, like a busy real one."""
+
+    def __init__(self, *args, delay=0.12, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.delay = delay
+
+    def key_down(self, key):
+        super().key_down(key)
+        if key == "c" and "ctrl" in self.held_keys:
+            threading.Timer(self.delay, lambda: self.set_clipboard_text("選択していた文章")).start()
+
+
+def test_reading_the_clipboard_right_after_a_copy_waits_for_the_application():
+    timing = Timing(**{**vars(Timing.instant()), "clipboard_wait": 1.0, "clipboard_poll": 0.01})
+    fb, ex, log, asker, guard = make(SlowCopy(1000, 800), timing=timing)
+    fb.set_clipboard_text("古い内容")
+    result = ex.run([{"action": "key", "text": "ctrl+c"}, {"action": "read_clipboard"}])
+    assert "選択していた文章" in result.lines[1] and "古い内容" not in result.lines[1]
+
+
+def test_reading_the_clipboard_does_not_wait_when_nothing_was_copied_in_the_batch():
+    timing = Timing(**{**vars(Timing.instant()), "clipboard_wait": 5.0, "clipboard_poll": 0.01})
+    fb, ex, log, asker, guard = make(timing=timing)
+    fb.set_clipboard_text("内容")
+    ex.run([{"action": "key", "text": "ctrl+c"}])  # an earlier batch: long done by now
+    started = time.monotonic()
+    result = ex.run([{"action": "read_clipboard"}])
+    assert "内容" in result.lines[0] and time.monotonic() - started < 2.0
+
+
+def test_the_keyboard_is_prepared_before_keys_and_handed_back_when_the_request_ends():
+    fb, ex, log, asker, guard = make()
+    ex.run([{"action": "type", "text": "abc"}, {"action": "key", "text": "enter"}, {"action": "left_click", "coordinate": [10, 10]}])
+    names = [e[0] for e in fb.events]
+    assert names.index("prepare_input") < names.index("type")
+    assert names.count("prepare_input") == 2 and "restore_input" not in names
+    ex.run([{"action": "key", "text": "shift"}])
+    fb.held_keys.append("ctrl")  # something went wrong half way through a press
+    ex._held_keys.append("ctrl")
+    ex.end_task()
+    assert fb.events[-1] == ("restore_input",) and fb.held_keys == []
 
 
 def test_typing_in_a_terminal_asks_first():
