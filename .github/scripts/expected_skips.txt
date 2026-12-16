@@ -1,0 +1,55 @@
+# Skips each CI job expects. annotate.py --expected-skips SECTION compares every skip of a
+# test report ("module::test: reason") with the lines of that section, each a regular
+# expression searched in it. A skip that matches none is listed as new in the job summary
+# (and fails the step with --fail-on-new-skips), so that checks which quietly stopped running
+# are noticed. An empty section expects no skip at all.
+#
+# When a test gains a skip that is right for a job, add its reason here.
+
+[windows-tests]
+# The whole suite on windows-2022 and windows-2025 (job "Tests").
+this desktop has a system tray: the tray icon is the way in
+off Windows only
+checks the behaviour off Windows
+uses a shell script as a stand-in for the CLI
+on Windows the rectangle comes from the window manager
+uses the compositor on Windows
+on Windows the state of the real buttons is asked
+# These machines have no Japanese input method; the job "Japanese IME on" adds one.
+no Japanese input method is installed
+# The real speech model runs in the job "Real speech model".
+set HAYATE_VOICE_TEST_MODEL to the extracted model directory
+set HAYATE_VOICE_TEST_DOWNLOAD=1
+
+[windows-app]
+# test_desktop_app.py on a real Windows desktop: every check runs.
+
+[windows-ime]
+# test_desktop_ime.py with the Japanese input method added: every check runs.
+
+[windows-voice]
+# The voice tests with the real model and the real download: every check runs.
+
+[linux-headless]
+# The whole suite on ubuntu-latest before the virtual display starts (Qt offscreen).
+needs a Windows desktop
+needs a real Windows desktop
+Windows programs
+the Windows IME
+global hot keys exist on Windows only
+# These run in the next steps, on the virtual display.
+needs an X display \(DISPLAY is not set\)
+moves the real pointer; set HAYATE_DESKTOP_TESTS=1
+# The real speech model runs on Windows only (job "Real speech model").
+set HAYATE_VOICE_TEST_MODEL to the extracted model directory
+set HAYATE_VOICE_TEST_DOWNLOAD=1
+
+[linux-x11]
+# tests/test_x11.py on Xvfb with openbox.
+
+[linux-desktop]
+# The desktop suites on Xvfb with openbox (Qt on the display: QT_QPA_PLATFORM=xcb).
+Windows programs
+the Windows IME
+global hot keys exist on Windows only
+this desktop does not name the control under the pointer

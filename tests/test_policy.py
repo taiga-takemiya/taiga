@@ -719,7 +719,11 @@ def test_open_a_program_followed_by_a_space_asks(target):
     assert (v.kind, v.title) == ("confirm", S.CONFIRM_OPEN_PROGRAM)
 
 
-@pytest.mark.parametrize("target, program", [("D:\\tools\\setup.exe -silent", "D:\\tools\\setup.exe"), ("C:\\my.exe dir\\file", "C:\\my.exe")])
+@pytest.mark.parametrize(
+    "target, program",
+    [("D:\\tools\\setup.exe -silent", "D:\\tools\\setup.exe"), ("C:\\my.exe dir\\file", "C:\\my.exe"),
+     ("C:\\x\\setup.exe report.pdf", "C:\\x\\setup.exe")],  # not a document: the program starts
+)
 def test_a_path_with_a_program_before_a_space_asks_when_the_program_is_there(target, program):
     # V3-02: one rule set for every path; the part before a space is the program 2A looked for
     v = Policy().check_open(target, **fs(files=[program]))
@@ -1123,6 +1127,35 @@ def test_paste_chosen_with_keys_in_the_menu_of_a_command_box_asks():
     assert password.title == S.CONFIRM_PASSWORD_PASTE and "Xk9!vault" in password.detail
 
 
+def test_which_keys_and_entries_count_in_an_open_menu():
+    p = Policy()
+    target = (CONSOLE, None)
+    # Ctrl with a letter chooses no entry (a menu ignores it), a disabled entry cannot be chosen
+    assert p.check_key(key("ctrl+p"), CONSOLE, EDIT_MENU[0], clipboard=CLIP, controls=EDIT_MENU, paste_into=target).allowed
+    grey = [EDIT_MENU[1], button("貼り付け(P)", role="MenuItem", enabled=False)]
+    assert p.check_key(key("p"), CONSOLE, EDIT_MENU[1], clipboard=CLIP, controls=grey, paste_into=target).allowed
+    # the buttons of a window are no entries of the open menu: the entry stays unknown
+    window_buttons = [button("OK(O)"), button("キャンセル(C)")]
+    v = p.check_key(key("o"), CONSOLE, None, clipboard=CLIP, controls=window_buttons, paste_into=target)
+    assert v.title == S.CONFIRM_TERMINAL_PASTE and S.MENU_KEY_PASTE_NOTE in v.detail
+    # two entries with the same letter: the one that pastes is asked about
+    twins = [button("印刷(P)", role="MenuItem"), button("貼り付け(P)", role="MenuItem")]
+    assert p.check_key(key("p"), CONSOLE, None, clipboard=CLIP, controls=twins, paste_into=target).title == S.CONFIRM_TERMINAL_PASTE
+    # the focus on the menu itself or on the menu bar (F10, Alt) says that a menu is open
+    for role in ("Menu", "MenuBar"):
+        menu = ElementInfo(name="編集", role=role)
+        assert p.check_key(key("enter"), CONSOLE, menu, clipboard=CLIP).title == S.CONFIRM_TERMINAL_PASTE, role
+        assert S.MENU_RUN_PASTE.split("\n")[0] in p.check_keyboard([key("p")], CONSOLE, menu, clipboard=CLIP).detail, role
+    # the focus in a password field: the menu has closed and the key is typed there
+    field = ElementInfo(name="", role="Custom", is_password=True)
+    typed = p.check_key(key("p"), win("ログイン", "chrome.exe"), field, clipboard=CLIP, paste_into=target)
+    assert typed.title == S.CONFIRM_PASSWORD_FIELD and "●" in typed.detail
+    # the menu of a password field: an entry chosen without knowing which may be 貼り付け
+    for combo in ("p", "enter"):
+        v = p.check_key(key(combo), POPUP, None, clipboard="Xk9!vault", paste_into=(win("ログイン", "chrome.exe"), PASSWORD))
+        assert v.title == S.CONFIRM_PASSWORD_PASTE and S.MENU_KEY_PASTE_NOTE in v.detail, combo
+
+
 def test_a_run_that_opens_a_menu_shows_what_paste_would_put_in():
     """p03's runs: a run that goes on in a menu may choose 貼り付け (part 2 ends a run before such keys)."""
     p = Policy()
@@ -1140,6 +1173,12 @@ def test_a_run_that_opens_a_menu_shows_what_paste_would_put_in():
     assert S.MENU_RUN_PASTE.split("\n")[0] not in p.check_keyboard(["dir", key("enter")], CONSOLE).detail
     long = p.check_keyboard([key("alt+space"), key("e"), key("p")], CONSOLE, clipboard="x" * PREVIEW_LIMIT)
     assert long.kind == "block" and long.for_model == FOR_MODEL_INPUT_TOO_LONG  # what may be pasted counts
+    assert S.MENU_RUN_PASTE.split("\n")[0] not in p.check_keyboard([key("ctrl+alt"), key("p")], CONSOLE, clipboard=CLIP).detail
+    alts = p.check_keyboard([key("alt+space"), key("alt+e"), key("alt+p")], CONSOLE, clipboard=CLIP)  # access keys with Alt
+    assert alts.title == S.CONFIRM_TERMINAL_PASTE and S.MENU_RUN_PASTE.format(text="rd /s /q C:\\data⏎") in alts.detail
+    marks = p.check_keyboard([key("p")], CONSOLE, EDIT_MENU[0], clipboard=" ls【x】")
+    assert S.MENU_RUN_PASTE.format(text="【Space】ls\ufffdx\ufffd") in marks.detail
+    assert S.INPUT_KEYS_NOTE in marks.detail and S.INPUT_MARKS_NOTE in marks.detail
 
 
 # ---- V3-02: a path is looked at as Windows resolves it ----------------------------------------
@@ -1235,10 +1274,38 @@ def test_paths_are_resolved_by_the_rules_of_windows(path, full):
 def test_relative_paths_keep_their_place():
     assert policy_module._win32_path("setup\\.") == "setup" and policy_module._win32_path("..\\setup") == "..\\setup"
     assert policy_module._win32_path("\\x\\setup\\.") == "\\x\\setup" and policy_module._win32_path("C:setup\\.") == "C:setup"
-    if os.name != "nt":  # a path written with "/" only is read by the system's rules: ".." is left to it (symbolic links)
+    assert policy_module._win32_path("..\\x\\..") == ".." and policy_module._win32_path("..\\..\\") == "..\\..\\"
+    assert policy_module._win32_path("x\\..") == "." and policy_module._win32_path("\\..\\x") == "\\x"  # no climbing above a root
+    assert policy_module._win32_path("C:..\\setup") == "C:..\\setup"  # relative to the current folder of drive C
+    for path, kept in (("C:\\x\\\\", "C:\\x"), ("C:\\", "C:\\"), ("C:/", "C:/"), ("\\", "\\"), ("/", "/"), ("x/", "x")):
+        assert policy_module._without_trailing_separators(path) == kept, path
+    if os.name != "nt":
+        assert policy_module._open_paths("C:\\x\\setup") == ["C:\\x\\setup"]  # the same path once
+        assert policy_module._open_paths("..\\setup\\") == ["..\\setup", "..\\setup\\"]  # a path written with "/" only is read by the system's rules: ".." is left to it (symbolic links)
         assert policy_module._open_paths("/home/me/x/../setup/") == ["/home/me/x/../setup"]
         assert policy_module._open_paths("~/Downloads/./setup") == ["~/Downloads/setup"]
         assert policy_module._open_paths("C:\\x\\setup\\") == ["C:\\x\\setup", "C:\\x\\setup\\"]
+
+
+def test_a_long_path_is_looked_at_as_written_too(monkeypatch):
+    """\\\\?\\C:\\... is taken as written ("setup." is not "setup" there); Windows' own resolution emulated."""
+    monkeypatch.setattr(policy_module, "_get_full_path_name", policy_module._win32_path)
+    p = Policy()
+    assert p.check_open("\\\\?\\C:\\x\\setup.", **fs(files=["C:\\x\\setup."])).title == S.CONFIRM_OPEN_FILE
+    assert p.check_open("\\\\?\\C:\\x\\setup.", **NOTHING).allowed
+    assert p.check_open("\\\\?\\C:\\x\\setup.", **fs(files=["C:\\x\\setup.exe"])).title == S.CONFIRM_OPEN_PROGRAM
+
+
+def test_a_name_that_starts_with_a_tilde_is_a_name():
+    assert Policy().check_open("~setup.exe", **NOTHING).title == S.CONFIRM_OPEN_PROGRAM  # looked for like "setup.exe"
+    assert Policy().check_open("~", **NOTHING).allowed and Policy().check_open("~/Downloads/setup", **NOTHING).allowed
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the second form is how other systems read a path")
+def test_every_form_of_a_path_is_looked_at():
+    # "/tmp/x/setup\" is \tmp\x\setup by the rules of Windows and a file named "setup\" here
+    assert Policy().check_open("/tmp/x/setup\\", **fs(files=["/tmp/x/setup\\"])).title == S.CONFIRM_OPEN_FILE
+    assert Policy().check_open("/tmp/x/setup\\", **NOTHING).allowed
 
 
 # ---- V3-03: typed text cannot imitate the key notation ----------------------------------------
@@ -1259,9 +1326,15 @@ def test_typed_text_cannot_imitate_a_key():
     assert typed.detail.split("\n")[1] == "del /q C:\\data\\* [Esc]⏎" and S.INPUT_MARKS_NOTE not in typed.detail
     plain = p.check_type("echo [a] ［b］ (c)", CONSOLE)
     assert plain.detail.split("\n")[1] == "echo [a] ［b］ (c)" and S.INPUT_MARKS_NOTE not in plain.detail
+    ctrl_m = p.check_keyboard(["dir", key("ctrl+m")], CONSOLE)
+    assert ctrl_m.detail.split("\n")[1] == "dir【Ctrl+M】⏎" and S.INPUT_KEYS_NOTE in ctrl_m.detail
+    right = p.check_click(None, CONSOLE, button="right", clipboard=" ls")
+    assert "【Space】ls" in right.detail and S.INPUT_KEYS_NOTE in right.detail
 
 
-@pytest.mark.parametrize("mark", ["【", "】", "〖", "〗", "\ufe3b", "\ufe3c", "\ufe17", "\ufe18", "⏎", "↵", "↲", "↩", "⮐", "⤶"])
+@pytest.mark.parametrize(
+    "mark", ["【", "】", "〖", "〗", "\ufe3b", "\ufe3c", "\ufe17", "\ufe18", "⏎", "↵", "↲", "↩", "⮐", "⮑", "⤶", "⤷", "⤦"]
+)
 def test_marks_that_look_like_the_key_notation_are_not_shown(mark):
     p = Policy()
     typed = p.check_type(f"echo {mark}Esc{mark}", CONSOLE)
@@ -1294,6 +1367,12 @@ def test_x11_terminals_paste_the_selection_with_shift_insert():
     for window in (CONSOLE, WT, term("mintty.exe", "~", "mintty"), term("ubuntu2204.exe", "~")):
         assert p.check_key(key("shift+insert"), window, clipboard="ls -la").detail.split("\n")[1] == "ls -la", window
         assert p.check_key(key("ctrl+shift+insert"), window, clipboard="ls -la").title == S.CONFIRM_TERMINAL_PASTE  # PuTTY
+    # the integrated terminal of VS Code on X11 too; a Windows console whose program is not known is no X11 window
+    code = WindowInfo(6, "main.py - Visual Studio Code", "code", Rect(0, 0, 9, 9), class_name="code\0Code")
+    shell = p.check_key(key("shift+insert"), code, ElementInfo(name="Terminal 1, bash", role="Edit"), clipboard="ls -la")
+    assert S.SELECTION_PLACEHOLDER in shell.detail and "ls -la" not in shell.detail
+    unknown = WindowInfo(7, "コマンド プロンプト", "", Rect(0, 0, 9, 9), class_name="ConsoleWindowClass")
+    assert p.check_key(key("shift+insert"), unknown, clipboard="ls -la").detail.split("\n")[1] == "ls -la"
     # an X11 password field is no terminal: the clipboard, as before
     page = WindowInfo(5, "ログイン - Mozilla Firefox", "firefox", Rect(0, 0, 9, 9), class_name="Navigator\0firefox")
     assert "hunter2" in p.check_key(key("shift+insert"), page, PASSWORD, clipboard="hunter2").detail
@@ -1339,12 +1418,15 @@ def test_headline_links_with_a_comma_need_no_question(name):
 def test_answers_and_other_roles_keep_their_question():
     p = Policy()
     for name in ("はい、削除します", "はい、退会する", "はい、このアカウントを完全に削除します", "Yes、delete my account",
-                 "ＯＫ、送信する内容を確認しました", " 了解 、注文を確定します", "同意、利用規約を承認して続行する", "No、don't save changes"):
+                 "ＯＫ、送信する内容を確認しました", " 了解 、注文を確定します", "同意、利用規約を承認して続行する", "No、don't save changes",
+                 "いいえ、メッセージを送信します", "承認、注文を確定します"):
         assert p.check_click(button(name, role="Hyperlink"), NEWS).kind == "confirm", name
     for name in ("日銀、追加利上げを確定", "メルカリ、出品の削除基準を明確化", "はい、削除します", "はい、退会する"):
         for role in ("Button", "MenuItem", "SplitButton", "Custom", "Text", "Image", ""):
             assert p.check_click(button(name, role=role), NEWS).kind == "confirm", (name, role)
     assert p.check_click(button("株価、確定", role="Hyperlink"), NEWS).kind == "confirm"  # shorter than 10 characters
+    assert p.check_click(button("削除、今週のまとめ", role="Hyperlink"), NEWS).kind == "confirm"  # 9 characters
+    assert p.check_click(button("削除、今週のまとめ版", role="Hyperlink"), NEWS).allowed  # 10 characters: a headline
     assert p.check_click(button("ニュースを削除して確定する", role="Hyperlink"), NEWS).kind == "confirm"  # no 、
 
 
@@ -1378,12 +1460,18 @@ CHAT_WINDOWS = [
     win("LINE", "chrome.exe"), win("Chatwork - 株式会社サンプル - Brave", "brave.exe"), win("WhatsApp - Opera", "opera.exe"),
     win("Messenger | Facebook - Vivaldi", "vivaldi.exe"), win("Google Chat - Google Chrome", "chrome.exe"),
     win("Telegram Web - Internet Explorer", "iexplore.exe"), win("general - Acme - Slack - Chromium", "chromium"),
+    # the program names of Linux
+    win("Telegram", "telegram-desktop"), win("Signal", "signal-desktop"), win("Microsoft Teams", "teams-for-linux"),
+    win("Skype", "skypeforlinux"), win("general - Slack - Chromium", "chromium-browser"), win("Slack - Google Chrome", "google-chrome"),
+    win("Slack — Mozilla Firefox", "firefox-esr"), win("Slack — Mozilla Firefox", "firefox-bin"), win("Slack - Brave", "brave-browser"),
+    win("Slack - Vivaldi", "vivaldi-bin"), win("Slack - Microsoft Edge", "microsoft-edge"), win("ＬＩＮＥ - Google Chrome", "chrome.exe"),
 ]
 MAIL_WINDOWS = [
     win("受信トレイ - taro@example.com - Outlook", "OUTLOOK.EXE"), win("メール - 太郎 - Outlook", "olk.exe"),
     win("受信トレイ - Mozilla Thunderbird", "thunderbird.exe"), win("メール", "HxOutlook.exe"), win("作成: 見積もり - Thunderbird", "thunderbird"),
     win("受信トレイ (3) - taro@gmail.com - Gmail - Google Chrome", "chrome.exe"), win("メール - 太郎 - Outlook - Microsoft Edge", "msedge.exe"),
     win("Yahoo!メール - Google Chrome", "chrome.exe"), win("Yahoo Mail - Mozilla Firefox", "firefox.exe"),
+    win("受信トレイ - Mozilla Thunderbird", "thunderbird-bin"),
 ]
 
 
@@ -1404,11 +1492,11 @@ def test_enter_in_the_message_box_of_a_chat_app_asks(window):
 def test_the_send_keys_of_a_mail_app_ask(window):
     body = ElementInfo(name="メッセージ本文", role="Document", value="お世話になっております。\n見積もりを添付します。")
     p = Policy()
-    for combo in ("ctrl+enter", "alt+s"):
+    for combo in ("ctrl+enter", "alt+s", "alt+shift+s"):  # Alt+Shift+S presses the access key S as well
         v = p.check_key(key(combo), window, body)
         assert (v.kind, v.title) == ("confirm", S.CONFIRM_SEND_MESSAGE), combo
         assert v.detail == S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=window.title, text=body.value)
-    for combo in ("enter", "shift+enter", "ctrl+s"):  # Enter is a line break in a mail
+    for combo in ("enter", "shift+enter", "ctrl+s", "ctrl+alt+s"):  # Enter is a line break in a mail
         assert p.check_key(key(combo), window, body).allowed, combo
     assert p.check_type("一行目\n二行目\n", window, body).allowed
 
@@ -1432,7 +1520,15 @@ def test_the_send_keys_of_a_mail_app_ask(window):
      (win("Book1 - Excel", "EXCEL.EXE"), ElementInfo(name="A1", role="DataItem", value="売上")),
      (win("Google - Google Chrome", "chrome.exe"), ElementInfo(name="お問い合わせ内容", role="Edit", value="質問です")),
      (win("Online timeline - Google Chrome", "chrome.exe"), ElementInfo(name="Comment", role="Edit", value="hi")),
-     (win("Command line basics - Google Chrome", "chrome.exe"), ElementInfo(name="Comment", role="Edit", value="hi"))],
+     (win("Command line basics - Google Chrome", "chrome.exe"), ElementInfo(name="Comment", role="Edit", value="hi")),
+     (win("ONLINE SHOP - Google Chrome", "chrome.exe"), ElementInfo(name="Comment", role="Edit", value="hi")),
+     (win("Slackware 15.0 - Google Chrome", "chrome.exe"), ElementInfo(name="Comment", role="Edit", value="hi")),
+     (win("Economic outlooks 2027 - Google Chrome", "chrome.exe"), ElementInfo(name="Comment", role="Edit", value="hi")),
+     (win("Slack 導入メモ - メモ帳", "notepad.exe"), ElementInfo(name="テキスト エディター", role="Document", value="メモ")),
+     (win("Chatwork", "Chatwork.exe"), ElementInfo(name="メンバーを絞込", role="Edit")),
+     (win("Chatwork", "Chatwork.exe"), ElementInfo(name="メッセージの絞り 込み", role="Edit")),
+     (win("Slack - Brave", "brave.exe"), ElementInfo(name="アドレスバー", role="Edit")),
+     (win("Slack - Brave", "brave.exe"), ElementInfo(name="Address bar", role="Edit"))],
 )
 def test_enter_elsewhere_sends_no_message(window, element):
     p = Policy()
@@ -1456,6 +1552,15 @@ def test_the_send_question_shows_the_message():
     assert p.check_type("了解です", SLACK, MESSAGE).allowed  # typing alone sends nothing
     run = p.check_keyboard(["了解", "です", key("enter")], SLACK, ElementInfo(name="メッセージ", role="Edit"))
     assert run.detail == "\n".join([S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=SLACK.title, text="了解です"), S.SEND_MESSAGE_MORE_NOTE])
+    box = ElementInfo(name="メッセージ", role="Edit", value="")
+    for text in ("hello\r", "hello\r\n", "hello\n\n"):  # what goes before the last line break is sent
+        assert p.check_type(text, SLACK, box).detail == S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=SLACK.title, text="hello"), text
+    keys = p.check_keyboard([key("shift+h"), key("i"), key("space"), key("down"), key("t"), key("enter")], SLACK, box)
+    assert keys.detail == S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=SLACK.title, text="Hi t")  # what the keys typed
+    joined = p.check_keyboard(["hello ", "world\n"], SLACK, box)
+    assert joined.detail == S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=SLACK.title, text="hello world")
+    research = ElementInfo(name="Message #research", role="Edit", value="draft")  # "search" inside a word: no search box
+    assert p.check_key(key("enter"), SLACK, research).title == S.CONFIRM_SEND_MESSAGE
     assert p.check_key(key("enter"), SLACK, PASSWORD).title == S.CONFIRM_PASSWORD_ENTER  # a password field is unchanged
     vault = Policy(["Slack"]).check_key(key("enter"), SLACK, MESSAGE)
     assert vault.kind == "block" and vault.for_model == FOR_MODEL_PROTECTED
@@ -1508,3 +1613,23 @@ def test_the_other_entries_of_a_programs_menu_and_open_elsewhere():
     assert p.check_click(opening, explorer()).allowed  # no menu target known
     assert p.check_key(key("o"), POPUP, None, controls=OPEN_MENU[1:], paste_into=target).allowed  # no 開く in this menu
     assert p.check_key(key("down"), POPUP, None, paste_into=target).allowed  # walking the menu
+    # under the pointer the text inside an entry may stand for it (menus drawn with XAML)
+    assert p.check_click(button("開く", role="Text"), POPUP, paste_into=target).title == S.CONFIRM_OPEN_PROGRAM
+    vault = Policy(["1Password"]).check_click(opening, POPUP, paste_into=(explorer("1Password"), item("setup.exe")))
+    assert vault.kind == "block" and vault.for_model == FOR_MODEL_PROTECTED
+    for name, script in (("実行", item("tool.vbs")), ("Run", item("tool.vbs")), ("修復(P)", item("setup.msi")),
+                         ("Repair", item("setup.msi")), ("Open with Command Prompt", item("tool.vbs"))):
+        assert p.check_click(button(name, role="MenuItem"), POPUP, paste_into=(explorer(), script)).title == S.CONFIRM_OPEN_PROGRAM, name
+
+
+def test_an_open_entry_without_an_access_key_may_be_chosen_by_a_letter():
+    p = Policy()
+    target = (explorer(), item("setup.exe"))
+    unnamed = [button("開く", role="MenuItem"), button("コピー(C)", role="MenuItem")]
+    v = p.check_key(key("x"), POPUP, None, controls=unnamed, paste_into=target)
+    assert v.title == S.CONFIRM_OPEN_PROGRAM and S.MENU_KEY_OPEN_NOTE in v.detail
+    assert p.check_key(key("c"), POPUP, None, controls=unnamed, paste_into=target).allowed  # コピー(C)
+    # outside a file view nothing runs (VS Code opens the file in its editor)
+    code = (win("main.py - Visual Studio Code", "Code.exe"), item("setup.exe", role="TreeItem"))
+    for combo in ("enter", "o"):
+        assert p.check_key(key(combo), POPUP, None, paste_into=code).allowed, combo

@@ -510,3 +510,207 @@ def test_brief_is_compact():
     assert one(action="scroll", scroll_direction="down", scroll_amount=4).brief() == "scroll down 4"
     assert one(action="hold_key", text="shift", duration=2).brief() == "hold_key shift 2s"
     assert one(action="wait", duration=0.5).brief() == "wait 0.5s"
+
+
+# ---- C12: several keys in one `key` text --------------------------------------------------
+def keys(raw):
+    return [(a.kind, a.combo.canonical(), a.repeat) for a in parse_actions(raw)]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Tab Tab", ["tab", "tab"]),
+        ("ctrl+a ctrl+c", ["ctrl+a", "ctrl+c"]),
+        ("Down Down Return", ["down", "down", "enter"]),
+        ("  alt+F4\tEscape \n", ["alt+f4", "esc"]),
+    ],
+)
+def test_a_key_text_with_several_keys_becomes_one_key_action_per_key_in_order(text, expected):
+    """The standard computer-use tool accepts space-separated keys; the executor then sees ordinary key actions."""
+    assert keys([{"action": "key", "text": text}]) == [("key", k, 1) for k in expected]
+
+
+def test_the_keys_of_a_sequence_say_where_they_come_from():
+    first, second = parse_actions([{"action": "key", "text": "Tab Return"}])
+    assert first.brief() == 'key tab (1/2 of "Tab Return")'
+    assert second.brief() == 'key enter (2/2 of "Tab Return")'
+    assert first.text == "Tab" and second.text == "Return"
+
+
+def test_repeat_repeats_the_whole_sequence():
+    assert keys([{"action": "key", "text": "Tab Return", "repeat": 2}]) == [
+        ("key", "tab", 1), ("key", "enter", 1), ("key", "tab", 1), ("key", "enter", 1)
+    ]
+    assert parse_actions([{"action": "key", "text": "Tab Return", "repeat": 2}])[3].brief() == (
+        'key enter (4/4 of "Tab Return" x2)'
+    )
+
+
+def test_a_single_key_is_still_one_action_with_its_repeat():
+    assert keys([{"action": "key", "text": "Down", "repeat": 5}]) == [("key", "down", 5)]
+    assert parse_actions([{"action": "key", "text": "ctrl+s"}])[0].brief() == "key ctrl+s"
+
+
+@pytest.mark.parametrize(
+    "text,canonical",
+    [("ctrl + a", "ctrl+a"), ("ctrl +shift+ s", "ctrl+shift+s"), ("Page Down", "pagedown"), ("caps lock", "capslock"),
+     ("ctrl+Page Up", "ctrl+pageup")],
+)
+def test_spaces_inside_one_key_or_combination_do_not_split_it(text, canonical):
+    assert keys([{"action": "key", "text": text}]) == [("key", canonical, 1)]
+
+
+def test_a_multi_word_key_name_inside_a_sequence_stays_one_key():
+    assert keys([{"action": "key", "text": "Page Down Page Down Return"}]) == [
+        ("key", "pagedown", 1), ("key", "pagedown", 1), ("key", "enter", 1)
+    ]
+
+
+def test_an_unknown_key_in_a_sequence_is_named_with_the_sequence():
+    message = refused([{"action": "wait", "duration": 0.1}, {"action": "key", "text": "Tab Foo Return"}])
+    assert message == (
+        "action 2: unknown key 'Foo' (in 'Tab Foo Return'). Use names like Return, Tab, Escape, ctrl+s, alt+F4; "
+        "several keys pressed one after another are separated by spaces."
+    )
+    assert refused([{"action": "key", "text": "hello world"}]).startswith("action 1: unknown key 'hello' (in 'hello world')")
+
+
+def test_the_action_limit_applies_after_a_sequence_is_split():
+    ok = [{"action": "left_click", "coordinate": [1, 2]}, {"action": "key", "text": " ".join(["Tab"] * 11)}]
+    assert len(parse_actions(ok)) == MAX_ACTIONS
+    too_many = [{"action": "left_click", "coordinate": [1, 2]}, {"action": "key", "text": " ".join(["Tab"] * 12)}]
+    assert refused(too_many) == (
+        f"too many actions in one call ({MAX_ACTIONS + 1} after the key sequence in action 2 became one key action "
+        f"per key); send at most {MAX_ACTIONS}. To press one key several times, use `repeat`."
+    )
+    two = [{"action": "key", "text": "Tab Tab Tab Tab Tab"}, {"action": "wait", "duration": 0.1},
+           {"action": "key", "text": "Down Down Down Down Down Down", "repeat": 1}, {"action": "key", "text": "a b"}]
+    assert refused(two).startswith("too many actions in one call (14 after the key sequences in actions 1, 3 and 4 became")
+
+
+def test_hold_key_holds_one_combination_and_refuses_several_keys():
+    assert one(action="hold_key", text="ctrl + shift", duration=1).combo.canonical() == "ctrl+shift"
+    with pytest.raises(ActionError) as e:
+        one(action="hold_key", text="shift ctrl", duration=1)
+    assert str(e.value) == (
+        "action 1: hold_key holds one key or one combination (keys held together are joined with \"+\", "
+        "e.g. \"ctrl+shift\"), not several keys one after another ('shift ctrl')"
+    )
+
+
+def test_the_next_action_of_each_action_is_known():
+    """The executor needs it to skip the tooltip wait when another pointer action follows at once."""
+    actions = parse_actions([{"action": "mouse_move", "coordinate": [1, 2]}, {"action": "key", "text": "Tab Tab"},
+                             {"action": "screenshot"}])
+    assert [a.next_kind for a in actions] == ["key", "key", "screenshot", None]
+
+
+# ---- parser leftovers: pyautogui's `clicks` on scroll and `presses` on key -------------------
+@pytest.mark.parametrize(
+    "item,amount",
+    [
+        ({"scroll_direction": "down", "clicks": 5}, 5),
+        ({"scroll_direction": "up", "clicks": "7"}, 7),
+        ({"scroll_direction": "down", "clicks": -4}, 4),  # pyautogui scrolls down for a negative number
+        ({"scroll_direction": "left", "clicks": -2}, 2),
+        ({"scroll_direction": "down", "clicks": 5, "scroll_amount": 5}, 5),
+        ({"scroll_direction": "down", "clicks": 3, "amount": 3}, 3),
+    ],
+)
+def test_scroll_reads_pyautogui_clicks_as_wheel_clicks(item, amount):
+    action = one(action="scroll", **item)
+    assert action.amount == amount and action.limited_from is None
+
+
+def test_scroll_clicks_above_the_limit_are_reduced_like_scroll_amount():
+    action = one(action="scroll", scroll_direction="down", clicks=80)
+    assert action.amount == MAX_SCROLL and action.brief() == (
+        "scroll down 50 (limited from 80: the most for one scroll; send another scroll for more)"
+    )
+
+
+@pytest.mark.parametrize(
+    "item,message",
+    [
+        ({"scroll_direction": "down", "clicks": 5, "scroll_amount": 3},
+         "action 1: `scroll_amount` and `clicks` give different numbers of wheel clicks (3 and 5); send one, as `scroll_amount`"),
+        ({"scroll_direction": "down", "clicks": 2, "amount": 6},
+         "action 1: `amount` and `clicks` give different numbers of wheel clicks (6 and 2); send one, as `scroll_amount`"),
+        ({"scroll_direction": "up", "clicks": -3},
+         "action 1: `clicks` is negative, which scrolls down or left, but `scroll_direction` is up; "
+         "send `scroll_amount` as a positive number of wheel clicks"),
+        ({"scroll_direction": "down", "clicks": 0},
+         "action 1: `clicks` must be a whole number of wheel clicks, at least 1 (at most 50 per scroll)"),
+        ({"scroll_direction": "down", "clicks": 1.5},
+         "action 1: `clicks` must be a whole number of wheel clicks, at least 1 (at most 50 per scroll)"),
+        ({"scroll_direction": "down", "clicks": "lots"}, "action 1: `clicks` must be a number"),
+    ],
+)
+def test_scroll_clicks_that_cannot_be_read_are_refused(item, message):
+    with pytest.raises(ActionError) as e:
+        one(action="scroll", **item)
+    assert str(e.value) == message
+
+
+@pytest.mark.parametrize(
+    "item,repeat",
+    [({"presses": 3}, 3), ({"presses": "2"}, 2), ({"presses": 4, "repeat": 4}, 4)],
+)
+def test_key_reads_pyautogui_presses_as_repeat(item, repeat):
+    assert one(action="key", text="Down", **item).repeat == repeat
+
+
+@pytest.mark.parametrize(
+    "item,message",
+    [
+        ({"presses": 3, "repeat": 2},
+         "action 1: `repeat` and `presses` give different numbers of presses (2 and 3); send one, as `repeat`"),
+        ({"presses": 0}, "action 1: `presses` must be a whole number, at least 1 (at most 100 presses per key action)"),
+        ({"presses": True}, "action 1: `presses` must be a number"),
+    ],
+)
+def test_key_presses_that_cannot_be_read_are_refused(item, message):
+    with pytest.raises(ActionError) as e:
+        one(action="key", text="Down", **item)
+    assert str(e.value) == message
+
+
+def test_key_presses_above_the_limit_are_reduced_like_repeat():
+    action = one(action="key", text="Down", presses=150)
+    assert action.repeat == MAX_REPEAT and "limited from 150" in action.brief()
+
+
+def test_presses_repeat_a_key_sequence_too():
+    assert keys([{"action": "key", "text": "Tab Return", "presses": 2}]) == [
+        ("key", "tab", 1), ("key", "enter", 1), ("key", "tab", 1), ("key", "enter", 1)
+    ]
+
+
+# ---- parser leftovers: a click while the left button is held ---------------------------------
+@pytest.mark.parametrize(
+    "between",
+    [
+        {"action": "left_click", "coordinate": [30, 30]},
+        {"action": "left_click"},
+        {"action": "double_click", "coordinate": [30, 30]},
+        {"action": "right_click", "coordinate": [30, 30]},
+        {"action": "middle_click"},
+        {"action": "left_click_drag", "start_coordinate": [1, 1], "coordinate": [30, 30]},
+    ],
+)
+def test_a_click_while_the_left_button_is_held_runs_nothing(between):
+    message = refused([{"action": "mouse_move", "coordinate": [10, 10]}, {"action": "left_mouse_down"},
+                       {"action": "mouse_move", "coordinate": [20, 20]}, between, {"action": "left_mouse_up"}])
+    assert message == (
+        f"action 4: {parse_action(between, 4).kind} presses a mouse button while the left button is held down "
+        "(left_mouse_down in action 2); send left_mouse_up before it, and use mouse_move to move while the button is held"
+    )
+
+
+def test_keys_scrolls_and_waits_while_the_left_button_is_held_are_accepted():
+    drag = [{"action": "mouse_move", "coordinate": [10, 10]}, {"action": "left_mouse_down"},
+            {"action": "scroll", "scroll_direction": "down"}, {"action": "key", "text": "ctrl"},
+            {"action": "wait", "duration": 0.2}, {"action": "mouse_move", "coordinate": [50, 50]},
+            {"action": "left_mouse_up"}, {"action": "left_click", "coordinate": [60, 60]}]
+    assert [a.kind for a in parse_actions(drag)] == [a["action"] for a in drag]

@@ -14,14 +14,19 @@ Its list of names applies only to ``{"actions": [{"action": ...}]}``: a lone act
 sent as ``type`` or ``name``, and actions sent as JSON text reach this module unchecked.
 
 Keys outside the vocabulary are ignored, unless ignoring them would change what the action
-does: a position under another name, and a click's ``button`` or click count.
+does: a position under another name, a click's ``button`` or click count, and pyautogui's
+``clicks`` on a scroll and ``presses`` on a key.
+
+A ``key`` text may hold several keys separated by spaces ("Tab Tab", "ctrl+a ctrl+c"), as
+in the standard computer-use tool; ``parse_actions`` turns them into one key action per key,
+and the limit on actions per call counts those.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..desktop.keys import MODIFIERS, KeyCombo, KeyParseError, normalize_key, parse_combo
@@ -138,6 +143,13 @@ class Action:
     #: what the model asked for when that was above the limit; the duration, scroll amount
     #: or repeat count above is then the limit
     limited_from: float | None = None
+    #: a key text with several keys, as (text, combination) per key: parse_action returns it
+    #: with ``combo`` None, and parse_actions replaces it with one key action per key
+    keys: tuple[tuple[str, KeyCombo], ...] = ()
+    #: for one of those key actions: where it came from, e.g. '1/2 of "Tab Return"'
+    part_of: str | None = None
+    #: the kind of the action that follows in the same call (set by parse_actions)
+    next_kind: str | None = None
 
     def brief(self) -> str:
         """Compact echo of the action for the result text sent back to the model."""
@@ -148,10 +160,14 @@ class Action:
             parts.append(_pt(self.coordinate))
         if self.kind == "scroll":
             parts.append(f"{self.direction} {self.amount}")
+        elif self.kind == "key" and self.keys:
+            parts.append(" ".join(combo.canonical() for _, combo in self.keys) + (f" x{self.repeat}" if self.repeat > 1 else ""))
         elif self.kind in ("key", "hold_key") and self.combo is not None:
             parts.append(self.combo.canonical() + (f" x{self.repeat}" if self.repeat > 1 else ""))
             if self.kind == "hold_key":
                 parts.append(f"{self.duration:g}s")
+            if self.part_of:
+                parts.append(f"({self.part_of})")
         elif self.kind in ("type", "write_clipboard") and self.text is not None:
             shown = self.text if len(self.text) <= 30 else self.text[:29] + "…"
             parts.append(json.dumps(shown, ensure_ascii=False))
@@ -409,6 +425,101 @@ def _left_button_only(item: dict, index: int, kind: str) -> None:
     raise ActionError(f"action {index}: {kind} works only with the left button, not {raw!r}")
 
 
+def _whole_count(item: dict, name: str, index: int, wrong: str) -> float | None:
+    """A count given under pyautogui's name (`clicks`, `presses`): None when not given."""
+    if item.get(name) is None:
+        return None
+    number = _finite(item[name])
+    if number is None:
+        raise ActionError(f"action {index}: `{name}` must be a number")
+    if number != int(number) or number < 1:
+        raise ActionError(f"action {index}: {wrong}")
+    return number
+
+
+def _scroll_clicks(item: dict, index: int, direction: str, amount: float | None, amount_name: str | None) -> float | None:
+    """pyautogui's `clicks` on a scroll is the number of wheel clicks; a negative number
+    scrolls down (or left), so it must agree with `scroll_direction`."""
+    raw = item.get("clicks")
+    if raw is None:
+        return amount
+    number = _finite(raw)
+    if number is not None and number < 0:
+        if direction in ("up", "right"):
+            raise ActionError(
+                f"action {index}: `clicks` is negative, which scrolls down or left, but `scroll_direction` is "
+                f"{direction}; send `scroll_amount` as a positive number of wheel clicks"
+            )
+        item = {"clicks": -number}
+    clicks = _whole_count(
+        item, "clicks", index, f"`clicks` must be a whole number of wheel clicks, at least 1 (at most {MAX_SCROLL} per scroll)"
+    )
+    if amount is not None and amount != clicks:
+        raise ActionError(
+            f"action {index}: `{amount_name}` and `clicks` give different numbers of wheel clicks "
+            f"({amount:g} and {clicks:g}); send one, as `scroll_amount`"
+        )
+    return clicks
+
+
+_KEY_NAMES_HINT = "Use names like Return, Tab, Escape, ctrl+s, alt+F4"
+
+
+def _key_words(text: str) -> list[str]:
+    """The text split at spaces, with "+" joining what it stands between ("ctrl + a")."""
+    words: list[str] = []
+    joins_next = False
+    for word in text.split():
+        if words and (joins_next or word.startswith("+")):
+            words[-1] += word
+        else:
+            words.append(word)
+        last = words[-1]
+        joins_next = last.endswith("+") and not last.endswith("++") and last != "+"
+    return words
+
+
+def _parse_keys(text: str, index: int, kind: str) -> list[tuple[str, KeyCombo]]:
+    """One key or combination, or several separated by spaces ("Tab Tab", "ctrl+a ctrl+c").
+
+    A name of two or three words ("Page Down", "caps lock") is one key: the longest run of
+    words that names a key is taken first.
+    """
+    try:
+        return [(text.strip(), parse_combo(text))]
+    except KeyParseError as e:
+        error = e
+    words = _key_words(text)
+    if len(words) == 1:
+        try:
+            return [(words[0], parse_combo(words[0]))]
+        except KeyParseError as e:
+            error = e
+    if len(words) < 2:
+        raise ActionError(f"action {index}: {error}. {_KEY_NAMES_HINT}.")
+    keys: list[tuple[str, KeyCombo]] = []
+    at = 0
+    while at < len(words):
+        for size in (3, 2, 1):
+            if at + size > len(words):
+                continue
+            try:
+                combo = parse_combo("_".join(words[at:at + size]))
+            except KeyParseError as e:
+                if size > 1:
+                    continue
+                if kind != "key":
+                    raise ActionError(f"action {index}: {error}. {_KEY_NAMES_HINT}.") from None
+                raise ActionError(
+                    f"action {index}: {e} (in {' '.join(text.split())!r}). {_KEY_NAMES_HINT}; "
+                    "several keys pressed one after another are separated by spaces."
+                ) from None
+            keys.append((" ".join(words[at:at + size]), combo))
+            at += size
+            break
+    return keys
+
+
 def parse_action(item: Any, index: int) -> Action:
     if isinstance(item, str):
         try:
@@ -469,16 +580,18 @@ def parse_action(item: Any, index: int) -> Action:
         direction = item.get("scroll_direction") or item.get("direction")
         if not isinstance(direction, str) or direction.strip().lower() not in _DIRECTIONS:
             raise ActionError(f"action {index}: `scroll_direction` must be up, down, left or right")
-        amount = _number(item, ("scroll_amount", "amount"), 3, index)
-        assert amount is not None
-        if amount != int(amount) or amount < 1:
+        direction = direction.strip().lower()
+        amount_name = next((name for name in ("scroll_amount", "amount") if _given(item, name)), None)
+        amount = _number(item, ("scroll_amount", "amount"), None, index)
+        if amount is not None and (amount != int(amount) or amount < 1):
             raise ActionError(
                 f"action {index}: `scroll_amount` must be a whole number of wheel clicks, at least 1 "
                 f"(at most {MAX_SCROLL} per scroll)"
             )
-        amount, limited_from = _limited(amount, MAX_SCROLL)
+        amount = _scroll_clicks(item, index, direction, amount, amount_name)
+        amount, limited_from = _limited(3 if amount is None else amount, MAX_SCROLL)
         return Action(
-            kind, coordinate=_position(item, index, kind), direction=direction.strip().lower(), amount=int(amount),
+            kind, coordinate=_position(item, index, kind), direction=direction, amount=int(amount),
             modifiers=_modifiers(item.get("text"), index), limited_from=limited_from,
         )
 
@@ -492,18 +605,27 @@ def parse_action(item: Any, index: int) -> Action:
     if kind in ("key", "hold_key"):
         text = _text(item, index, kind)
         assert text is not None
-        try:
-            combo = parse_combo(text)
-        except KeyParseError as e:
-            raise ActionError(f"action {index}: {e}. Use names like Return, Tab, Escape, ctrl+s, alt+F4.") from None
+        keys = _parse_keys(text, index, kind)
+        if kind == "hold_key" and len(keys) > 1:
+            raise ActionError(
+                f"action {index}: hold_key holds one key or one combination (keys held together are joined with \"+\", "
+                f"e.g. \"ctrl+shift\"), not several keys one after another ({' '.join(text.split())!r})"
+            )
+        combo = keys[0][1]
         if kind == "key":
-            repeat = _number(item, ("repeat",), 1, index)
-            assert repeat is not None
-            if repeat != int(repeat) or repeat < 1:
+            repeat = _number(item, ("repeat",), None, index)
+            wrong_repeat = f"must be a whole number, at least 1 (at most {MAX_REPEAT} presses per key action)"
+            if repeat is not None and (repeat != int(repeat) or repeat < 1):
+                raise ActionError(f"action {index}: `repeat` {wrong_repeat}")
+            presses = _whole_count(item, "presses", index, f"`presses` {wrong_repeat}")  # pyautogui's name
+            if presses is not None and repeat is not None and presses != repeat:
                 raise ActionError(
-                    f"action {index}: `repeat` must be a whole number, at least 1 (at most {MAX_REPEAT} presses per key action)"
+                    f"action {index}: `repeat` and `presses` give different numbers of presses "
+                    f"({repeat:g} and {presses:g}); send one, as `repeat`"
                 )
-            repeat, limited_from = _limited(repeat, MAX_REPEAT)
+            repeat, limited_from = _limited(presses or repeat or 1, MAX_REPEAT)
+            if len(keys) > 1:
+                return Action(kind, text=text, keys=tuple(keys), repeat=int(repeat), limited_from=limited_from)
             return Action(kind, text=text, combo=combo, repeat=int(repeat), limited_from=limited_from)
         duration = _number(item, ("duration",), None, index)
         if duration is None:
@@ -549,6 +671,12 @@ def _check_button_pairs(actions: list[Action]) -> None:
     """
     pressed_at: int | None = None
     for index, action in enumerate(actions, start=1):
+        if pressed_at is not None and (action.kind in CLICKS or action.kind == "left_click_drag"):
+            raise ActionError(
+                f"action {index}: {action.kind} presses a mouse button while the left button is held down "
+                f"(left_mouse_down in action {pressed_at}); send left_mouse_up before it, "
+                "and use mouse_move to move while the button is held"
+            )
         if action.kind == "left_mouse_down":
             if pressed_at is not None:
                 raise ActionError(
@@ -588,4 +716,36 @@ def parse_actions(raw: Any) -> list[Action]:
         raise ActionError(f"too many actions in one call ({len(raw)}); send at most {MAX_ACTIONS}")
     actions = [parse_action(item, i) for i, item in enumerate(raw, start=1)]
     _check_button_pairs(actions)
-    return actions
+    actions = _split_key_sequences(actions)
+    return [
+        replace(action, next_kind=actions[n + 1].kind) if n + 1 < len(actions) else action
+        for n, action in enumerate(actions)
+    ]
+
+
+def _split_key_sequences(actions: list[Action]) -> list[Action]:
+    """One key action per key of a key text with several keys, pressed in order; `repeat`
+    repeats the whole sequence. The limit on actions per call counts those key actions."""
+    total = sum(len(a.keys) * a.repeat if a.keys else 1 for a in actions)
+    if total > MAX_ACTIONS:
+        sequences = [str(n) for n, a in enumerate(actions, start=1) if a.keys]
+        where = (
+            f"the key sequence in action {sequences[0]}" if len(sequences) == 1
+            else f"the key sequences in actions {', '.join(sequences[:-1])} and {sequences[-1]}"
+        )
+        raise ActionError(
+            f"too many actions in one call ({total} after {where} became one key action per key); "
+            f"send at most {MAX_ACTIONS}. To press one key several times, use `repeat`."
+        )
+    out: list[Action] = []
+    for action in actions:
+        if not action.keys:
+            out.append(action)
+            continue
+        count = len(action.keys) * action.repeat
+        origin = json.dumps(" ".join((action.text or "").split()), ensure_ascii=False)
+        times = f" x{action.repeat}" if action.repeat > 1 else ""
+        for n in range(count):
+            text, combo = action.keys[n % len(action.keys)]
+            out.append(Action("key", text=text, combo=combo, part_of=f"{n + 1}/{count} of {origin}{times}"))
+    return out

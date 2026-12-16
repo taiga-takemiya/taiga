@@ -988,8 +988,9 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         finally:
             self._fitting = False
         limit = self._line_limit
+        scrolls = lines > limit and not self.document().isEmpty()  # the hint in an empty field never scrolls
         self.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded if lines > limit else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if scrolls else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         height = math.ceil(min(lines, limit) * self._line_height()) + 2 * self.MARGIN
         if height != self.maximumHeight():
@@ -1276,11 +1277,18 @@ def _tag(text: str, tone: str = "") -> QLabel:
 
 
 def _press_focused_button(card: QWidget, event: QKeyEvent) -> bool:
-    """Enter on a button of the card that has the keyboard focus presses it (Space already does)."""
+    """Enter on a button of the card that has the keyboard focus presses it (Space already does).
+
+    The focus is the window's own (the key came to this window); a button that takes no
+    focus (the answers of a confirmation until ``focus_answer``) is never pressed this way.
+    """
     if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
         return False
     focused = card.window().focusWidget()
-    if isinstance(focused, QPushButton) and focused.hasFocus() and focused.isEnabled() and card.isAncestorOf(focused):
+    if (
+        isinstance(focused, QPushButton) and focused.isEnabled() and card.isAncestorOf(focused)
+        and focused.focusPolicy() != Qt.FocusPolicy.NoFocus
+    ):
         focused.click()
         return True
     return False

@@ -7,7 +7,7 @@ import sys
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QHelpEvent, QInputMethodEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QColor, QEnterEvent, QFocusEvent, QHelpEvent, QInputMethodEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
 from hayate import strings as S_CORE
@@ -21,7 +21,7 @@ from hayate.ui.coords import ScreenBox
 from hayate.ui.feed import FeedModel
 from hayate.ui.panel import Panel
 from hayate.ui.widgets import (
-    ConfirmCard, ErrorCard, NoticeBanner, OptionButton, QuestionCard, SignInCard, TextBlock, WelcomeCard, plain_tip,
+    ConfirmCard, ErrorCard, NoticeBanner, QuestionCard, SignInCard, TextBlock, WelcomeCard, plain_tip,
 )
 
 FULL_HD = ScreenBox(0, 0, 1920, 1080, 1.0, (0, 0, 1920, 1040), True)
@@ -968,11 +968,11 @@ def test_the_empty_field_names_the_users_hot_keys(make, monkeypatch):
     voice = FakeVoice("ready")
     panel, _actions, store = make(voice=voice)
     idle(panel)
-    hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space・押している間 音声入力 Ctrl+Alt+V"
+    hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n押している間 音声入力 Ctrl+Alt+V"  # one hot key per line
     assert panel._edit.placeholderText() == hint
     settle()
     hint_lines = panel._edit._placeholder_lines()
-    assert hint_lines >= 2 and panel._edit.height() == editor_height(panel, hint_lines)  # all of the hint is seen
+    assert hint_lines >= 3 and panel._edit.height() == editor_height(panel, hint_lines)  # all of the hint is seen
 
     store.update(hotkey_summon="ctrl+shift+h", voice_enabled=False)
     panel.refresh_settings()
@@ -982,6 +982,37 @@ def test_the_empty_field_names_the_users_hot_keys(make, monkeypatch):
     assert panel._edit.height() == editor_height(panel, 1)  # typed text: as many lines as it has
     start(panel)
     assert panel._edit.placeholderText() == S.PLACEHOLDER_BUSY  # while Claude works: what the field does now
+
+
+def test_only_hot_keys_that_work_are_named(make, monkeypatch):
+    monkeypatch.setattr(Panel, "hotkeys_shown", True)
+    panel, _actions, _store = make(voice=FakeVoice("ready"))
+    panel.hotkey_in_use = lambda field: field == "hotkey_talk"  # the summon key is taken by another program
+    idle(panel)
+    assert panel._edit.placeholderText() == f"{S.PLACEHOLDER}\n押している間 音声入力 Ctrl+Alt+V"
+    panel.hotkey_in_use = lambda field: False
+    panel.refresh_settings()
+    assert panel._edit.placeholderText() == S.PLACEHOLDER
+
+
+def test_on_a_narrow_panel_the_hint_in_the_empty_field_gives_way_before_the_answer(make, screens, monkeypatch):
+    monkeypatch.setattr(Panel, "hotkeys_shown", True)
+    box = ScreenBox(0, 0, 683, 384, 2.0, (0, 0, 683, 336), True)  # 1366x768 at 200 %: a panel of 273 x 208
+    screens(box)
+    panel, _actions, _store = make(voice=FakeVoice("ready"))
+    idle(panel)
+    start(panel)
+    answer = "\n".join(f"{index + 1}. 領収書を登録しました。" for index in range(20))
+    panel.handle_event(AssistantText(1, answer))
+    finish(panel, summary=answer)
+    settle()
+    assert (panel.width(), panel.height()) == Panel.size_limits(box) and nothing_squeezed(panel)
+    assert panel._feed.isVisibleTo(panel)  # the answer is there ...
+    row = [w for w in panel._feed.widgets if isinstance(w, feed._TextRow)][-1]
+    top = row.mapTo(panel._feed.viewport(), QPoint(0, 0)).y()
+    assert 0 <= top < panel._feed.viewport().height()  # ... from its first line
+    assert panel._edit.height() < editor_height(panel, panel._edit._placeholder_lines())  # the hint gave way
+    assert not panel._edit.verticalScrollBar().isVisible()  # (a hint is not something to scroll)
 
 
 def test_the_hot_keys_are_not_named_where_there_are_none(make):
@@ -2086,16 +2117,24 @@ def focus_owner(monkeypatch):
     return given
 
 
-def test_summon_lets_the_keyboard_answer_a_waiting_question_and_then_gives_it_back(make, qtbot, focus_owner):
+def pretend_activation(panel: Panel, monkeypatch) -> list[bool]:
+    """The window system activates the panel when asked (a test cannot count on that on every desktop)."""
+    activated: list[bool] = []
+    monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
+    monkeypatch.setattr(panel, "isActiveWindow", lambda: bool(activated))
+    return activated
+
+
+def test_summon_lets_the_keyboard_answer_a_waiting_question_and_then_gives_it_back(make, qtbot, focus_owner, monkeypatch):
     panel, actions, _store = make()
     idle(panel)
     start(panel)
     question(panel)
+    activated = pretend_activation(panel, monkeypatch)
     card = panel._card
     first, second = card.option_buttons
     panel.summon()  # Ctrl+Alt+Space while the question waits
-    settle()
-    assert panel.isActiveWindow() and panel.focusWidget() is first  # the keyboard starts on the first answer
+    assert activated == [True] and panel.focusWidget() is first  # the keyboard starts on the first answer
     qtbot.keyClick(first, Qt.Key.Key_Tab)
     assert panel.focusWidget() is second
     qtbot.keyClick(second, Qt.Key.Key_Return)
@@ -2105,20 +2144,24 @@ def test_summon_lets_the_keyboard_answer_a_waiting_question_and_then_gives_it_ba
     panel.handle_event(PhaseChanged(Phase.ACTING))
     assert no_activate(panel)  # and no focus is taken while Claude works on
     panel.summon()
-    assert focus_owner == [4242] and no_activate(panel)  # nothing waits: summon only shows the panel
+    assert focus_owner == [4242] and no_activate(panel) and activated == [True]  # nothing waits: only shown
 
 
 @pytest.mark.parametrize("keys, approved", [((Qt.Key.Key_Tab, Qt.Key.Key_Space), True), ((Qt.Key.Key_Return,), False)])
-def test_summon_lets_the_keyboard_answer_a_waiting_confirmation_starting_on_no(make, qtbot, focus_owner, keys, approved):
+def test_summon_lets_the_keyboard_answer_a_waiting_confirmation_starting_on_no(
+    make, qtbot, focus_owner, monkeypatch, keys, approved,
+):
     panel, actions, _store = make()
     idle(panel)
     start(panel)
     confirm(panel)
+    activated = pretend_activation(panel, monkeypatch)
     card = panel._card
     assert no_activate(panel) and card.approve.focusPolicy() == Qt.FocusPolicy.NoFocus  # until summoned
+    qtbot.keyClick(card, Qt.Key.Key_Return)  # (a key that reaches the card before that answers nothing)
+    assert actions.calls == []
     panel.summon()
-    settle()
-    assert not no_activate(panel) and panel.isActiveWindow()
+    assert not no_activate(panel) and activated == [True]
     assert panel.focusWidget() is card.deny  # the safe choice first
     for key in keys:
         qtbot.keyClick(panel.focusWidget(), key)
@@ -2126,13 +2169,13 @@ def test_summon_lets_the_keyboard_answer_a_waiting_confirmation_starting_on_no(m
     assert focus_owner == [4242] and no_activate(panel)
 
 
-def test_a_card_that_goes_unanswered_also_gives_the_keyboard_back(make, focus_owner):
+def test_a_card_that_goes_unanswered_also_gives_the_keyboard_back(make, focus_owner, monkeypatch):
     panel, actions, _store = make()
     idle(panel)
     start(panel)
     question(panel)
+    pretend_activation(panel, monkeypatch)
     panel.summon()
-    settle()
     assert not no_activate(panel)
     panel.handle_event(RequestClosed(9))  # e.g. the request was stopped from the tray
     panel.handle_event(PhaseChanged(Phase.THINKING))
@@ -2548,9 +2591,14 @@ def _safety_card(panel: Panel, kind: str) -> None:
 
 
 def _reachable(panel: Panel, widget: QWidget) -> bool:
-    """The widget can be seen whole in the card area, scrolled to it if need be."""
+    """The widget can be seen whole in the card area, scrolled to it if need be (as the user would)."""
     area = panel._card_area
-    area.ensureWidgetVisible(widget, 0, 0)
+    bar, room = area.verticalScrollBar(), area.viewport().height()
+    top = widget.mapTo(area.widget(), QPoint(0, 0)).y()
+    if top + widget.height() > bar.value() + room:
+        bar.setValue(top + widget.height() - room)
+    if top < bar.value():
+        bar.setValue(top)
     top_left = widget.mapTo(area.viewport(), QPoint(0, 0))
     inside_area = area.viewport().rect().contains(QRect(top_left, widget.size()))
     return widget.isVisibleTo(panel) and inside_area and whole(panel, area)
@@ -2599,7 +2647,7 @@ def test_the_question_keeps_its_lines_while_the_notice_and_the_request_field_giv
 
     regular = lines()
     assert regular[0] >= 3 and regular[1] >= 2 and regular[2] == 4
-    question_gave_way = False
+    seen = set()
     for limit in range(panel.height(), 100, -3):
         room(limit)
         panel._relayout()
@@ -2607,12 +2655,12 @@ def test_the_question_keeps_its_lines_while_the_notice_and_the_request_field_giv
         if not nothing_squeezed(panel):
             break
         asked, told, typed = lines()
-        if told < regular[1] or typed < regular[2]:
-            assert asked == regular[0], (limit, lines())  # the question is the last text to give way
-        if asked < regular[0]:
-            question_gave_way = True
+        if asked < regular[0]:  # the question is the last text to give way ...
             assert told == 1 and typed == 1, (limit, lines())
-    assert question_gave_way
+            seen.add("question")
+        elif told < regular[1] or typed < regular[2]:  # ... after the notice and the request field
+            seen.add("others")
+    assert seen == {"others", "question"}
 
 
 def test_window_height_is_exactly_what_its_content_needs(make):
@@ -3671,3 +3719,150 @@ def test_icons_are_painted_for_every_name_and_scale(qapp):
     app_icon = icons.app_icon()
     assert not app_icon.isNull()
     assert {16, 32, 48, 256} <= {size.width() for size in app_icon.availableSizes()}
+
+
+# ======================================================================= settings window
+class _SettingsHost:
+    """What the settings window asks of the app (see ``SettingsHost``)."""
+
+    def __init__(self, store: SettingsStore) -> None:
+        self.store = store
+        self.hotkey_requests: list[tuple[str, str]] = []
+        self.voice: FakeVoice | None = None
+
+    def apply_settings(self, **changes) -> None:
+        self.store.update(**changes)
+
+    def set_hotkey(self, field: str, combo: str) -> bool:
+        self.hotkey_requests.append((field, combo))
+        self.store.update(**{field: combo})
+        return True
+
+    def hotkeys_supported(self) -> bool:
+        return True
+
+    def border_available(self) -> bool:
+        return True
+
+    def open_login(self) -> None: ...
+
+    def recheck_login(self) -> None: ...
+
+    def current_voice(self):
+        return self.voice
+
+    def run_selftest(self) -> None: ...
+
+    def open_log(self) -> None: ...
+
+
+class _DeviceVoice(FakeVoice):
+    def devices(self) -> list[tuple[str, str]]:
+        return []
+
+
+@pytest.fixture
+def settings_window(qtbot, tmp_path, monkeypatch):
+    """Factory for the settings window, with the voice packages and the model installed."""
+    from hayate.ui import settings_dialog
+
+    monkeypatch.setattr(settings_dialog, "missing_voice_packages", lambda: [])
+    monkeypatch.setattr(settings_dialog, "_model_installed", lambda: True)
+    store = SettingsStore(tmp_path / "settings.json")
+    host = _SettingsHost(store)
+
+    def build():
+        window = settings_dialog.SettingsDialog(store, host)
+        qtbot.addWidget(window)
+        return window
+
+    return build, host, store
+
+
+def focus_change(widget: QWidget, gets_focus: bool) -> None:
+    """The keyboard moves into or out of the widget (as when the user clicks or tabs)."""
+    kind = QEvent.Type.FocusIn if gets_focus else QEvent.Type.FocusOut
+    QApplication.sendEvent(widget, QFocusEvent(kind, Qt.FocusReason.MouseFocusReason))
+
+
+def test_a_hot_key_is_set_by_pressing_it(settings_window, qtbot):
+    from hayate.ui import shell_strings as T
+
+    build, host, store = settings_window
+    host.voice = _DeviceVoice("ready")  # with voice input on, the talk key is in use too
+    window = build()
+    edit, note = window.hotkey_edits["hotkey_summon"], window.hotkey_notes["hotkey_summon"]
+    focus_change(edit, True)
+    assert edit.text() == "" and edit.placeholderText() == "キーを押してください"
+    # The key in use reaches the app, not the field: the field says so.
+    assert note.text() == "いまのキー（Ctrl+Alt+Space）は使用中のため、ここでは押せません。変えるときは新しいキーを押してください。"
+    qtbot.keyClick(edit, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+    assert host.hotkey_requests == [("hotkey_summon", "ctrl+alt+k")]
+    assert edit.text() == "Ctrl+Alt+K" and note.text() == T.HOTKEY_OK and store.get().hotkey_summon == "ctrl+alt+k"
+    qtbot.keyClick(edit, Qt.Key.Key_A)  # a key alone is typing (the fallback), not a hot key
+    assert host.hotkey_requests == [("hotkey_summon", "ctrl+alt+k")] and edit.text() == "Ctrl+Alt+Ka"
+
+    talk, talk_note = window.hotkey_edits["hotkey_talk"], window.hotkey_notes["hotkey_talk"]
+    focus_change(edit, False)
+    focus_change(talk, True)
+    assert talk_note.text() == "いまのキー（Ctrl+Alt+V）は使用中のため、ここでは押せません。変えるときは新しいキーを押してください。"
+    qtbot.keyClicks(talk, "ctrl+shift+t")  # typing the name, then Enter
+    qtbot.keyClick(talk, Qt.Key.Key_Return)
+    assert host.hotkey_requests[-1] == ("hotkey_talk", "ctrl+shift+t") and talk.text() == "Ctrl+Shift+T"
+
+
+def test_leaving_the_hot_key_field_without_a_key_keeps_the_key(settings_window, qtbot):
+    from hayate.ui import shell_strings as T
+
+    build, host, store = settings_window
+    window = build()  # no voice input: the talk key is not registered
+    talk, note = window.hotkey_edits["hotkey_talk"], window.hotkey_notes["hotkey_talk"]
+    focus_change(talk, True)
+    assert talk.text() == "" and note.text() == S.HOTKEY_CAPTURE_NOTE  # it can be pressed: say how
+    focus_change(talk, False)
+    assert talk.text() == "Ctrl+Alt+V" and note.text() == T.HOTKEY_TALK_NOTE  # unchanged
+    assert host.hotkey_requests == []
+
+
+def test_a_host_that_knows_which_hot_keys_it_holds_is_asked(settings_window):
+    build, host, store = settings_window
+    host.hotkey_registered = lambda field: field == "hotkey_talk"
+    window = build()
+    window._capture_started("hotkey_summon")
+    assert window.hotkey_notes["hotkey_summon"].text() == S.HOTKEY_CAPTURE_NOTE
+    window._capture_started("hotkey_talk")
+    assert "Ctrl+Alt+V" in window.hotkey_notes["hotkey_talk"].text()
+
+
+def test_the_settings_name_the_model_like_the_panel(settings_window):
+    build, _host, _store = settings_window
+    window = build()
+    window.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
+    window.handle_event(PhaseChanged(Phase.IDLE))
+    assert window.account_details.text() == "モデル: Sonnet・Claude Code 2.1.350"
+    window.handle_event(SessionReady("claude-opus-5-5", True, "", "Claude Max"))
+    assert window.account_details.text() == "モデル: Opus"
+
+
+def test_the_voice_tab_says_plainly_when_installed_voice_input_cannot_be_loaded(settings_window):
+    from hayate.ui import shell_strings as T
+
+    build, host, store = settings_window
+    window = build()  # installed and switched on, but the app has no voice input: it would not load
+    assert window.voice_enabled.isChecked()
+    assert not window.voice_problem.isHidden() and window.voice_problem.text() == S.VOICE_CANNOT_LOAD
+    assert window.voice_state.text() == S.VOICE_NOT_LOADED  # not "オフ" next to a ticked box
+    assert window.voice_problem.property("tone") == "warn"
+
+    host.voice_problem = lambda: "音声入力の部品を読み込めませんでした。"  # the app's own words, if it has them
+    window.refresh_voice()
+    assert window.voice_problem.text() == "音声入力の部品を読み込めませんでした。"
+
+    store.update(voice_enabled=False)  # switched off: nothing to explain
+    window.refresh_voice()
+    assert window.voice_problem.isHidden() and window.voice_state.text() == T.VOICE_OFF_NOTE
+
+    store.update(voice_enabled=True)
+    host.voice = _DeviceVoice("ready")  # it loads
+    window.refresh_voice()
+    assert window.voice_problem.isHidden() and window.voice_state.text() != S.VOICE_NOT_LOADED

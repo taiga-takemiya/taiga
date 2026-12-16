@@ -225,7 +225,8 @@ def test_wait_idle_returns_when_pointer_rests(setup):
     assert guard.wait_idle(0.08, 2.0) is True
     waited = time.monotonic() - started
     stop.set()
-    t.join()
+    t.join(5)
+    assert not t.is_alive()
     assert 0.05 < waited < 1.0
     assert not guard.stopped  # not armed, so wiggling is not a takeover
 
@@ -249,7 +250,8 @@ def test_wait_idle_times_out_when_the_user_keeps_moving(setup):
         assert guard.wait_idle(0.1, 0.25) is False
     finally:
         stop.set()
-        t.join()
+        t.join(5)
+    assert not t.is_alive()
 
 
 def test_wait_idle_is_immediate_when_nothing_moved(setup):
@@ -258,3 +260,124 @@ def test_wait_idle_is_immediate_when_nothing_moved(setup):
     started = time.monotonic()
     assert guard.wait_idle(0.02, 1.0) is True
     assert time.monotonic() - started < 0.2
+
+
+# ---- the user holds the talk key: the agent's input waits
+
+
+class Checker:
+    """Calls ``guard.check()`` on a thread of its own, as the desktop worker does before each input."""
+
+    def __init__(self, guard):
+        self.passed = threading.Event()
+        self.raised = None
+        self.thread = threading.Thread(target=self._run, args=(guard,), daemon=True)
+        self.thread.start()
+
+    def _run(self, guard):
+        try:
+            guard.check()
+            self.passed.set()
+        except RunStopped as stop:
+            self.raised = stop.reason
+
+    def finished(self, timeout=2.0):
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+
+def test_the_agent_waits_while_the_user_holds_the_talk_key(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.hold_for_user()
+    assert guard.user_hold
+    waiting = Checker(guard)
+    time.sleep(0.1)
+    assert not waiting.passed.is_set() and waiting.thread.is_alive()  # no input while the key is held
+    released = time.monotonic()
+    guard.release_user_hold()
+    assert waiting.finished() and waiting.passed.is_set()
+    assert time.monotonic() - released < 0.5  # and it goes on at once when it comes up
+    assert not guard.user_hold and not guard.stopped and reasons == []
+    guard.check()  # no hold, nothing waits
+
+
+@pytest.mark.parametrize("ending", ["cancel", "end_task", "stand_by"])
+def test_a_stop_or_the_end_of_the_request_ends_the_wait(setup, ending):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.hold_for_user()
+    waiting = Checker(guard)
+    time.sleep(0.05)
+    getattr(guard, ending)()
+    assert waiting.finished(1.0) and waiting.raised == "stopped" and not waiting.passed.is_set()
+
+
+def test_escape_still_stops_the_request_during_the_hold(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    time.sleep(0.08)  # past the grace period that follows begin_task
+    guard.hold_for_user()
+    waiting = Checker(guard)
+    fb.user_holds_escape()
+    assert waiting.finished() and waiting.raised == "escape"
+    assert reasons == ["escape"]
+
+
+def test_the_hold_belongs_to_the_key_not_to_a_request(setup):
+    fb, guard, reasons = setup
+    guard.hold_for_user()  # down before the request starts (a request spoken just now, say)
+    guard.begin_task()
+    waiting = Checker(guard)
+    time.sleep(0.05)
+    assert waiting.thread.is_alive()
+    guard.release_user_hold()
+    assert waiting.finished() and waiting.passed.is_set()
+
+
+def test_a_hold_whose_release_was_missed_ends_by_itself(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.hold_for_user(longest=0.15)
+    started = time.monotonic()
+    guard.check()
+    assert 0.1 <= time.monotonic() - started < 1.0
+    assert not guard.user_hold
+
+
+def test_a_press_under_way_is_not_lengthened_by_the_hold(setup):
+    # guard.sleep() runs inside a press (between button down and up): it must end on time,
+    # so nothing stays pressed while the user talks; the next input waits instead.
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.hold_for_user()
+    started = time.monotonic()
+    guard.sleep(0.01)
+    assert time.monotonic() - started < 0.5
+    guard.release_user_hold()
+
+
+def test_a_click_waits_for_the_talk_key_to_come_up():
+    from hayate.agent.executor import ActionExecutor, Timing
+    from hayate.agent.observe import ScreenObserver
+    from hayate.events import EventLog
+    from hayate.safety.policy import Policy
+
+    fb = FakeBackend(1000, 800)
+    policy = Policy([])
+    guard = RunGuard(fb, interval=0.005, escape_grace=0.05)
+    ex = ActionExecutor(fb, ScreenObserver(fb, policy, quality="max", own_pid=4242), policy, guard, EventLog(), timing=Timing.instant())
+    guard.begin_task()
+    ex.begin_task(1)
+    ex.look()
+    guard.hold_for_user()
+    results = []
+    worker = threading.Thread(target=lambda: results.append(ex.run([{"action": "left_click", "coordinate": [300, 200]}])), daemon=True)
+    worker.start()
+    time.sleep(0.15)
+    assert fb.clicks() == [] and fb.held_buttons == []  # no Ctrl+Alt+click while the talk key is down
+    guard.release_user_hold()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert fb.clicks() == [(300, 200, "left")]
+    assert results[0].stopped is None and not results[0].failed

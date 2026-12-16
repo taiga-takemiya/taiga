@@ -11,11 +11,15 @@ translucent windows, the item type and access key of a control, a focused contro
 order, the controls an access key can press, a clipboard that is marked private or owned by
 another window (with a sequence number, and an application that copies or not when the agent
 presses a copy key), things the human does (activating a window, copying), and a window that
-appears, moves or closes right before or right after a capture.
+appears, moves or closes right before or right after a capture. As on a real desktop, a press
+activates the window under the pointer, and a text the agent writes back onto the clipboard is
+as private as it was when it was replaced (what the Windows backend does).
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -83,7 +87,8 @@ class FakeBackend(DesktopBackend):
         self.focused: ElementInfo | None = None
         #: When not empty, Tab (a key press or "\t" in typed text) moves ``focused`` along this list.
         self.focus_order: list[ElementInfo] = []
-        #: What ``clipboard_is_private`` reports for the current content; writing the clipboard clears it.
+        #: What ``clipboard_is_private`` reports for the current content; the agent's text is not
+        #: private (a text written back is as private as it was, see ``set_clipboard_text``).
         self.clipboard_private = False
         #: The window that put the current clipboard content there (None: the agent or unknown).
         self.clipboard_owner: WindowInfo | None = None
@@ -98,6 +103,12 @@ class FakeBackend(DesktopBackend):
         #: What ``double_click_limits`` reports.
         self.double_click: tuple[float, int, int] = (0.5, 4, 4)
         self.list_calls = 0  # list_windows() + all_windows() calls, for tests that count them
+        self._no_activate: set[int] = set()  # added with activate=False: a press does not activate them
+        self._owners: dict[int, int] = {}  # owned window -> its owner, which it stays in front of
+        #: (private, owner) of the texts set_clipboard_text replaced while they were private or had
+        #: an owner, by a keyed hash of the text (as the Windows backend keeps them)
+        self._replaced: dict[bytes, tuple[bool, WindowInfo | None]] = {}
+        self._digest_key = os.urandom(16)
 
     # ------------------------------------------------------------- test API
     def draw(self) -> ImageDraw.ImageDraw:
@@ -135,6 +146,10 @@ class FakeBackend(DesktopBackend):
             self._windows = [win] + rest
             if owned or owner is not None:
                 self._owned.add(handle)
+            if not activate:
+                self._no_activate.add(handle)
+            if owner is not None:
+                self._owners[handle] = owner.handle
             if color is not None:
                 self._colors[handle] = color
                 if not minimized:
@@ -145,6 +160,8 @@ class FakeBackend(DesktopBackend):
         with self._lock:
             self._windows = [w for w in self._windows if w.handle != handle]
             self._owned.discard(handle)
+            self._no_activate.discard(handle)
+            self._owners.pop(handle, None)
             self._colors.pop(handle, None)
             if self._windows and not any(w.foreground for w in self._windows):
                 self._windows[0] = replace(self._windows[0], foreground=True)
@@ -169,6 +186,14 @@ class FakeBackend(DesktopBackend):
             self._windows[index] = win
             if not minimized and handle in self._colors:
                 self.fill(win.rect, self._colors[handle])
+            return win
+
+    def set_title(self, handle: int, title: str) -> WindowInfo:
+        """Give a window another title (a browser that shows another page in the same window)."""
+        with self._lock:
+            index = self._index(handle)
+            win = replace(self._windows[index], title=title)
+            self._windows[index] = win
             return win
 
     def user_activates_window(self, handle: int) -> None:
@@ -295,6 +320,22 @@ class FakeBackend(DesktopBackend):
             x, y = self._cursor
             self.events.append(("down", button, x, y))
             self.held_buttons.append(button)
+            self._activate_at(x, y)
+
+    def _activate_at(self, x: int, y: int) -> None:
+        """A press activates the front-most window under the pointer (owned windows included),
+        unless it was added with ``activate=False`` (a notification, an overlay). It comes to the
+        front with the windows it owns, which stay in front of it."""
+        for w in self._windows:
+            if w.minimized or not w.rect.contains(x, y):
+                continue
+            if w.handle in self._no_activate or w.foreground:
+                return
+            owned = [replace(o, foreground=False) for o in self._windows if self._owners.get(o.handle) == w.handle]
+            moved = {o.handle for o in owned} | {w.handle}
+            rest = [replace(o, foreground=False) for o in self._windows if o.handle not in moved]
+            self._windows = owned + [replace(w, foreground=True)] + rest
+            return
 
     def mouse_up(self, button: MouseButton = "left") -> None:
         with self._lock:
@@ -349,12 +390,24 @@ class FakeBackend(DesktopBackend):
             return self._clipboard
 
     def set_clipboard_text(self, text: str) -> None:
+        """The agent's text: not private, no owner. A text that this call replaced earlier while it
+        was private or had an owner comes back exactly as it was then, as on Windows: that is how
+        the executor puts the user's text back after a paste."""
         with self._lock:
+            if self._clipboard is not None:
+                replaced = self._digest(self._clipboard)
+                self._replaced.pop(replaced, None)  # a later copy of the same text decides
+                if self.clipboard_private or self.clipboard_owner is not None:
+                    self._replaced[replaced] = (self.clipboard_private, self.clipboard_owner)
+                    while len(self._replaced) > 32:
+                        del self._replaced[next(iter(self._replaced))]
             self._clipboard = text
-            self.clipboard_private = False  # the agent's own text now
-            self.clipboard_owner = None
+            self.clipboard_private, self.clipboard_owner = self._replaced.get(self._digest(text), (False, None))
             self.clipboard_changes += 1
             self.events.append(("clipboard", text))
+
+    def _digest(self, text: str) -> bytes:
+        return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), key=self._digest_key, digest_size=16).digest()
 
     def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
         with self._lock:

@@ -172,6 +172,23 @@ def test_the_self_test_never_touches_the_desktop(store, backend, no_cli):
     assert backend.closed  # and the backend was closed again
 
 
+def test_the_report_in_the_app_shows_no_command_line_flags(store, backend, no_cli, monkeypatch):
+    """UX-10: 設定 → 情報 → 動作チェック is not a command line; say in words how the mouse check is done."""
+    checks = run_selftest(store=store, in_app=True)
+    report = format_report(checks)
+    assert "--" not in report and "コマンド" not in report and "uv " not in report
+    skipped = by_name(checks)[T.CHECK_INPUT]
+    assert (skipped.status, skipped.detail) == ("skip", T.DETAIL_INPUT_SKIPPED_APP)
+    assert "メモ帳" in skipped.detail
+    # From the command line the flag is still named: there the user can add it.
+    assert "--input-test" in by_name(run_selftest(store=store))[T.CHECK_INPUT].detail
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(selftest, "_CHECKS", (("ショートカットキー", selftest._check_hotkeys),))
+    (check,) = run_selftest(store=store, hotkeys_active={"hotkey_summon": False, "hotkey_talk": True}, in_app=True)
+    assert check.status == "fail" and check.hint and "コマンド" not in check.hint
+
+
 def test_input_test_moves_the_pointer_and_puts_it_back(store, backend, no_cli):
     start = backend.cursor_pos()
     checks = by_name(run_selftest(store=store, input_test=True))
@@ -278,8 +295,85 @@ def test_missing_voice_packages_are_a_warning_not_a_failure(store, backend, no_c
     checks = by_name(run_selftest(store=store))
     packages = checks[T.CHECK_VOICE_PACKAGES]
     assert packages.status == "warn" and "no_such_package_for_hayate" in packages.detail
-    assert "uv sync --extra voice" in packages.hint
+    # UX-9: in plain words, not a command; the installer refuses to run while Hayate runs.
+    assert "install.bat" in packages.hint and "終了" in packages.hint
+    assert "uv " not in packages.hint and "コマンド" not in packages.hint
     assert checks[T.CHECK_VOICE_MODEL].status == "skip" and checks[T.CHECK_MICROPHONE].status == "skip"
+
+
+def _site_package(folder, name: str, code: str, monkeypatch) -> None:
+    """A package that ``find_spec`` sees, in this process and in a child process."""
+    (folder / name).mkdir(parents=True)
+    (folder / name / "__init__.py").write_text(code, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(folder))
+    monkeypatch.setenv("PYTHONPATH", str(folder))
+
+
+@pytest.fixture
+def broken_voice_package(tmp_path, monkeypatch):
+    """Installed but not loadable on this PC, like sherpa-onnx with a missing DLL."""
+    name = "hayate_broken_voice_part"
+    _site_package(tmp_path / "site", name, (
+        "raise ImportError('DLL load failed while importing _part: 指定されたモジュールが見つかりません。'"
+        " ' (C:\\\\Users\\\\taro\\\\hayate\\\\.venv\\\\_part.pyd)', name='_part')\n"
+    ), monkeypatch)
+    monkeypatch.setattr(selftest, "VOICE_PACKAGES", ("json", name))
+    return name
+
+
+def test_voice_packages_that_are_installed_but_do_not_load_are_reported(store, backend, no_cli, broken_voice_package):
+    """SVRV-M1: not 'インストール済み' when the import fails; the reason is shown, without the user's paths."""
+    checks = by_name(run_selftest(store=store))
+    packages = checks[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "fail"  # voice input is switched on (the default), and it cannot work
+    assert broken_voice_package in packages.detail and "ImportError" in packages.detail
+    assert "DLL load failed while importing _part" in packages.detail
+    assert "taro" not in packages.detail and "C:" not in packages.detail
+    assert packages.hint == T.HINT_VOICE_PACKAGES_BROKEN
+    for name in (T.CHECK_VOICE_MODEL, T.CHECK_MICROPHONE):
+        assert (checks[name].status, checks[name].detail) == ("skip", T.DETAIL_VOICE_BROKEN)
+    assert broken_voice_package not in sys.modules  # tried in a child process, never in this one
+
+    # The running app checks it the same way (a child process cannot start this process's sound system).
+    packages = by_name(run_selftest(store=store, start_audio=False, in_app=True))[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "fail" and broken_voice_package in packages.detail
+
+    store.update(voice_enabled=False)  # not used anyway: a note, not something to fix
+    packages = by_name(run_selftest(store=store))[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "warn" and packages.hint == T.HINT_VOICE_PACKAGES_BROKEN
+
+
+def test_a_voice_package_that_hangs_while_loading_does_not_hold_back_the_report(store, backend, no_cli, tmp_path, monkeypatch):
+    name = "hayate_slow_voice_part"
+    _site_package(tmp_path / "site", name, "import time\ntime.sleep(60)\n", monkeypatch)
+    monkeypatch.setattr(selftest, "VOICE_PACKAGES", ("json", name))
+    monkeypatch.setattr(selftest, "VOICE_IMPORT_TIMEOUT", 1.0)
+    started = time.monotonic()
+    checks = by_name(run_selftest(store=store))
+    assert time.monotonic() - started < 15.0
+    packages = checks[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "warn" and packages.detail == T.DETAIL_VOICE_IMPORT_HUNG.format(name=name, seconds=1)
+    assert packages.hint == T.HINT_VOICE_IMPORT_HUNG  # a stalled driver: restart, not reinstall
+    for check in (T.CHECK_VOICE_MODEL, T.CHECK_MICROPHONE):  # not tried in this process either
+        assert (checks[check].status, checks[check].detail) == ("skip", T.DETAIL_AFTER_HANG)
+    assert T.CHECK_INPUT in checks
+
+
+def test_a_voice_package_that_crashes_the_process_while_loading_is_named(store, backend, no_cli, tmp_path, monkeypatch):
+    """A native library that takes the process down (an access violation, say) cannot take the self-test with it."""
+    name = "hayate_crashing_voice_part"
+    _site_package(tmp_path / "site", name, "import os\nos._exit(57)\n", monkeypatch)
+    monkeypatch.setattr(selftest, "VOICE_PACKAGES", ("json", name))
+    packages = by_name(run_selftest(store=store))[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "fail" and name in packages.detail
+    assert T.DETAIL_VOICE_IMPORT_CRASHED.format(code=57) in packages.detail
+
+
+def test_voice_packages_the_app_has_loaded_are_not_tried_again(store, backend, no_cli, fake_voice_parts, monkeypatch):
+    tried = []
+    monkeypatch.setattr(selftest, "_unloadable", lambda names: tried.append(names) or [])
+    checks = by_name(run_selftest(store=store))  # "json" is loaded in this process already
+    assert checks[T.CHECK_VOICE_PACKAGES].status == "ok" and tried == []
 
 
 def test_voice_model_and_microphone_are_checked_without_recording(store, backend, no_cli, monkeypatch):

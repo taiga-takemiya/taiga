@@ -2,28 +2,35 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from hayate.agent.executor import NOT_EXECUTED, ActionExecutor, DesktopWorker, Timing
+from hayate import strings as S
+from hayate.agent.executor import NOT_EXECUTED, NOT_EXECUTED_LOOK, ActionExecutor, DesktopWorker, Timing
 from hayate.agent.observe import ScreenObserver
-from hayate.desktop.base import Rect
+from hayate.desktop.base import ElementInfo, Rect
 from hayate.desktop.fake import FakeBackend
+from hayate.desktop.keys import parse_combo
 from hayate.events import EventLog, PointerFeedback, StepFinished, StepStarted
 from hayate.safety.guard import RunGuard
-from hayate.safety.policy import Policy
+from hayate.safety.policy import FOR_MODEL_INPUT_TOO_LONG, FOR_MODEL_PROTECTED, PREVIEW_LIMIT, Policy
 
 
 class Asker:
-    """Stands in for the user answering confirmation prompts."""
+    """Stands in for the user answering confirmation prompts. ``hook(title, detail, source)``
+    runs while the question is open (the screen may change meanwhile)."""
 
-    def __init__(self, answer=True):
+    def __init__(self, answer=True, hook=None):
         self.answer = answer
+        self.hook = hook
         self.calls = []
 
     def __call__(self, title, detail, source):
         self.calls.append((title, detail, source))
+        if self.hook is not None:
+            self.hook(title, detail, source)
         return self.answer
 
 
@@ -443,16 +450,21 @@ def test_open_without_a_new_window_stops_the_batch_for_a_look():
     fb, ex, log, asker, guard = make()
     result = ex.run([{"action": "open", "text": "something"}, {"action": "type", "text": "blind"}])
     assert fb.opened == ["something"] and fb.typed == []
-    assert "no new window has appeared yet" in result.lines[0] and result.lines[1].endswith(NOT_EXECUTED)
+    # nothing failed: the rest waits for a look at the new screenshot (C9's wording)
+    assert "no new window has appeared yet" in result.lines[0] and result.lines[1].endswith(NOT_EXECUTED_LOOK)
     assert not result.failed
 
 
-def test_open_failure_and_program_confirmation():
+def test_open_failure_and_program_confirmation(tmp_path):
     fb, ex, log, asker, guard = make(answer=False)
     assert "FAILED" in ex.run([{"action": "open", "text": "missing-app"}]).lines[0]
-    result = ex.run([{"action": "open", "text": "C:\\Users\\me\\Downloads\\setup.exe"}])
-    assert "declined" in result.lines[0] and "C:\\Users\\me\\Downloads\\setup.exe" not in fb.opened
-    assert asker.calls[-1][2] == "policy"
+    # A program that exists asks (a path where nothing exists is allowed since part 1's V3-02: nothing
+    # can run there, and the backend refuses it).
+    setup = tmp_path / "setup.exe"
+    setup.write_bytes(b"MZ")
+    result = ex.run([{"action": "open", "text": str(setup)}])
+    assert "declined" in result.lines[0] and fb.opened == ["missing-app"]
+    assert len(asker.calls) == 1 and asker.calls[0][2] == "policy" and asker.calls[0][0] == S.CONFIRM_OPEN_PROGRAM
 
 
 def test_focus_window_by_title_and_failure():

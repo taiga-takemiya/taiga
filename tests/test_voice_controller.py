@@ -898,26 +898,36 @@ def test_create_voice(qtbot, tmp_path, monkeypatch):
     voice.shutdown()
 
     monkeypatch.setitem(sys.modules, "sherpa_onnx", None)  # as if it were not installed
-    assert create_voice(store) is None
-    monkeypatch.undo()
-
-    class Broken:
-        def __getattr__(self, name):
-            raise AssertionError("not reached")
-
-    real_import = __import__
-
-    def no_portaudio(name, *args, **kwargs):
-        if name == "sounddevice":
-            raise OSError("PortAudio library not found")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.__import__", no_portaudio)
-    assert create_voice(store) is None
+    assert create_voice(store) is None  # installed without voice: nothing to tell
     monkeypatch.undo()
 
     store.update(voice_enabled=False)
     assert create_voice(store) is None
+
+
+@pytest.mark.parametrize("package, error", [
+    ("sounddevice", OSError("PortAudio library not found")),
+    ("sherpa_onnx", ImportError("DLL load failed while importing _sherpa_onnx: 指定されたモジュールが見つかりません。")),
+])
+def test_an_installed_package_that_does_not_load_is_not_taken_for_a_missing_one(qtbot, tmp_path, monkeypatch, package, error):
+    """SVRV-M1: installed, but it does not load on this PC (a missing DLL): the app has to say so."""
+    from hayate.voice import VoiceUnavailable
+
+    store = SettingsStore(tmp_path / "settings.json")
+    real_import = __import__
+
+    def failing(name, *args, **kwargs):
+        if name == package:
+            raise error
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", failing)
+    with pytest.raises(VoiceUnavailable) as caught:
+        create_voice(store)
+    monkeypatch.undo()
+    assert isinstance(caught.value, ImportError)  # callers that only know ImportError still get "no voice input"
+    assert (caught.value.package, caught.value.reason) == (package, type(error).__name__)
+    assert "指定された" not in str(caught.value)  # the type only: an error's text can hold the user's paths
 
 
 def test_importing_the_controller_does_not_load_the_voice_packages():

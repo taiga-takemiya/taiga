@@ -232,7 +232,7 @@ _BROWSER_APPS = frozenset({
 })  # fmt: skip
 #: Services named in a browser's window title (folded; "LINE" only in capitals, so that "online" is none).
 _CHAT_TITLES = re.compile(
-    r"(?<![a-z0-9])(?:slack|microsoft teams|teams|discord|chatwork|whatsapp|messenger|google chat|telegram)(?![a-z0-9])"
+    r"(?<![a-z0-9])(?:slack|teams|discord|chatwork|whatsapp|messenger|google chat|telegram)(?![a-z0-9])"
 )
 _LINE_TITLE = re.compile(r"(?<![A-Za-z0-9])LINE(?![A-Za-z0-9])")
 _MAIL_TITLES = re.compile(r"(?<![a-z0-9])(?:gmail|outlook|yahoo!? ?mail)(?![a-z0-9])|yahoo!?\s*メール")
@@ -397,13 +397,21 @@ def _bad_characters(text: str) -> bool:
     return any(ch in _BIDI_CONTROLS or ch in "\u2028\u2029" or unicodedata.category(ch) == "Cc" for ch in text)
 
 
-def _clean_path(text: str) -> str:
-    """A target the way the shell reads it: quotes around it and inside it removed, trailing
-    dots and spaces stripped (Windows drops them from a file name)."""
+def _unquote(text: str) -> str:
+    """A target the way the shell reads it: quotes around it and inside it removed."""
     t = text.strip()
     while len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'":
         t = t[1:-1].strip()
-    return _TRAILING.sub("", t.replace('"', ""))
+    return t.replace('"', "")
+
+
+def _clean_path(text: str) -> str:
+    """``_unquote`` with the trailing dots and spaces stripped (Windows drops them from a file name)."""
+    return _TRAILING.sub("", _unquote(text))
+
+
+def _has_drive(path: str) -> bool:
+    return len(path) >= 2 and path[1] == ":" and path[0].isascii() and path[0].isalpha()
 
 
 def _fold_path(path: str) -> str:
@@ -434,8 +442,7 @@ def _program_before_space(path: str) -> bool:
 
 def _has_stream(path: str) -> bool:
     """A colon anywhere but after a drive letter: an alternate data stream or a device."""
-    drive = len(path) >= 2 and path[1] == ":" and path[0].isascii() and path[0].isalpha()
-    return ":" in (path[2:] if drive else path)
+    return ":" in (path[2:] if _has_drive(path) else path)
 
 
 def _two_separators(path: str) -> bool:
@@ -515,9 +522,8 @@ def _access_key(element: ElementInfo) -> str:
 
 def _is_open_entry(element: ElementInfo) -> bool:
     """A menu entry that opens the item its menu belongs to: 開く(O), "Open", "&Open", "Open..."
-    (``_OPEN_ENTRIES``), not 「プログラムから開く」 or "Open with…"."""
-    if element.role.casefold() not in _PASTE_ROLES:  # the roles a menu entry or a button has
-        return False
+    (``_OPEN_ENTRIES``), not 「プログラムから開く」 or "Open with…". Whatever its role: under the
+    pointer the text inside an entry may stand for it (menus drawn with XAML)."""
     name = _ACCESS_KEY_IN_NAME.sub("", _fold(element.name)).replace("&", "")
     return "".join(name.split()).rstrip(".…") in _OPEN_ENTRIES
 
@@ -600,8 +606,9 @@ def _message_app(window: WindowInfo | None) -> str | None:
 
 
 def _is_message_box(element: ElementInfo | None) -> bool:
-    """An editable text control that is not a password field and not a search or address box."""
-    if element is None or element.is_password or element.role.casefold() not in _TEXT_ROLES:
+    """An editable text control that is not a search or address box (a password field never gets
+    here: the password rules come first)."""
+    if element is None or element.role.casefold() not in _TEXT_ROLES:
         return False
     name = _fold(element.name)
     compact = "".join(name.split())
@@ -624,6 +631,18 @@ _ENTER = KeyCombo((), "enter")
 def _is_text_key(combo: KeyCombo) -> bool:
     """A key that types a character (Shift at most)."""
     return set(combo.modifiers) <= {"shift"} and (is_printable_key(combo.key) or combo.key == "space")
+
+
+def _typed_character(combo: KeyCombo) -> str:
+    """The character a key types into a text box; "" for other keys and for Shift with a digit
+    or sign (the character depends on the keyboard layout)."""
+    if not _is_text_key(combo):
+        return ""
+    if combo.key == "space":
+        return " "
+    if not combo.modifiers:
+        return combo.key
+    return combo.key.upper() if combo.key.isalpha() else ""
 
 
 def _runs_line(combo: KeyCombo, *, commands: bool) -> bool:
@@ -828,15 +847,24 @@ def _render_input(
                 elif typed and password:
                     out.masked = True
                     put("●")
+                elif _imitates_notation(ch):
+                    out.marks = True
+                    put("\ufffd")
                 else:
                     put(ch)
 
     for step in steps:
         if isinstance(step, str):
+            out.menu_paste = out.menu_paste or (menu and bool(step))
             put_text(step, typed=True)
             continue
         combo = step
-        if is_paste_combo(combo):
+        out.menu_paste = out.menu_paste or (menu and _chooses_entry(combo))
+        menu = menu or _opens_menu(combo)
+        if selection_paste and combo.key == "insert" and set(combo.modifiers) == {"shift"}:
+            out.pasted = out.selection = True
+            put(S.SELECTION_PLACEHOLDER)
+        elif is_paste_combo(combo):
             out.pasted = True
             if clipboard is None:
                 out.clipboard_unknown = True
@@ -845,7 +873,11 @@ def _render_input(
                 put_text(clipboard, typed=False)
         elif _runs_line(combo, commands=commands):
             out.runs = True
-            put("⏎\n" if combo.key == "enter" and not combo.modifiers else f"[{combo.display()}]⏎\n")
+            if combo.key == "enter" and not combo.modifiers:
+                put("⏎\n")
+            else:
+                out.keys = True
+                put(f"【{combo.display()}】⏎\n")
         elif _is_text_key(combo):
             out.entered += 1
             if password:
@@ -916,10 +948,28 @@ class Policy:
         control that has the focus there (None if unknown), ``clipboard`` its text if known
         (shown when the key pastes), ``controls`` what an access key can press there
         (``backend.access_key_controls()``, passed when ``is_access_key_press``) and
-        ``paste_into`` where a "Paste" chosen with this key would paste (see ``check_click``).
+        ``paste_into`` the target of the menu now being used (see ``check_click``).
+
+        While a menu is open (the focus is on a menu entry, or ``paste_into`` is passed and the
+        focus is not in a text field), Enter, Space and a letter choose one of its entries: they
+        get the test of a click on that entry, before the terminal rules, so that 「貼り付け」 chosen
+        with keys gets the question of Ctrl+V and 「開く」 on a program the question of a double
+        click. When the entry cannot be told (no ``controls``, or no access key reported for a
+        Paste or Open entry) it is asked about as if it were that entry. Keys that open or walk a
+        menu need no question by themselves.
 
         In a terminal, a command box or a password field this is ``check_keyboard`` for the one
-        key; the executor asks once for a whole run of keys with ``check_keyboard`` instead."""
+        key; the executor asks once for a whole run of keys with ``check_keyboard`` instead.
+        In the message box of a chat or mail app the keys that send the message ask
+        「メッセージを送信します」 with what is in the box."""
+        return self._check_key(combo, window, element, clipboard=clipboard, controls=controls, paste_into=paste_into)
+
+    def _check_key(
+        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, *, clipboard: str | None,
+        controls: Sequence[ElementInfo] = (), paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+        typed: str = "",
+    ) -> Verdict:
+        """``check_key``; ``typed``: what ``check_keyboard`` typed into ``element`` before this key."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
@@ -929,12 +979,20 @@ class Policy:
         mods = set(combo.modifiers)
         if combo.key == "delete" and "shift" in mods and "ctrl" not in mods:
             return Verdict("confirm", S.CONFIRM_PERMANENT_DELETE, S.CONFIRM_PERMANENT_DELETE_DETAIL)
+        if _in_menu(element, paste_into):
+            verdict = self._menu_key_verdict(combo, window, element, controls, clipboard=clipboard, paste_into=paste_into)
+            if verdict is not None:
+                return verdict
         if (element is not None and element.is_password) or takes_commands(window, element):
             verdict = self._input_verdict([combo], window, element, clipboard)
             if not verdict.allowed:
                 return verdict
-        elif combo.key in ("enter", "space"):
-            return self.check_activate(element, window, key=combo.key, clipboard=clipboard, paste_into=paste_into)
+        else:
+            send = self._send_verdict(combo, window, element, typed)
+            if send is not None:
+                return send
+            if combo.key in ("enter", "space"):
+                return self.check_activate(element, window, key=combo.key, clipboard=clipboard, paste_into=paste_into)
         if controls and is_access_key_press(combo, element):
             return self._access_key_verdict(combo, window, controls, clipboard=clipboard, paste_into=paste_into)
         return ALLOW
@@ -951,7 +1009,12 @@ class Policy:
         Meant for a terminal, a command box or a password field (S4: one question per batch and
         window). The question shows everything the run puts in, in full: typed and pasted text,
         ⏎ where a line runs (Enter, Ctrl+M, Ctrl+J, Ctrl+O, a typed line break), other keys in
-        brackets ([Ctrl+U], [↑×2]); in a password field typed characters are shown as ●. A run of
+        【 】 (【Ctrl+U】, 【↑×2】), spaces at the start or end of a line as 【Space】; typed or
+        pasted marks that look like this notation (【, ⏎ ...) are shown as U+FFFD, so typed text
+        can never pass for a key; in a password field typed characters are shown as ●. In an X11
+        terminal Shift+Insert pastes the selection, shown as ［選択中の文字列］. When the run opens a
+        menu (Alt+Space, Shift+F10, the menu key, Alt, F10) or starts in one, a later key may
+        choose 「貼り付け」 there: the question then also shows what that would paste. A run of
         navigation keys alone is allowed. More than ``PREVIEW_LIMIT`` characters are refused
         (``FOR_MODEL_INPUT_TOO_LONG``) instead of being cut. Win+L and Ctrl+Alt+Delete are
         refused anywhere in the run. Elsewhere the first non-allow verdict of ``check_type`` and
@@ -967,13 +1030,16 @@ class Policy:
                 return special
         if (element is not None and element.is_password) or takes_commands(window, element):
             return self._input_verdict(steps, window, element, clipboard)
+        typed = ""  # what the steps typed so far (a message box sends it with what was in it)
         for step in steps:
             if isinstance(step, str):
-                verdict = self.check_type(step, window, element)
+                verdict = self._check_type(step, window, element, before=typed)
+                typed += step
                 if verdict.allowed and ("\n" in step or "\r" in step):
-                    verdict = self.check_key(_ENTER, window, element, clipboard=clipboard)
+                    verdict = self._check_key(_ENTER, window, element, clipboard=clipboard)
             else:
-                verdict = self.check_key(step, window, element, clipboard=clipboard)
+                verdict = self._check_key(step, window, element, clipboard=clipboard, typed=typed)
+                typed += _typed_character(step)
             if not verdict.allowed:
                 return verdict
         return ALLOW
@@ -983,7 +1049,8 @@ class Policy:
         clipboard: str | None = None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
     ) -> Verdict:
         """Enter or Space on the focused control: the same test as a click on it. Enter on a
-        program item in Explorer or on the desktop starts it, like a double click."""
+        program item in Explorer or on the desktop starts it, like a double click. ``paste_into``:
+        the target of the menu the control belongs to (see ``check_click``)."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
@@ -993,12 +1060,20 @@ class Policy:
 
     def check_type(self, text: str, window: WindowInfo | None, element: ElementInfo | None = None) -> Verdict:
         """Typing ``text`` (a final line break is Enter). In a terminal, a command box or a
-        password field it is asked about with everything shown (``check_keyboard``)."""
+        password field it is asked about with everything shown (``check_keyboard``). In the
+        message box of a chat app a line break sends the message (「メッセージを送信します」)."""
+        return self._check_type(text, window, element)
+
+    def _check_type(self, text: str, window: WindowInfo | None, element: ElementInfo | None, *, before: str = "") -> Verdict:
+        """``check_type``; ``before``: what ``check_keyboard`` typed into ``element`` before ``text``."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
         if (element is not None and element.is_password) or takes_commands(window, element):
             return self._input_verdict([text], window, element, None)
+        if ("\n" in text or "\r" in text) and _message_app(window) == "chat" and _is_message_box(element):
+            sent = (before + text).replace("\r\n", "\n").replace("\r", "\n")
+            return self._message_verdict(window, element, sent[: sent.rindex("\n")].rstrip("\n"))  # up to the last line break
         return ALLOW
 
     # -- pointer --------------------------------------------------------------
@@ -1010,10 +1085,13 @@ class Policy:
         the pointer (not necessarily the focused one). A middle click counts as a left click; a
         right or middle click in a terminal pastes (``clipboard`` is shown if known).
 
-        ``paste_into``: (window, focused control) that had the keyboard focus when the menu now
-        being used was opened (right click, Shift+F10, the menu key, Alt+Space). Choosing
-        "Paste" in it pastes there, so that is asked about like Ctrl+V when it is a terminal, a
-        command box or a password field. Without it, the window under the pointer is assumed."""
+        ``paste_into``: the target of the menu now being used, (window, control): the control that
+        was right-clicked, or that had the keyboard focus when the menu was opened with Shift+F10,
+        the menu key or Alt+Space, and its window. It serves two rules. Choosing "Paste" in the
+        menu pastes there, so that is asked about like Ctrl+V when it is a terminal, a command box
+        or a password field. Choosing 「開く」 / "Open" in the menu of a program item in a file view
+        starts the program, so that is asked about like a double click on it. Without it, the
+        window under the pointer is assumed for Paste, and Open asks nothing."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
@@ -1029,12 +1107,20 @@ class Policy:
     ) -> Verdict:
         """The `open` action: an application name, a file or folder, a URL or another URI.
 
-        ``is_dir`` and ``exists`` answer for a path as the backend will open it; by default the
-        local file system is asked (``~`` expanded), for at most a couple of seconds. They are
-        needed because Windows completes a path written without an extension that does not
-        exist ("C:\\Users\\me\\Downloads\\setup") with .exe, .bat, .lnk and the like and runs
-        what it finds: such a path is allowed only when it is an existing folder with no program
-        of the same name next to it."""
+        A path (a drive or a separator) is first resolved the way Windows resolves it before it
+        opens it (GetFullPathNameW: "/" is "\\", "." and ".." are resolved, trailing dots and
+        spaces of the last name and a separator after a file name are dropped, so
+        'C:\\x\\setup\\.' is C:\\x\\setup), then looked at with ``is_dir`` and ``exists``. Those
+        answer for a path as the backend will open it; by default the local file system is asked
+        (``~`` expanded), for at most a couple of seconds. They are needed because Windows
+        completes a path with .exe, .bat, .lnk and the like when nothing of that name exists, and
+        runs what it finds. One rule set for every path: no answer in time → asked; a program of
+        the same name next to it (the path or the part before a space, completed) → asked,
+        naming that program, whether or not a folder exists; an existing folder → allowed; an
+        existing file → by its extension (a program asks, a document is allowed, anything else
+        asks); nothing there at all → allowed (nothing can run, and the backend refuses it). A
+        document is allowed without a look at the disk. On other systems a path is also looked at
+        as that system reads it ("/" the only separator)."""
         t = target.strip()
         if not t:
             return Verdict("block", S.BLOCK_OPEN_EMPTY, for_model=_FOR_MODEL_EMPTY)
@@ -1042,10 +1128,11 @@ class Policy:
             return Verdict("block", S.BLOCK_OPEN_CHARACTERS, for_model=_FOR_MODEL_CHARACTERS)
         if self.matches_blocked(t):
             return Verdict("block", S.BLOCK_WINDOW.format(window=_flat(t)), for_model=FOR_MODEL_PROTECTED)
-        path = _clean_path(t)
+        unquoted = _unquote(t)
+        path = _TRAILING.sub("", unquoted)
         if not path:
             return Verdict("block", S.BLOCK_OPEN_EMPTY, for_model=_FOR_MODEL_EMPTY)
-        return self._open_verdict(path, t, is_dir or _local_is_dir, exists or _local_exists)
+        return self._open_verdict(path, unquoted, t, is_dir or _local_is_dir, exists or _local_exists)
 
     # -- clipboard ------------------------------------------------------------
     def check_read_clipboard(self, text: str | None, *, private: bool = False, from_agent: bool = False) -> Verdict:
@@ -1078,6 +1165,8 @@ class Policy:
             return ALLOW
         if role in _LONG_TEXT_ROLES and len(flat) > _LONG_TEXT:
             return ALLOW  # paragraphs and long links are content, not commands
+        if role in _LINK_ROLES and len(flat) >= _HEADLINE and _is_headline(element.name):
+            return ALLOW  # a headline (「日銀、追加利上げを確定」) is content too
         if risky_word_in(element.name) is None:
             return ALLOW
         return Verdict("confirm", S.CONFIRM_RISKY_CLICK.format(name=_flat(flat, middle=True)), S.CONFIRM_RISKY_CLICK_DETAIL)
@@ -1086,7 +1175,9 @@ class Policy:
         self, element: ElementInfo | None, window: WindowInfo | None, *, clicks: int = 1, enter: bool = False,
         clipboard: str | None = None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
     ) -> Verdict:
-        """Pressing ``element`` in ``window`` (a click, Enter or Space, an access key)."""
+        """Pressing ``element`` in ``window`` (a click, Enter or Space, an access key).
+        ``paste_into``: the target of the menu ``element`` belongs to (see ``check_click``), for
+        its Paste and Open entries."""
         if element is None:
             return ALLOW
         if _is_paste_item(element):
@@ -1096,11 +1187,93 @@ class Policy:
                 return blocked
             if (target is not None and target.is_password) or takes_commands(target_window, target):
                 return self._input_verdict([_PASTE], target_window, target, clipboard)
+        if paste_into is not None and paste_into[1] is not None and _is_open_entry(element):
+            target_window, target = paste_into
+            item = _program_item(target) if _is_file_view(target_window) else None
+            if item is not None:  # 開く in the menu of a program starts it, like a double click
+                blocked = self.check_window(target_window)
+                return blocked if not blocked.allowed else self._program_verdict(target, item)
         if (clicks >= 2 or enter) and _is_file_view(window):
             item = _program_item(element)
             if item is not None:
                 return self._program_verdict(element, item)
         return self._control_verdict(element)
+
+    def _menu_key_verdict(
+        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, controls: Sequence[ElementInfo], *,
+        clipboard: str | None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
+    ) -> Verdict | None:
+        """A key while a menu is open: Enter, Space and a letter choose an entry (the test of a
+        click on it, ``paste_into or (window, None)`` being the menu's target); None for the
+        keys that choose nothing (and for an entry that cannot be told and would do nothing
+        special): the ordinary rules decide those."""
+        target = paste_into or (window, None)
+        if combo.key in ("enter", "space") and _chooses_entry(combo):
+            if element is not None and element.role.casefold() == "menuitem":
+                return self.check_activate(element, window, key=combo.key, clipboard=clipboard, paste_into=target)
+            return self._unknown_entry_verdict(target, clipboard)
+        if not _is_menu_letter(combo):
+            return None
+        entries = [c for c in controls if c.enabled and c.role.casefold() == "menuitem"]
+        if not entries:
+            return self._unknown_entry_verdict(target, clipboard)
+        letter = combo.key.casefold()
+        chosen = [entry for entry in entries if _access_key(entry) == letter]
+        for entry in chosen:
+            verdict = self._press_verdict(entry, window, clipboard=clipboard, paste_into=target)
+            if not verdict.allowed:
+                return verdict
+        if not chosen and any(not _access_key(e) and (_is_paste_item(e) or _is_open_entry(e)) for e in entries):
+            return self._unknown_entry_verdict(target, clipboard) or ALLOW  # that entry may be the one
+        return ALLOW
+
+    def _unknown_entry_verdict(
+        self, target: tuple[WindowInfo | None, ElementInfo | None], clipboard: str | None,
+    ) -> Verdict | None:
+        """A key that chooses an entry of an open menu without knowing which: asked about as
+        「貼り付け」 when the menu's target takes commands or is a password field, as 「開く」 when it
+        is a program in a file view; else None."""
+        target_window, item = target
+        blocked = self.check_window(target_window)
+        if not blocked.allowed:
+            return blocked
+        if (item is not None and item.is_password) or takes_commands(target_window, item):
+            paste = self._input_verdict([_PASTE], target_window, item, clipboard)
+            return replace(paste, detail=paste.detail + "\n" + S.MENU_KEY_PASTE_NOTE) if paste.kind == "confirm" else paste
+        program = _program_item(item) if item is not None and _is_file_view(target_window) else None
+        if program is not None:
+            opening = self._program_verdict(item, program)
+            return replace(opening, detail=opening.detail + "\n" + S.MENU_KEY_OPEN_NOTE)
+        return None
+
+    def _send_verdict(
+        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, typed: str,
+    ) -> Verdict | None:
+        """A key that sends the message in the message box of a chat app (Enter, Ctrl+Enter) or a
+        mail app (Ctrl+Enter, Alt+S, also with Shift: an access key ignores it); None for other
+        keys and boxes."""
+        app = _message_app(window)
+        if app is None or not _is_message_box(element):
+            return None
+        mods = set(combo.modifiers)
+        if combo.key == "enter":
+            sends = mods <= {"ctrl"} if app == "chat" else mods == {"ctrl"}
+        else:
+            sends = app == "mail" and combo.key == "s" and mods in ({"alt"}, {"alt", "shift"})
+        return self._message_verdict(window, element, typed) if sends else None
+
+    def _message_verdict(self, window: WindowInfo | None, element: ElementInfo | None, typed: str) -> Verdict:
+        """「メッセージを送信します」 with what is sent: the box's text (if it could be read) and
+        ``typed``, what is typed into it before it is sent."""
+        name = _window_name(window)
+        value = element.value if element is not None else None
+        known = value if value is not None and value.strip() else ""
+        if not known and not typed:
+            return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, S.CONFIRM_SEND_MESSAGE_UNREAD.format(window=name))
+        detail = S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=name, text=_preview(known + typed))
+        if value is None:  # something was typed (else the question above), the box could not be read
+            detail += "\n" + S.SEND_MESSAGE_MORE_NOTE
+        return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, detail)
 
     def _access_key_verdict(
         self, combo: KeyCombo, window: WindowInfo | None, controls: Sequence[ElementInfo], *,
@@ -1128,7 +1301,11 @@ class Policy:
         """The question for input into a terminal, a command box or a password field."""
         password = element is not None and element.is_password
         commands = not password
-        run = _render_input(steps, password=password, commands=commands, clipboard=clipboard)
+        selection = _is_x11(window) and (is_terminal(window) or _is_integrated_terminal(window, element))
+        in_menu = element is not None and element.role.casefold() in _MENU_ROLES
+        run = _render_input(
+            steps, password=password, commands=commands, clipboard=clipboard, selection_paste=selection, in_menu=in_menu
+        )
         if not run.asks:
             return ALLOW  # navigation keys only
         lines: list[str] = []
@@ -1137,6 +1314,15 @@ class Policy:
             value = _visible(" ".join((element.value or "").split()))
             entered += len(value)
             lines.append(S.INPUT_BOX_CONTENT.format(value=value))  # Enter runs what is in the box
+        if run.menu_paste:  # a key may choose 「貼り付け」 in an open menu: show what it would paste
+            menu = _render_input([_PASTE], password=False, commands=True, clipboard=clipboard)
+            lines.append(S.MENU_RUN_PASTE.format(text=menu.text))
+            entered += menu.entered
+            run.pasted = True
+            run.pasted_breaks = run.pasted_breaks or menu.pasted_breaks
+            run.keys = run.keys or menu.keys
+            run.marks = run.marks or menu.marks
+            run.clipboard_unknown = run.clipboard_unknown or menu.clipboard_unknown
         if entered > PREVIEW_LIMIT:
             return Verdict(
                 "block", S.BLOCK_INPUT_TOO_LONG.format(limit=PREVIEW_LIMIT, n=entered), for_model=FOR_MODEL_INPUT_TOO_LONG
@@ -1155,8 +1341,12 @@ class Policy:
             lines.append(S.CONFIRM_PASTE_RUNS_NOTE)
         if run.keys:
             lines.append(S.INPUT_KEYS_NOTE)
+        if run.marks:
+            lines.append(S.INPUT_MARKS_NOTE)
         if run.clipboard_unknown:
             lines.append(S.INPUT_CLIPBOARD_NOTE)
+        if run.selection:
+            lines.append(S.INPUT_SELECTION_NOTE)
         if run.masked:
             lines.append(S.INPUT_MASK_NOTE)
         if password:
@@ -1178,17 +1368,27 @@ class Policy:
             detail += "\n" + S.CONFIRM_CLIPBOARD_TEXT.format(text=run.text)
             if run.pasted_breaks:
                 detail += "\n" + S.CONFIRM_PASTE_RUNS_NOTE
+            if run.keys:
+                detail += "\n" + S.INPUT_KEYS_NOTE
+            if run.marks:
+                detail += "\n" + S.INPUT_MARKS_NOTE
         return Verdict("confirm", S.CONFIRM_TERMINAL_PASTE, detail, batch_may_cover=False)
 
-    def _open_verdict(self, path: str, shown: str, is_dir: Callable[[str], bool], exists: Callable[[str], bool]) -> Verdict:
-        """``path``: the cleaned target; ``shown``: the target as given, for the question (it holds
-        no control characters: ``check_open`` refuses those), shown as it is, spaces included."""
+    def _open_verdict(
+        self, path: str, unquoted: str, shown: str, is_dir: Callable[[str], bool], exists: Callable[[str], bool], *,
+        literal: str | None = None,
+    ) -> Verdict:
+        r"""``path``: the target without quotes and trailing dots and spaces; ``unquoted``: without
+        quotes only (what is resolved: "setup\ ." is not "setup"); ``shown``: the target as given,
+        for the question (it holds no control characters: ``check_open`` refuses those), shown as
+        it is, spaces included; ``literal``: the path of a target written "\\?\C:\...", which
+        Windows takes as it is: it is looked at as well as the resolved path."""
         target = _cut(_visible(shown), PREVIEW_LIMIT, middle=True)
         program = Verdict("confirm", S.CONFIRM_OPEN_PROGRAM, S.CONFIRM_OPEN_PROGRAM_DETAIL.format(target=target))
         network = Verdict("confirm", S.CONFIRM_OPEN_NETWORK, S.CONFIRM_OPEN_NETWORK_DETAIL.format(target=target))
         some_file = Verdict("confirm", S.CONFIRM_OPEN_FILE, S.CONFIRM_OPEN_FILE_DETAIL.format(target=target))
         folded = _fold_path(path)
-        drive = len(path) >= 2 and path[1] == ":" and path[0].isascii() and path[0].isalpha()
+        drive = _has_drive(path)
         if _URI_RE.match(path) and not drive:
             scheme = path.split(":", 1)[0].lower()
             if scheme in _SAFE_URI_SCHEMES:
@@ -1210,8 +1410,11 @@ class Policy:
             rest = path[2:]
             if rest[:2] in ("?\\", "?/"):
                 inner = rest[2:]
-                if len(inner) >= 2 and inner[1] == ":" and inner[0].isascii() and inner[0].isalpha():
-                    return self._open_verdict(inner, shown, is_dir, exists)  # \\?\C:\... is a local path written the long way
+                if _has_drive(inner):  # \\?\C:\... is a local path written the long way, taken as it is
+                    inner_unquoted = unquoted[4:]
+                    return self._open_verdict(
+                        inner, inner_unquoted, shown, is_dir, exists, literal=_without_trailing_separators(inner_unquoted)
+                    )
                 return network if inner[:4].casefold() in ("unc\\", "unc/") else some_file
             if rest[:2] in (".\\", "./"):
                 return some_file  # the device namespace
@@ -1226,30 +1429,116 @@ class Policy:
             # "a.exe::$DATA" is a.exe itself: the extension before the stream name counts too
             named = {_extension(p.split(":", 1)[0]) for p in (_last_part(path), _last_part(folded))}
             return program if program_like or named & _PROGRAM_EXTENSIONS else some_file
-        no_extension = not raw_ext and not folded_ext
-        bare = not drive and not _SEPARATORS.search(path)
-        if not program_like:
-            if document:
-                return ALLOW
-            if no_extension and bare:
-                return ALLOW  # an application name ("notepad")
-            if path[-1] in "/\\":
-                return ALLOW  # written as a folder ("D:\backup.2024\")
-        if bare:
-            return program if program_like else some_file
-        found = _probe(path, is_dir, exists, complete=no_extension)
-        if found is not None:
-            kind, completed = found
-            if completed is not None:
-                detail = S.CONFIRM_OPEN_SAME_NAME_DETAIL.format(target=target, program=_cut(_visible(completed), PREVIEW_LIMIT, middle=True))
-                return Verdict("confirm", S.CONFIRM_OPEN_PROGRAM, detail)
-            if kind == "dir":
-                return ALLOW  # an existing folder, whatever its name ("chart.js", "2024.12.16 旅行")
-        if program_like:
-            return program
-        if no_extension and found is not None and found[0] == "missing":
-            return Verdict("confirm", S.CONFIRM_OPEN_FILE, S.CONFIRM_OPEN_NO_FOLDER_DETAIL.format(target=target))
-        return some_file
+        if not drive and not _SEPARATORS.search(path):  # a name, not a path ("~" alone too)
+            if program_like:
+                return program
+            return ALLOW if document or (not raw_ext and not folded_ext) else some_file  # "notepad": an application
+        forms = _open_paths(unquoted)
+        if literal is not None and literal not in forms:
+            forms.insert(0, literal)
+        for form in forms:
+            verdict = self._path_verdict(form, shown, target, is_dir, exists)
+            if not verdict.allowed:
+                return verdict
+        return ALLOW
+
+    def _path_verdict(
+        self, path: str, shown: str, target: str, is_dir: Callable[[str], bool], exists: Callable[[str], bool],
+    ) -> Verdict:
+        """A path as it is resolved (``_open_paths``), looked at on the disk: the rule set of
+        ``check_open``. ``target``: the target as the question shows it."""
+        folded = _fold_path(path)
+        if _session_command(path) or _session_command(folded):  # "shutdown.exe\x\.." is shutdown.exe
+            return Verdict("block", S.BLOCK_SESSION_COMMAND.format(target=_flat(shown)), for_model=_FOR_MODEL_SESSION)
+        raw_ext, folded_ext = _extension(path), _extension(folded)
+        program_like = (
+            raw_ext in _PROGRAM_EXTENSIONS or folded_ext in _PROGRAM_EXTENSIONS
+            or _program_before_space(path) or _program_before_space(folded)
+        )
+        if not program_like and raw_ext in _DOCUMENT_EXTENSIONS and folded_ext in _DOCUMENT_EXTENSIONS:
+            return ALLOW  # a document is opened by its program, never run: no look at the disk
+        program = Verdict("confirm", S.CONFIRM_OPEN_PROGRAM, S.CONFIRM_OPEN_PROGRAM_DETAIL.format(target=target))
+        some_file = Verdict("confirm", S.CONFIRM_OPEN_FILE, S.CONFIRM_OPEN_FILE_DETAIL.format(target=target))
+        found = _probe(path, is_dir, exists, complete=not raw_ext and not folded_ext)
+        if found is None:
+            return program if program_like else some_file  # the disk did not answer in time
+        kind, completed = found
+        if completed is not None:  # Windows completes the name with .exe, .lnk ... and runs that
+            detail = S.CONFIRM_OPEN_SAME_NAME_DETAIL.format(target=target, program=_cut(_visible(completed), PREVIEW_LIMIT, middle=True))
+            return Verdict("confirm", S.CONFIRM_OPEN_PROGRAM, detail)
+        if kind != "file":
+            return ALLOW  # an existing folder, whatever its name ("chart.js"), or nothing at all (nothing can run)
+        return program if program_like else some_file
+
+
+# ------------------------------------------------------------------ paths as Windows resolves them
+def _win32_path(path: str) -> str:
+    r"""``path`` resolved by the rules of GetFullPathNameW, without the current folder: "/" is "\",
+    a run of separators is one, "." is dropped and ".." drops the name before it, a folder name
+    loses one dot at its end ("C:\x.\setup" is "C:\x\setup"), and unless the path then ends in a
+    separator the dots and spaces at its end are dropped ("C:\x\setup\ ." is "C:\x\setup\",
+    "C:\x\setup\." is "C:\x\setup"). A relative path stays relative and keeps the ".." that climbs
+    out of the current folder."""
+    p = path.replace("/", "\\")
+    if _has_drive(p):
+        root = p[:3] if p[2:3] == "\\" else p[:2]
+    else:
+        root = "\\" if p.startswith("\\") else ""
+    parts = p[len(root):].split("\\")
+    names: list[str] = []
+    for index, name in enumerate(parts):
+        if name in ("", "."):
+            continue
+        if name == "..":
+            if names and names[-1] != "..":
+                names.pop()
+            elif root == "" or root.endswith(":"):  # relative: it climbs out of the current folder
+                names.append(name)
+            continue
+        if index < len(parts) - 1 and name.endswith("."):
+            name = name[:-1]
+        names.append(name)
+    resolved = root + "\\".join(names)
+    if parts[-1] == "" and names:
+        return resolved + "\\"
+    if names and names[-1] != "..":  # a ".." kept at the end is no name with dots ("..\x\.." is "..")
+        resolved = resolved.rstrip(" .")
+    return resolved or "."
+
+
+def _without_trailing_separators(path: str) -> str:
+    r"""``path`` without the separators at its end; a root keeps its own ("C:\", "\", "/")."""
+    stripped = path.rstrip("\\/")
+    if not stripped:
+        return path[:1]
+    if len(stripped) == 2 and _has_drive(stripped) and len(path) > 2:
+        return path[:3]
+    return stripped
+
+
+def _posix_path(path: str) -> str:
+    """``path`` read with "/" as the only separator: empty and "." names dropped ("a//b/./c/" is
+    "a/b/c"); ".." is left to the system, which resolves it after symbolic links."""
+    names = [name for name in path.split("/") if name not in ("", ".")]
+    if path.startswith("/"):
+        return "/" + "/".join(names)
+    return "/".join(names) or "."
+
+
+def _open_paths(path: str) -> list[str]:
+    r"""The paths to look at for a path-like target (quotes removed), each without a separator at
+    its end (Windows opens the file "C:\x\a.txt" for "C:\x\a.txt\"): on Windows the one
+    GetFullPathNameW makes of it; elsewhere the one ``_win32_path`` makes of a path written the
+    Windows way (a drive or a backslash), and the path as this system reads it ("/" only)."""
+    if _get_full_path_name is not None:
+        try:
+            full = _get_full_path_name(path)
+        except (OSError, ValueError):  # a name Windows refuses: resolved by its rules instead
+            full = _win32_path(path)
+        return [_without_trailing_separators(full)]
+    forms = [_without_trailing_separators(_win32_path(path))] if _has_drive(path) or "\\" in path else []
+    posix = _posix_path(path)
+    return forms if posix in forms else [*forms, posix]
 
 
 # ------------------------------------------------------------------ file system probes
@@ -1268,14 +1557,19 @@ def _local_exists(path: str) -> bool:
 
 
 def _completed_program(path: str, exists: Callable[[str], bool], *, whole: bool) -> str | None:
-    """A program that Windows would run for ``path`` by adding an extension (.exe, .lnk ...) to
-    the whole path (``whole``: it has no extension) or to the part before a space (the shell may
-    take the rest as arguments); None if there is none."""
+    """A program that Windows would run for ``path``: the whole path (``whole``: it has no
+    extension) or the part before a space (the shell may take the rest as arguments) completed
+    with an extension (.exe, .lnk ...), or that part itself when it is named like a program
+    ("D:\\tools\\setup.exe -silent"); None if there is none."""
     stem = _TRAILING_IN_PATH.sub("", path)
     heads = ([stem] if whole else []) + [stem[: m.start()] for m in re.finditer(r"\s", stem)]
     for head in heads:
         head = head.rstrip()
-        if not head or head[-1] in "/\\" or _extension(head):
+        if not head or head[-1] in "/\\":
+            continue
+        if _extension(head):
+            if _is_program_name(head) and exists(head):
+                return head
             continue
         for suffix in _SHELL_COMPLETIONS:
             if exists(head + suffix):

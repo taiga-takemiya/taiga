@@ -202,6 +202,10 @@ class World:
     def _voice(self, store, parent):
         if self.voice_mode == "missing":
             raise ImportError("No module named 'sounddevice'")
+        if self.voice_mode == "broken":  # installed, but a DLL of it does not load on this PC
+            from hayate.voice import VoiceUnavailable
+
+            raise VoiceUnavailable("sherpa_onnx", "ImportError")
         if self.voice_mode == "none":
             return None
         self.voices.append(FakeVoice(store, parent))
@@ -598,6 +602,46 @@ def test_the_app_works_without_the_voice_packages(world):
     assert other.voice is None
 
 
+def test_without_the_voice_packages_nothing_is_announced(world):
+    """Installed without voice on purpose: no warning at every start (the voice tab says how to add it)."""
+    world.voice_mode = "missing"
+    shell = world.started(first_run_done=True)
+    assert notices(shell.panel) == [] and shell.voice_problem() == ""
+
+
+def test_voice_that_is_installed_but_does_not_load_is_told(world):
+    """SVRV-M1: voice input is on and installed, but a part of it does not load: say so once, and why in the settings."""
+    world.voice_mode = "broken"
+    world.parts_panel = FakePanel
+    shell = world.started(first_run_done=True)
+    assert shell.voice is None and shell.hotkeys.registered("talk") is None
+    assert [(n.level, n.message) for n in notices(shell.panel)] == [("warn", T.VOICE_UNAVAILABLE_NOTICE)]
+    problem = shell.voice_problem()
+    assert "sherpa_onnx" in problem and "install.bat" in problem
+    assert "ImportError" not in problem  # plain words in the settings; the self-test has the details
+
+    shell.open_settings()  # the voice tab shows it instead of the bare "オフです"
+    dialog = shell.settings_dialog
+    assert dialog.voice_problem.text() == problem and not dialog.voice_problem.isHidden()
+
+    shell.apply_settings(voice_enabled=False)  # switched off: nothing is wrong any more
+    assert shell.voice_problem() == ""
+    shell.apply_settings(voice_enabled=True)  # on again: still broken, told in the open settings
+    assert shell.voice_problem() == problem
+    assert len(notices(shell.panel)) == 1  # the panel notice was given once, at start
+
+
+def test_the_settings_window_can_ask_which_hot_keys_are_held(world):
+    shell = world.started()
+    assert shell.hotkey_registered("hotkey_summon") and shell.hotkey_registered("hotkey_talk")
+    shell.apply_settings(voice_enabled=False)
+    assert shell.hotkey_registered("hotkey_summon") and not shell.hotkey_registered("hotkey_talk")
+    assert not shell.hotkey_registered("model")
+    world.system.refuse_all = True
+    shell.hotkeys.unregister_all()
+    assert not shell.hotkey_registered("hotkey_summon")
+
+
 class TalkMic:
     """A microphone that has heard 0.4 s of speech."""
 
@@ -891,9 +935,10 @@ def test_self_test_from_the_tray_shows_the_report(world, qtbot, monkeypatch):
 
     seen = {}
 
-    def fake_run(*, gui=None, hotkeys_active=None, store=None, input_test=False, start_audio=True):
+    def fake_run(*, gui=None, hotkeys_active=None, store=None, input_test=False, start_audio=True, in_app=False):
         seen.update(
             gui=gui, hotkeys_active=hotkeys_active, store=store, thread=threading.get_ident(), start_audio=start_audio,
+            input_test=input_test, in_app=in_app,
         )
         return [selftest.Check("OS", "ok", "Windows"), selftest.Check("マイク", "warn", "見つかりません", "接続してください")]
 
@@ -910,6 +955,8 @@ def test_self_test_from_the_tray_shows_the_report(world, qtbot, monkeypatch):
     assert seen["thread"] != threading.get_ident()  # not on the GUI thread
     assert seen["start_audio"] is False  # that short-lived thread never starts the sound system
     assert seen["hotkeys_active"] == {"hotkey_summon": True, "hotkey_talk": True}
+    # UX-10: the report is worded for the settings window (no command-line flags), and it never moves the pointer.
+    assert seen["in_app"] is True and seen["input_test"] is False
 
 
 def test_a_crashing_self_test_still_reports(world, qtbot, monkeypatch):

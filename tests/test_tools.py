@@ -108,7 +108,7 @@ async def test_a_call_sent_together_with_the_previous_one_is_refused(h):
     first = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}]})
     assert images(first)
     second = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [500, 500]}]})
-    assert texts(second) == [T.MSG_TOO_SOON] and not images(second)
+    assert texts(second) == [T.MSG_TOO_SOON] and not images(second) and second.get("is_error") is True
     assert h.fb.clicks() == [(300, 200, "left")]
     h.clock.now += 1.0  # a real model round trip later
     third = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [500, 500]}]})
@@ -121,7 +121,7 @@ async def test_overlapping_calls_are_refused(h):
     await asyncio.sleep(0.05)
     assert h.rt.busy
     other = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [10, 10]}]})
-    assert texts(other) == [T.MSG_OVERLAP]
+    assert texts(other) == [T.MSG_OVERLAP] and other.get("is_error") is True
     assert images(await slow)
     assert h.fb.clicks() == []
 
@@ -166,7 +166,7 @@ async def test_step_limit_refuses_further_calls_and_reports_a_stuck_model():
         assert not h.rt.limit_hit
         for expected_stuck in (0, 0, 1):
             refused = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [10, 10]}]})
-            assert texts(refused) == [T.MSG_STEP_LIMIT]
+            assert texts(refused) == [T.MSG_STEP_LIMIT] and refused.get("is_error") is True
             assert h.stuck == expected_stuck
             h.clock.now += 1.0
         assert h.rt.limit_hit and h.rt.calls == 2 and h.fb.clicks() == []
@@ -191,6 +191,8 @@ async def test_declined_confirmation_runs_nothing():
         result = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}], "confirm": "削除します"})
         assert "Nothing was run" in texts(result)[0]
         assert h.fb.clicks() == []
+        # It comes with a screenshot, which an error result would lose on its way to the model.
+        assert images(result) and "is_error" not in result
     finally:
         h.close()
 
@@ -198,19 +200,126 @@ async def test_declined_confirmation_runs_nothing():
 async def test_bad_arguments_are_reported_to_the_model_not_raised(h):
     result = await h.rt.computer({"actions": [{"action": "fly"}]})
     assert "Nothing was run" in texts(result)[0] and "unknown action" in texts(result)[0]
+    assert result.get("is_error") is True and not images(result)  # refused: the model reads it as a failed call
     h.clock.now += 1.0
     result = await h.rt.computer({})
-    assert "Nothing was run" in texts(result)[0]
+    assert "Nothing was run" in texts(result)[0] and result.get("is_error") is True
+
+
+async def test_a_refused_call_reaches_claude_code_as_an_error_with_its_text():
+    """The JSON-RPC answer Claude Code gets for a call, through the SDK's own route to the server."""
+    from claude_agent_sdk._internal.sdk_mcp_bridge import SdkMcpBridge
+
+    h = Harness()
+    config = T.build_server(h.rt)
+    bridge = SdkMcpBridge(config["name"], config["instance"])
+
+    async def call(n, arguments):
+        h.clock.now += 1.0
+        response = await bridge.handle({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "computer", "arguments": arguments}})
+        return response["result"]
+
+    try:
+        await bridge.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}})
+        await bridge.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        refused = await call(2, {"actions": [{"action": "left_click", "coordinate": "abc"}]})
+        assert refused["isError"] is True
+        assert [c["type"] for c in refused["content"]] == ["text"]
+        assert refused["content"][0]["text"].startswith("Nothing was run: action 1: `coordinate` must be [x, y]")
+        ran = await call(3, {"actions": [{"action": "screenshot"}]})
+        assert ran["isError"] is False and [c["type"] for c in ran["content"]] == ["text", "image"]
+    finally:
+        await bridge.aclose()
+        h.close()
 
 
 async def test_internal_failure_is_an_error_result(h, monkeypatch):
     def boom(*args, **kwargs):
-        raise RuntimeError("kaboom")
+        raise RuntimeError("could not read 'Secret project - Bank' (kaboom)")
 
     monkeypatch.setattr(h.executor, "run", boom)
     result = await h.rt.computer({"actions": [{"action": "screenshot"}]})
     assert result.get("is_error") is True and "RuntimeError" in texts(result)[0]
+    # The message may name a window, even a protected one: it goes to the log, not to the model.
+    assert "Secret" not in texts(result)[0] and "kaboom" not in texts(result)[0]
     assert not h.rt.busy and h.phases[-1] == Phase.THINKING
+
+
+async def test_computer_is_refused_while_a_question_to_the_user_is_open():
+    h = Harness()
+    gate = asyncio.Event()
+
+    async def ask(question, options):
+        await gate.wait()
+        return "A"
+
+    h.rt._ask = ask
+    try:
+        pending = asyncio.ensure_future(h.rt.ask_user({"question": "どちらですか？", "options": ["A", "B"]}))
+        await asyncio.sleep(0.02)
+        h.clock.now += 1.0
+        refused = await h.rt.computer({"actions": [{"action": "key", "text": "ctrl+a"}, {"action": "key", "text": "delete"}]})
+        assert texts(refused) == [T.MSG_QUESTION_OPEN] and refused.get("is_error") is True and not images(refused)
+        assert T.MSG_QUESTION_OPEN.startswith("Not run: a question to the user is still open")
+        assert h.fb.events_of("key_down") == [] and h.rt.calls == 0  # not run, and not a step
+        gate.set()
+        await pending
+        h.clock.now += 1.0
+        ran = await h.rt.computer({"actions": [{"action": "key", "text": "ctrl+a"}]})
+        assert images(ran) and h.rt.calls == 1
+    finally:
+        h.close()
+
+
+# ---- calls that never reach the handler (C8) ------------------------------------------
+async def test_calls_refused_before_the_handler_count_towards_the_step_limit():
+    """Claude Code answers some calls without Hayate (the SDK's argument check, an unknown tool):
+    the session reports what it sees of them, and they count as steps all the same."""
+    h = Harness(max_steps=4)
+    try:
+        h.rt.note_tool_use("q1", T.ASK_USER_TOOL)
+        h.rt.note_tool_result("q1")  # a question is not a step
+        for n in range(2):  # refused by the SDK: the handler never ran
+            h.rt.note_tool_use(f"bad{n}", T.COMPUTER_TOOL)
+            h.rt.note_tool_result(f"bad{n}")
+        assert h.rt.rejected == 2 and h.stuck == 0
+        for n in range(2):  # two more steps fit under the limit of 4
+            h.rt.note_tool_use(f"ok{n}", T.COMPUTER_TOOL)
+            assert images(await h.rt.computer({"actions": [{"action": "screenshot"}]}))
+            h.rt.note_tool_result(f"ok{n}")
+            h.rt.note_tool_result(f"ok{n}")  # the same answer seen twice counts once
+            h.clock.now += 1.0
+        assert h.rt.rejected == 2 and h.rt.calls == 2
+        h.rt.note_tool_use("ok2", T.COMPUTER_TOOL)
+        refused = await h.rt.computer({"actions": [{"action": "screenshot"}]})
+        assert texts(refused) == [T.MSG_STEP_LIMIT] and h.rt.limit_hit
+        h.rt.note_tool_result("ok2")
+        h.rt.note_tool_result("unknown-id")  # an answer to a call never seen: ignored
+        assert h.rt.rejected == 2 and h.stuck == 0
+        # A model that goes on with calls the SDK refuses is stopped like one that ignores the limit.
+        for n in range(2, 6):
+            h.rt.note_tool_use(f"bad{n}", "mcp__pc__compute")  # a tool that does not exist
+            h.rt.note_tool_result(f"bad{n}")
+        assert h.stuck >= 1
+        h.rt.begin_task()
+        assert (h.rt.rejected, h.rt.calls, h.rt.limit_hit) == (0, 0, False)
+    finally:
+        h.close()
+
+
+async def test_a_model_that_only_sends_calls_the_sdk_refuses_is_stopped():
+    h = Harness(max_steps=5)
+    try:
+        for n in range(1, 20):
+            h.rt.note_tool_use(f"bad{n}", T.COMPUTER_TOOL)
+            h.rt.note_tool_result(f"bad{n}")
+            if h.stuck:
+                break
+        assert n == 5 + 4  # the limit, then the same three refused calls the handler allows
+        assert h.rt.limit_hit
+    finally:
+        h.close()
 
 
 async def test_ask_user_returns_the_answer_and_a_fresh_screenshot(h):

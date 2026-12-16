@@ -11,7 +11,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QContextMenuEvent, QGuiApplication, QKeyEvent, QPainter, QScreen
@@ -268,6 +268,9 @@ class Panel(QWidget):
         self._refusal_told = False  # the field said why it takes no typing while speech is shown
         self._keyboard_answer = False  # summoned to answer a question or confirmation by keyboard
         self._return_focus = 0  # ... and this window had the keyboard before (Windows handle, 0 = unknown)
+        #: Optional, set by the app: is this hot key ("hotkey_summon", "hotkey_talk") registered
+        #: right now? Then the empty field names only the keys that work.
+        self.hotkey_in_use: Callable[[str], bool] | None = None
 
         # Opaque tool window that is never activated by being shown, moved or resized.
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
@@ -998,17 +1001,28 @@ class Panel(QWidget):
             self._send.setEnabled(available and self._edit.has_text())
 
     def _idle_placeholder(self) -> str:
-        """The empty field names the hot keys (the user's own; the voice key only while voice input is on)."""
-        hints = []
-        if self.hotkeys_shown:
-            settings = self._store.get()
-            summon = _hotkey_label(settings.hotkey_summon)
-            if summon:
-                hints.append(S.HOTKEY_HINT_SUMMON.format(keys=summon))
-            talk = _hotkey_label(settings.hotkey_talk) if self._voice_usable(settings.voice_enabled) else ""
-            if talk:
-                hints.append(S.HOTKEY_HINT_TALK.format(keys=talk))
-        return "\n".join([S.PLACEHOLDER, "・".join(hints)]) if hints else S.PLACEHOLDER
+        """The empty field names the hot keys (the user's own; the voice key only while voice input is on).
+
+        One hot key per line: joined on one line they are too long for the field and would
+        break in the middle of a word.
+        """
+        lines = [S.PLACEHOLDER]
+        if not self.hotkeys_shown:
+            return S.PLACEHOLDER
+        settings = self._store.get()
+        in_use = self.hotkey_in_use
+
+        def named(field: str) -> str:
+            label = _hotkey_label(getattr(settings, field))
+            return label if label and (in_use is None or in_use(field)) else ""
+
+        summon = named("hotkey_summon")
+        if summon:
+            lines.append(S.HOTKEY_HINT_SUMMON.format(keys=summon))
+        talk = named("hotkey_talk") if self._voice_usable(settings.voice_enabled) else ""
+        if talk:
+            lines.append(S.HOTKEY_HINT_TALK.format(keys=talk))
+        return "\n".join(lines)
 
     def _sync_focus_mode(self) -> None:
         """No-activate mode while the agent works, so that a click on Stop never changes the active window."""
@@ -1127,8 +1141,9 @@ class Panel(QWidget):
     def _fit_full(self, width: int, max_height: int) -> int:
         """Give every part of the full view its height and return the height of the window.
 
-        When the limit is hit the feed gives way (it scrolls, and goes when not even one row
-        of it would be left); cards and the request field keep their size. Only when that is
+        When the limit is hit an empty request field shows fewer lines of its hint first, then
+        the feed gives way (it scrolls, and goes when not even one row of it would be left);
+        cards and the request field with text in it keep their size. Only when that is
         not enough, on a small screen with much open at once, the others follow one after the
         other: the notice shows fewer lines, then the request field does, and only then the
         text of the card (the question or confirmation is what the user must read). At the
@@ -1153,6 +1168,12 @@ class Panel(QWidget):
         self._body_line.setVisible(has_body)
 
         over = self._full_height() - max_height
+        lines = self._edit.shown_lines()
+        while over > 0 and lines > 1 and not self._edit.toPlainText():
+            # An empty field only shows its hint (with the hot keys): that goes before anything with content.
+            lines -= 1
+            self._edit.set_line_limit(lines)
+            over = self._full_height() - max_height
         if over > 0 and feed_height > 0:
             if feed_height - over >= _FEED_MIN_HEIGHT:
                 self._feed.setFixedHeight(feed_height - over)

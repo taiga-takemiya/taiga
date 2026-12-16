@@ -6,9 +6,22 @@ lives in ``hayate.strings``.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..events import Phase
 
+
+def _installer_path() -> str:
+    """Where install.bat is, so the user can find the folder; "" when Hayate was not set up from its folder."""
+    path = Path(__file__).resolve().parents[2] / "scripts" / "install.bat"
+    return str(path) if path.is_file() else ""
+
+
 APP_TITLE = "ハヤテ"
+
+#: How the user adds or repairs a part: the installer refuses to run while Hayate runs,
+#: and it adds voice input by default.
+_RUN_INSTALLER = "ハヤテを終了してから、ハヤテのフォルダーの scripts の中にある install.bat をダブルクリック"
 
 PHASE_TEXT = {
     Phase.STARTING: "起動中…",
@@ -48,6 +61,7 @@ HOTKEY_FAILED = (
 )
 SETTINGS_WHILE_BUSY = "操作中は設定を開けません。停止してからもう一度お試しください。"
 LOG_OPEN_FAILED = "ログを開けませんでした: {path}"
+VOICE_UNAVAILABLE_NOTICE = "音声入力の部品を読み込めないため、音声入力を使えません。くわしくは設定の「音声」をご覧ください。"
 
 # ---- settings window ------------------------------------------------------------------
 SETTINGS_TITLE = "ハヤテの設定"
@@ -140,8 +154,13 @@ VOICE_CANCEL = "キャンセル"
 VOICE_DELETE = "削除"
 VOICE_DELETED = "音声モデルを削除しました。"
 VOICE_DELETE_FAILED = "音声モデルを削除できませんでした: {message}"
-VOICE_MISSING = "音声入力用の追加パッケージがインストールされていません。ハヤテのフォルダーで次のコマンドを実行してください。"
-VOICE_INSTALL_COMMAND = "uv sync --extra voice"
+VOICE_MISSING = f"音声入力の部品が入っていません。追加するには、{_RUN_INSTALLER}してください（インターネット接続が必要です）。"
+#: Shown under VOICE_MISSING in a field the user can copy from: where install.bat is ("" hides the field).
+VOICE_INSTALL_COMMAND = _installer_path()
+VOICE_CANNOT_LOAD_PACKAGE = (
+    "音声入力の部品（{package}）を読み込めないため、音声入力を使えません。"
+    f"{_RUN_INSTALLER}すると、直ることがあります。直らないときは、音声入力をオフにしてください。"
+)
 VOICE_OFF_NOTE = "音声入力はオフです。"
 VOICE_PRIVACY = "音声は、このPCの中で文字に変換されます。外部には送信されません。"
 
@@ -153,8 +172,13 @@ ABOUT_SELFTEST_INTRO = "このPCでハヤテが正しく動くかを確認しま
 ABOUT_COPY = "結果をコピー"
 ABOUT_LOG = "ログを開く"
 ABOUT_PRIVACY = (
-    "Claude に送信されるのは、依頼の内容と画面の画像だけです。送信されるのは依頼の実行中だけです。"
-    "会話や画像は、このPCのディスクに保存されません。音声はこのPCの中で認識されます。"
+    "依頼の実行中に、Claude（Anthropic 社。お使いのプランで利用）へ送るのは次のものだけです。\n"
+    "・依頼の文と、この会話のやり取り\n"
+    "・画面の画像（保護されたアプリは黒く塗りつぶします）\n"
+    "・開いているウィンドウとアプリの名前（最小化したものも含みます）\n"
+    "・クリップボードの内容（Claude が読むときだけ。Claude が入れたもの以外は、先に確認します）\n\n"
+    "音声はこのPCの中で文字にし、送信しません（音声モデルは最初に一度だけ GitHub からダウンロードします）。"
+    "会話や画像は、このPCのディスクに保存しません。ほかに外部へ送るものはありません。"
 )
 
 # ---- self-test ------------------------------------------------------------------------
@@ -216,6 +240,10 @@ DETAIL_HOTKEY_ITEM_TAKEN = "{label} 使用不可"
 DETAIL_HOTKEY_ITEM_INVALID = "{text} は無効な組み合わせ"
 DETAIL_VOICE_PACKAGES_OK = "インストール済み"
 DETAIL_VOICE_PACKAGES_MISSING = "未インストール: {names}"
+DETAIL_VOICE_PACKAGES_BROKEN = "インストール済みですが、読み込めません: {items}"
+DETAIL_VOICE_PACKAGE_ITEM = "{name}（{reason}）"
+DETAIL_VOICE_IMPORT_CRASHED = "読み込み中に異常終了・終了コード {code}"
+DETAIL_VOICE_IMPORT_HUNG = "{name} の読み込みが{seconds}秒たっても終わりませんでした"
 DETAIL_VOICE_MODEL_OK = "ダウンロード済み"
 DETAIL_VOICE_MODEL_MISSING = "未ダウンロード"
 DETAIL_MICROPHONE = "{count}個見つかりました"
@@ -227,8 +255,10 @@ DETAIL_INPUT_FAILED = "ポインターが指示どおりに動きませんでし
 DETAIL_NEEDS_BACKEND = "画面操作の準備ができなかったため確認していません"
 DETAIL_WINDOWS_ONLY = "Windows でのみ確認します"
 DETAIL_NO_GUI = "画面のない環境のため確認していません"
-DETAIL_NOT_REQUESTED = "--input-test を付けると確認します（ポインターが少し動きます）"
+DETAIL_NOT_REQUESTED = "--input-test を付けると確認します（ポインターが少し動きます）"  # the command line only
+DETAIL_INPUT_SKIPPED_APP = "ポインターを動かすため、ここでは確認していません（「メモ帳を開いて」などと頼むと、実際の操作で確かめられます）"
 DETAIL_VOICE_OFF = "音声入力のパッケージがないため確認していません"
+DETAIL_VOICE_BROKEN = "音声入力のパッケージを読み込めないため確認していません"
 DETAIL_VOICE_UNAVAILABLE = "音声入力の機能を読み込めませんでした"
 DETAIL_ERROR = "エラー: {error}"
 DETAIL_HUNG = "{seconds}秒待っても応答がありませんでした"
@@ -236,7 +266,7 @@ DETAIL_AFTER_HANG = "前のチェックが応答しなかったため確認し�
 DETAIL_NEEDS_CLI = "Claude Code が見つからないため確認していません"
 
 HINT_OS_OLD = "Windows Update で Windows 10 バージョン 2004 以降（または Windows 11）に更新してください。そのままでも使えます。"
-HINT_CLI = "ハヤテのフォルダーで scripts\\install.bat をもう一度実行してください。"
+HINT_CLI = f"{_RUN_INSTALLER}してください（インターネット接続が必要です）。"
 HINT_LOGIN = "ハヤテを起動して「サインインする」を押し、Claude のプラン（Pro / Max）のアカウントでサインインしてください。"
 HINT_NOT_PLAN = "設定の「アカウント」で「サインインし直す」を押し、Claude のプランのアカウントでサインインしてください。"
 HINT_LOGIN_EXPIRING = "設定の「アカウント」で「サインインし直す」を押すと更新できます。"
@@ -247,7 +277,16 @@ HINT_FOREGROUND = "アプリのウィンドウを1つ開いた状態で、もう
 HINT_ACCESSIBILITY = "読み取りが遅いアプリでは、ボタン名の確認を省略して動作します。そのままでも使えます。"
 HINT_EXCLUSION = "そのままでも使えます。パネルの下にあるものを操作するときは、パネルを移動してください。"
 HINT_HOTKEYS = "設定の「操作」で別の組み合わせに変更してください（ハヤテの起動中にコマンドからチェックした場合も、使用不可と表示されます）。"
-HINT_VOICE_PACKAGES = "音声入力を使う場合は、ハヤテのフォルダーで「uv sync --extra voice」を実行してください。"
+HINT_HOTKEYS_APP = "設定の「操作」で別の組み合わせに変更してください。"
+HINT_VOICE_PACKAGES = f"音声入力を使う場合は、{_RUN_INSTALLER}してください（インターネット接続が必要です）。"
+HINT_VOICE_PACKAGES_BROKEN = (
+    f"{_RUN_INSTALLER}すると、直ることがあります。"
+    "直らないときは、設定の「音声」で音声入力をオフにしてください（文字での依頼は使えます）。"
+)
+HINT_VOICE_IMPORT_HUNG = (
+    "PCを再起動してから、もう一度お試しください。"
+    "直らないときは、設定の「音声」で音声入力をオフにしてください（文字での依頼は使えます）。"
+)
 HINT_VOICE_MODEL = "設定の「音声」で音声モデルをダウンロードしてください。"
 HINT_MICROPHONE = "マイクを接続し、Windows の「設定 → プライバシーとセキュリティ → マイク」でアプリの使用を許可してください。"
 HINT_INPUT = "管理者として実行中のアプリが前面にあると操作できません。通常のアプリを前面にしてお試しください。"

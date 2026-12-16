@@ -33,6 +33,7 @@ from .ui import shell_strings as T
 from .ui.bridge import EventBridge, ExclusionProbe, GuiCalls, OwnWindows, QtUiBridge
 from .ui.hotkeys import HotkeyError, HotkeyManager, parse_hotkey
 from .ui.tray import Tray
+from .voice import VoiceUnavailable
 
 log = logging.getLogger("hayate.app")
 
@@ -195,6 +196,7 @@ class HayateApp(QObject):
         self._last_phase: PhaseChanged | None = None
         self._last_session: SessionReady | None = None
         self._selftest_thread: threading.Thread | None = None
+        self._voice_problem: Exception | None = None  # why voice input could not be created although wanted
         self.settings_dialog: Any = None  # created when first opened
 
         settings = store.get()
@@ -258,6 +260,8 @@ class HayateApp(QObject):
         self._announce_hotkeys(failed)
         if self.voice is not None:
             self.voice.prepare()
+        elif self._voice_problem is not None:  # wanted and installed, but it does not load
+            self._notify("warn", T.VOICE_UNAVAILABLE_NOTICE)
         log.info("Hayate %s started (hidden=%s, tray=%s)", __version__, self._hidden, self.tray.available)
 
     def quit(self) -> None:
@@ -479,6 +483,18 @@ class HayateApp(QObject):
     def hotkeys_supported(self) -> bool:
         return self.hotkeys.supported
 
+    def hotkey_registered(self, field: str) -> bool:
+        """Does the app hold this hot key right now? (Then pressing it reaches the app, not a field.)"""
+        name = _HOTKEY_NAMES.get(field)
+        return name is not None and self.hotkeys.registered(name) is not None
+
+    def voice_problem(self) -> str:
+        """Why the voice input is missing although it is switched on and installed ("" if not known)."""
+        problem = self._voice_problem
+        if self.voice is not None or not self.store.get().voice_enabled or not isinstance(problem, VoiceUnavailable):
+            return ""
+        return T.VOICE_CANNOT_LOAD_PACKAGE.format(package=problem.package)
+
     def border_available(self) -> bool:
         """Can the screen border be shown? Only while our windows are proven missing from screenshots.
 
@@ -526,8 +542,9 @@ class HayateApp(QObject):
         try:
             # start_audio=False: this short-lived thread must not be the one that starts the
             # sound system (PortAudio ties its COM set-up to that thread); the voice input does.
+            # in_app: the report is read in the settings window, where no command-line flag helps.
             checks = selftest.run_selftest(
-                gui=self.calls, hotkeys_active=hotkeys_active, store=self.store, start_audio=False,
+                gui=self.calls, hotkeys_active=hotkeys_active, store=self.store, start_audio=False, in_app=True,
             )
             report = selftest.format_report(checks)
         except Exception as e:
@@ -544,12 +561,16 @@ class HayateApp(QObject):
 
     # ================================================================= voice
     def _create_voice(self) -> Any:
+        self._voice_problem = None
         try:
             return self._parts.voice(self.store, self)
+        except VoiceUnavailable as e:  # installed, but it does not load on this PC (logged where it failed)
+            self._voice_problem = e
         except ImportError:
             log.info("voice input is not available (optional packages are not installed)")
-        except Exception:
+        except Exception as e:
             log.exception("voice input could not be created")
+            self._voice_problem = e
         return None
 
     def _sync_voice(self) -> None:

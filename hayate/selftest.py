@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import logging
 import os
 import platform
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -36,6 +38,7 @@ Status = Literal["ok", "warn", "fail", "skip"]
 MIN_BUILD = 19041  # Windows 10 2004: needed to keep the panel out of screenshots
 DESKTOP_TIMEOUT = 15.0  # s for one desktop check before it counts as hung
 VOICE_TIMEOUT = 10.0  # s for the speech model or microphone query (a stalled audio driver)
+VOICE_IMPORT_TIMEOUT = 30.0  # s for loading the voice packages in a child process (a cold disk is slow)
 ACCESSIBILITY_SLOW = 1.0  # s; the backend promises a fraction of a second
 EXPIRY_WARNING_DAYS = 3.0
 VOICE_PACKAGES = ("sounddevice", "numpy", "sherpa_onnx")
@@ -109,6 +112,7 @@ class _Context:
     gui: "GuiCalls | None"
     hotkeys_active: Mapping[str, bool] | None
     start_audio: bool = True
+    in_app: bool = False
     desktop: _CheckThread = field(default_factory=lambda: _CheckThread("hayate-selftest-desktop"))
     voice: _CheckThread | None = None  # started when the voice packages are there
     backend: "DesktopBackend | None" = None
@@ -121,6 +125,7 @@ def run_selftest(
     hotkeys_active: Mapping[str, bool] | None = None,
     store: SettingsStore | None = None,
     start_audio: bool = True,
+    in_app: bool = False,
 ) -> list[Check]:
     """Run every check and return the results in report order.
 
@@ -129,10 +134,11 @@ def run_selftest(
     is given by the running app (settings field -> registered?), because its own hot
     keys cannot be registered a second time. ``start_audio=False`` (the running app)
     lists microphones only when the sound system is already running: the self-test's
-    short-lived thread must not be the one that starts it.
+    short-lived thread must not be the one that starts it. ``in_app``: the report is
+    shown in the settings window, so its advice never names a command-line flag.
     """
     settings = (store or SettingsStore()).get()
-    ctx = _Context(settings, input_test, gui, hotkeys_active, start_audio=start_audio)
+    ctx = _Context(settings, input_test, gui, hotkeys_active, start_audio=start_audio, in_app=in_app)
     checks: list[Check] = []
     try:
         for name, check in _CHECKS:
@@ -335,7 +341,7 @@ def _check_exclusion(ctx: _Context) -> Check:
 
 def _check_input(ctx: _Context) -> Check:
     if not ctx.input_test:
-        return Check(T.CHECK_INPUT, "skip", T.DETAIL_NOT_REQUESTED)
+        return Check(T.CHECK_INPUT, "skip", T.DETAIL_INPUT_SKIPPED_APP if ctx.in_app else T.DETAIL_NOT_REQUESTED)
     backend = ctx.backend
     if backend is None:
         return _needs_backend(T.CHECK_INPUT)
@@ -387,7 +393,8 @@ def _check_hotkeys(ctx: _Context) -> Check:
         else:
             parts.append(T.DETAIL_HOTKEY_ITEM_TAKEN.format(label=hotkey.label))
             worst = "fail"
-    return Check(T.CHECK_HOTKEYS, worst, "、".join(parts), T.HINT_HOTKEYS if worst != "ok" else "")
+    hint = (T.HINT_HOTKEYS_APP if ctx.in_app else T.HINT_HOTKEYS) if worst != "ok" else ""
+    return Check(T.CHECK_HOTKEYS, worst, "、".join(parts), hint)
 
 
 # ======================================================================= voice
@@ -398,6 +405,29 @@ def _check_voice(ctx: _Context) -> list[Check]:
             Check(T.CHECK_VOICE_PACKAGES, "warn", T.DETAIL_VOICE_PACKAGES_MISSING.format(names="、".join(missing)), T.HINT_VOICE_PACKAGES),
             Check(T.CHECK_VOICE_MODEL, "skip", T.DETAIL_VOICE_OFF),
             Check(T.CHECK_MICROPHONE, "skip", T.DETAIL_VOICE_OFF),
+        ]
+    # Installed is not enough: a missing or blocked DLL shows only when the package is loaded.
+    # (Those the running app has loaded already are known to load.)
+    unloaded = [name for name in VOICE_PACKAGES if name not in sys.modules]
+    try:
+        broken = _unloadable(unloaded) if unloaded else []
+    except _ImportHung as e:  # a stalled audio driver, say (importing sounddevice starts the sound system)
+        seconds = round(VOICE_IMPORT_TIMEOUT)
+        detail = T.DETAIL_VOICE_IMPORT_HUNG.format(name=e.package, seconds=seconds) if e.package else T.DETAIL_HUNG.format(seconds=seconds)
+        return [
+            Check(T.CHECK_VOICE_PACKAGES, "warn", detail, T.HINT_VOICE_IMPORT_HUNG),
+            Check(T.CHECK_VOICE_MODEL, "skip", T.DETAIL_AFTER_HANG),
+            Check(T.CHECK_MICROPHONE, "skip", T.DETAIL_AFTER_HANG),
+        ]
+    if broken:
+        items = "、".join(T.DETAIL_VOICE_PACKAGE_ITEM.format(name=name, reason=reason) for name, reason in broken)
+        return [
+            Check(
+                T.CHECK_VOICE_PACKAGES, "fail" if ctx.settings.voice_enabled else "warn",
+                T.DETAIL_VOICE_PACKAGES_BROKEN.format(items=items), T.HINT_VOICE_PACKAGES_BROKEN,
+            ),
+            Check(T.CHECK_VOICE_MODEL, "skip", T.DETAIL_VOICE_BROKEN),
+            Check(T.CHECK_MICROPHONE, "skip", T.DETAIL_VOICE_BROKEN),
         ]
     # A stalled audio driver (or disk) must not hold back the report: own thread, time limit.
     ctx.voice = voice = _CheckThread("hayate-selftest-voice")
@@ -410,6 +440,87 @@ def _check_voice(ctx: _Context) -> list[Check]:
         *_guarded(T.CHECK_VOICE_MODEL, limited(_check_voice_model), ctx),
         *_guarded(T.CHECK_MICROPHONE, limited(_check_microphone), ctx, hint_if_hung=T.HINT_MICROPHONE),
     ]
+
+
+#: Run by ``_unloadable`` in a child process: one JSON line before and one after each import.
+_IMPORT_PROBE = """
+import json, sys
+for name in sys.argv[1:]:
+    print(json.dumps(["try", name]), flush=True)
+    try:
+        __import__(name)
+    except BaseException as e:
+        print(json.dumps(["fail", name, type(e).__name__, " ".join(str(e).split())]), flush=True)
+    else:
+        print(json.dumps(["ok", name]), flush=True)
+"""
+
+
+class _ImportHung(Exception):
+    """Loading the voice packages did not finish in time; ``package``: the one being loaded, if known."""
+
+    def __init__(self, package: str | None):
+        super().__init__(f"loading {package or 'the voice packages'} did not finish")
+        self.package = package
+
+
+def _unloadable(names: list[str]) -> list[tuple[str, str]]:
+    """The packages among ``names`` that do not load, each with the reason; [] when all of them do.
+
+    Tried in a child process: a native library that crashes while loading cannot take this
+    process with it, and the running app's sound system is not started on this thread.
+    Raises ``_ImportHung`` when loading does not finish in time.
+    """
+    if not names or not sys.executable or getattr(sys, "frozen", False):
+        return []
+    from .agent.winproc import no_window_kwargs
+
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _IMPORT_PROBE, *names], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=VOICE_IMPORT_TIMEOUT, stdin=subprocess.DEVNULL, **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired as e:  # the child has been killed; what it printed tells where it stopped
+        output = e.stdout or ""
+        _, trying = _read_probe(output.decode("utf-8", "replace") if isinstance(output, bytes) else output)
+        log.warning("loading the voice package %s did not finish in time", trying or "?")
+        raise _ImportHung(trying) from e
+    except OSError as e:
+        log.warning("the voice packages could not be tried: %s", type(e).__name__)
+        return []
+    broken, trying = _read_probe(done.stdout)
+    if trying is not None:  # the child process ended inside that import: a native crash
+        broken.append((trying, T.DETAIL_VOICE_IMPORT_CRASHED.format(code=done.returncode)))
+    for name, _reason in broken:  # (info: on the command line the report says it already)
+        log.info("voice package %s does not load", name)  # the reason stays out: it can hold paths
+    return broken
+
+
+def _read_probe(output: str) -> tuple[list[tuple[str, str]], str | None]:
+    """What ``_IMPORT_PROBE`` printed: the packages that failed (with the reason), and the one it was in."""
+    broken: list[tuple[str, str]] = []
+    trying = None
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue  # something a package printed while loading
+        if not isinstance(entry, list) or len(entry) < 2 or not all(isinstance(part, str) for part in entry):
+            continue
+        if entry[0] == "try":
+            trying = entry[1]
+        elif entry[0] == "fail" and len(entry) == 4:
+            trying = None
+            text = _without_paths(entry[3])
+            broken.append((entry[1], f"{entry[2]}: {text}" if text else entry[2]))
+        elif entry[0] == "ok":
+            trying = None
+    return broken, trying
+
+
+def _without_paths(text: str) -> str:
+    """An error text without the file paths in it, which can hold the user's name."""
+    return _brief(re.sub(r"\S*[\\/]\S*", "…", text), 120) if text.strip() else ""
 
 
 def _voice_part_missing(name: str) -> Check:

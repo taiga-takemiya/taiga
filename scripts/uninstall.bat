@@ -9,9 +9,19 @@ if defined HAYATE_OLD_CP set "HAYATE_OLD_CP=%HAYATE_OLD_CP: =%"
 if defined HAYATE_OLD_CP set "HAYATE_OLD_CP=%HAYATE_OLD_CP:.=%"
 chcp 65001 >nul
 
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall.ps1" -NoPause %*
-set "HAYATE_RESULT=%ERRORLEVEL%"
+set "HAYATE_RESULT=1"
+if not exist "%~dp0uninstall.ps1" goto notextracted
 
+set "HAYATE_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%HAYATE_PS%" set "HAYATE_PS=powershell.exe"
+"%HAYATE_PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall.ps1" -NoPause %*
+set "HAYATE_RESULT=%ERRORLEVEL%"
+goto finished
+
+:notextracted
+echo ハヤテのほかのファイルが見つかりません。展開したハヤテのフォルダーにある scripts\uninstall.bat を実行してください。
+
+:finished
 echo.
 pause
 if defined HAYATE_OLD_CP chcp %HAYATE_OLD_CP% >nul 2>&1

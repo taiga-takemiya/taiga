@@ -174,37 +174,54 @@ def test_account_is_plan(account, key_source, expected, proven_expected):
     assert account_is_plan(account, key_source, proven=True) == proven_expected
 
 
-def _stand_in(path, body):
+def _stand_in(folder, name, *, prints=None, when_args=None, otherwise=None, slow=False):
+    """A stand-in for the Claude Code executable: a shell script, or a .cmd file on Windows.
+
+    It prints ``prints``; or ``prints`` when its arguments are exactly ``when_args`` and
+    ``otherwise`` when they are not; or, with ``slow``, takes a few seconds and prints nothing.
+    """
+    if sys.platform == "win32":  # cmd.exe runs it; `echo` prints the rest of its line as it is
+        lines = ["@echo off"]
+        if slow:
+            lines.append("ping -n 3 127.0.0.1 >nul")  # `timeout` refuses to run without a console input
+        elif when_args is not None:
+            lines += [f'if "%*"=="{when_args}" goto matched', f"echo {otherwise}", "exit /b 0", ":matched", f"echo {prints}"]
+        else:
+            lines.append(f"echo {prints}")
+        path = folder / f"{name}.cmd"
+        path.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+        return str(path)
+    if slow:
+        body = "sleep 5\n"
+    elif when_args is not None:
+        body = f'if [ "$*" = "{when_args}" ]; then\n  echo \'{prints}\'\nelse\n  echo \'{otherwise}\'\nfi\n'
+    else:
+        body = f"echo '{prints}'\n"
+    path = folder / name
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
     return str(path)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses a shell script as a stand-in for the CLI")
 def test_auth_status_runs_the_cli_and_never_raises(tmp_path):
-    cli = _stand_in(tmp_path / "claude", 'echo \'{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}\'\n')
+    cli = _stand_in(tmp_path, "claude", prints='{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}')
     status = auth.auth_status(cli)
     assert status.plan_login and status.cli_path == cli
 
-    slow = tmp_path / "slow"
-    slow.write_text("#!/bin/sh\nsleep 5\n")
-    slow.chmod(slow.stat().st_mode | stat.S_IEXEC)
-    assert auth.auth_status(str(slow), timeout=0.2).error == "timeout"
+    slow = _stand_in(tmp_path, "slow", slow=True)
+    assert auth.auth_status(slow, timeout=0.2).error == "timeout"
 
     assert auth.auth_status(str(tmp_path / "missing")).error.startswith("spawn")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses a shell script as a stand-in for the CLI")
 def test_auth_status_uses_the_sessions_settings_scope(tmp_path, monkeypatch):
     # Claude Code takes --setting-sources only before the subcommand: an apiKeyHelper or env
     # block in the owner's settings is not loaded by the session, so not by the check either.
-    cli = _stand_in(tmp_path / "claude", (
-        'if [ "$*" = "--setting-sources= auth status --json" ]; then\n'
-        '  echo \'{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty"}\'\n'
-        'else\n'
-        '  echo \'{"loggedIn": true, "authMethod": "api_key_helper", "apiProvider": "firstParty", "apiKeySource": "apiKeyHelper"}\'\n'
-        'fi\n'
-    ))
+    cli = _stand_in(
+        tmp_path, "claude", when_args="--setting-sources= auth status --json",
+        prints='{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty"}',
+        otherwise='{"loggedIn": true, "authMethod": "api_key_helper", "apiProvider": "firstParty", "apiKeySource": "apiKeyHelper"}',
+    )
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     status = auth.auth_status(cli)
     assert (status.method, status.api_key_source, status.oauth_token_env, status.plan_login) == ("oauth_token", "", False, False)
@@ -220,8 +237,66 @@ def test_cli_lookup_and_login_command(monkeypatch, tmp_path):
     if sys.platform != "win32":
         assert auth.find_cli() in (None, "/usr/local/bin/claude")
     assert auth.auth_status().error in ("not_found", "") or auth.auth_status().cli_found
-    assert auth.login_command("/opt/claude") == "/opt/claude auth login"
-    assert auth.login_command("C:/Program Files/claude.exe") == '"C:/Program Files/claude.exe" auth login'
+    # What the user types by hand is what Hayate would have run: the sign-in to the plan.
+    monkeypatch.setattr(auth.sys, "platform", "linux")
+    assert auth.login_command("/opt/claude") == "/opt/claude auth login --claudeai"
+    assert auth.login_command("/opt/my apps/claude") == "'/opt/my apps/claude' auth login --claudeai"
+    monkeypatch.setattr(auth.sys, "platform", "win32")  # for cmd.exe
+    assert auth.login_command("C:/Program Files/claude.exe") == '"C:/Program Files/claude.exe" auth login --claudeai'
+
+
+class Spawned:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        return object()
+
+
+def test_start_login_opens_the_sign_in_to_the_plan_in_a_console_on_windows(monkeypatch):
+    spawned = Spawned()
+    monkeypatch.setattr(auth.sys, "platform", "win32")
+    monkeypatch.setattr(auth.subprocess, "CREATE_NEW_CONSOLE", 0x10, raising=False)
+    monkeypatch.setattr(auth.subprocess, "Popen", spawned)
+    assert auth.start_login("C:/Hayate/claude.exe") is True
+    ((argv, kwargs),) = spawned.calls
+    assert argv == ["C:/Hayate/claude.exe", "auth", "login", "--claudeai"]
+    assert kwargs.get("creationflags") == 0x10  # a console the user can see and read
+
+
+def test_start_login_uses_a_terminal_elsewhere_and_says_when_there_is_none(monkeypatch):
+    spawned = Spawned()
+    monkeypatch.setattr(auth.sys, "platform", "linux")
+    monkeypatch.setattr(auth.subprocess, "Popen", spawned)
+    monkeypatch.setattr(auth.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "gnome-terminal" else None)
+    assert auth.start_login("/opt/claude") is True
+    assert spawned.calls[0][0] == ["/usr/bin/gnome-terminal", "--", "/opt/claude", "auth", "login", "--claudeai"]
+    monkeypatch.setattr(auth.shutil, "which", lambda name: "/usr/bin/xterm" if name == "xterm" else None)
+    assert auth.start_login("/opt/claude") is True
+    assert spawned.calls[1][0] == ["/usr/bin/xterm", "-e", "/opt/claude", "auth", "login", "--claudeai"]
+    monkeypatch.setattr(auth.shutil, "which", lambda name: None)
+    assert auth.start_login("/opt/claude") is False and len(spawned.calls) == 2  # the caller shows the command instead
+
+    def refused(argv, **kwargs):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(auth.shutil, "which", lambda name: "/usr/bin/xterm" if name == "xterm" else None)
+    monkeypatch.setattr(auth.subprocess, "Popen", refused)
+    assert auth.start_login("/opt/claude") is False
+
+
+@pytest.mark.parametrize("platform, machine, bundled, expected", [
+    ("win32", "ARM64", None, True),  # an ARM Python: the SDK has no Claude Code for it
+    ("win32", "ARM64", "C:/sdk/_bundled/claude.exe", False),
+    ("win32", "AMD64", None, False),  # an x64 Python, also under emulation on an ARM PC: an ordinary missing install
+    ("linux", "aarch64", None, False),
+])
+def test_no_cli_for_this_cpu(monkeypatch, platform, machine, bundled, expected):
+    monkeypatch.setattr(auth.sys, "platform", platform)
+    monkeypatch.setattr(auth.platform, "machine", lambda: machine)
+    monkeypatch.setattr(auth, "_bundled_cli", lambda: bundled)
+    assert auth.no_cli_for_this_cpu() is expected
 
 
 def test_bundled_cli_is_preferred():

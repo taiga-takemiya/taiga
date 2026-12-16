@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from ctypes import wintypes
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -728,7 +729,9 @@ def test_account_tab_shows_the_sign_in_state(dialog, host):
     dialog.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
     dialog.handle_event(PhaseChanged(Phase.IDLE))
     assert dialog.account_state.text() == "プランのサインインで動作しています（Claude Max）"
-    assert "claude-sonnet-5-5" in dialog.account_details.text() and "2.1.350" in dialog.account_details.text()
+    # UX-12 (the settings window's team): the model by name, as the panel shows it, not the raw id.
+    assert "Sonnet" in dialog.account_details.text() and "2.1.350" in dialog.account_details.text()
+    assert "claude-sonnet-5-5" not in dialog.account_details.text()
 
     dialog.handle_event(SessionReady("claude-sonnet-5-5", False))
     assert dialog.account_state.text() == T.ACCOUNT_NOT_PLAN
@@ -908,9 +911,39 @@ def test_voice_tab_without_the_optional_packages(store, host, qtbot, monkeypatch
     monkeypatch.setattr(sd, "missing_voice_packages", lambda: ["sounddevice", "sherpa_onnx"])
     window = SettingsDialog(store, host)
     qtbot.addWidget(window)
-    assert shown(window.voice_missing) and window.voice_command.text() == "uv sync --extra voice"
+    assert shown(window.voice_missing) and window.voice_missing.text() == T.VOICE_MISSING
+    # UX-9: where the installer is (to find the folder), not a command to type.
+    assert window.voice_command.text() == str(Path(__file__).resolve().parents[1] / "scripts" / "install.bat")
+    assert shown(window.voice_command)
     assert not window.voice_enabled.isEnabled() and not window.voice_enabled.isChecked()
     assert not shown(window.voice_download) and not shown(window.voice_delete)
+
+
+def test_texts_never_ask_the_user_to_type_a_command():
+    """UX-9 / UX-10: the user has never opened a terminal, and the installer will not run while Hayate runs."""
+    for name in (
+        "VOICE_MISSING", "VOICE_CANNOT_LOAD_PACKAGE", "VOICE_UNAVAILABLE_NOTICE", "HINT_CLI", "HINT_VOICE_PACKAGES",
+        "HINT_VOICE_PACKAGES_BROKEN", "HINT_VOICE_IMPORT_HUNG", "HINT_HOTKEYS_APP", "DETAIL_INPUT_SKIPPED_APP",
+    ):
+        text = getattr(T, name)
+        for word in ("uv ", "コマンド", "ターミナル", "--", "PowerShell"):
+            assert word not in text, (name, word)
+    for name in ("VOICE_MISSING", "VOICE_CANNOT_LOAD_PACKAGE", "HINT_CLI", "HINT_VOICE_PACKAGES", "HINT_VOICE_PACKAGES_BROKEN"):
+        text = getattr(T, name)
+        assert "install.bat" in text and "ハヤテを終了してから" in text, name
+    assert T.VOICE_INSTALL_COMMAND.endswith("install.bat") and Path(T.VOICE_INSTALL_COMMAND).is_file()
+
+
+def test_the_privacy_statement_names_everything_that_goes_out():
+    """PRIV-1: window names (minimised ones too), the clipboard and the conversation go to Claude as well."""
+    text = T.ABOUT_PRIVACY
+    assert "依頼の内容と画面の画像だけ" not in text  # the old statement, which was not true
+    for part in (
+        "Anthropic", "プラン", "依頼", "画面の画像", "保護されたアプリ", "黒く", "ウィンドウ", "最小化", "クリップボード",
+        "確認", "会話", "音声", "送信しません", "GitHub",
+    ):
+        assert part in text, part
+    assert "ほかに外部へ送るものはありません" in text
 
 
 def test_voice_tab_offers_download_progress_and_delete(store, host, qtbot, monkeypatch):

@@ -17,6 +17,7 @@ imported when voice input is created (``create_voice``) and used.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import queue
 import threading
@@ -26,9 +27,11 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from ..config import SettingsStore
-from . import models
+from . import VoiceUnavailable, models
 
 log = logging.getLogger("hayate.voice")
+
+PACKAGES = ("numpy", "sherpa_onnx", "sounddevice")  # in this order: sounddevice starts PortAudio when imported
 
 TICK_MS = 66  # level display and the checks while listening, about 15 times a second
 PARTIAL_SECONDS = 0.4  # interim text is refreshed about this often ...
@@ -491,17 +494,30 @@ def _cut_message() -> str:
 
 
 def create_voice(store: SettingsStore, parent: QObject | None = None) -> VoiceInput | None:
-    """The voice input, or None when it is switched off or its optional packages cannot be loaded."""
+    """The voice input, or None when it is switched off or its optional packages are not installed.
+
+    Raises ``VoiceUnavailable`` when a package is installed but does not load (a missing
+    DLL, say): the user wants voice input and has to be told why there is none.
+    """
     if not store.get().voice_enabled:
         return None
-    try:
-        import numpy  # noqa: F401
-        import sherpa_onnx  # noqa: F401
-        import sounddevice  # noqa: F401
-    except (ImportError, OSError) as e:  # OSError: a native library (PortAudio, onnxruntime) does not load
-        log.info("voice input is not available: %s", type(e).__name__)
-        return None
+    for name in PACKAGES:
+        try:
+            __import__(name)
+        except (ImportError, OSError) as e:  # OSError: a native library (PortAudio, onnxruntime) does not load
+            if not _installed(name):
+                log.info("voice input is not available: %s is not installed", name)
+                return None
+            log.warning("voice input cannot be used: %s is installed but does not load (%s)", name, type(e).__name__)
+            raise VoiceUnavailable(name, type(e).__name__) from e
     return VoiceInput(store, parent)
+
+
+def _installed(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):  # a broken parent package, or a module without a spec
+        return False
 
 
 def _open_recorder(device: str) -> Any:

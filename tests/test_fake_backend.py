@@ -164,3 +164,55 @@ def test_access_key_controls_double_click_limits_and_translucent_windows():
     terminal = fb.add_window("PowerShell", Rect(0, 0, 400, 300), "WindowsTerminal.exe", translucent=True)
     assert terminal.translucent and fb.list_windows()[0].translucent
     assert not fb.add_window("メモ帳", Rect(0, 0, 10, 10), "notepad.exe").translucent
+
+
+def test_a_text_written_back_onto_the_clipboard_is_as_private_as_it_was():
+    """As the Windows backend does: the executor puts the user's text back after a paste."""
+    fb = FakeBackend(800, 600)
+    vault = fb.add_window("KeePass", Rect(0, 0, 400, 300), "KeePass.exe")
+    fb.user_copies("hunter2", private=True)
+    fb.set_clipboard_text("a pasted line\nand another")  # the agent's paste
+    assert not fb.clipboard_is_private()
+    fb.set_clipboard_text("hunter2")  # put back
+    assert fb.clipboard_is_private() and fb.get_clipboard_text() == "hunter2"
+    fb.user_copies("from the vault", owner=vault)
+    fb.set_clipboard_text("x")
+    fb.set_clipboard_text("from the vault")
+    assert fb.clipboard_owner == vault and fb.clipboard_is_private(lambda w: w.app == "KeePass.exe")
+    fb.user_copies("hunter2")  # the user copies the same text again, not privately: that decides
+    fb.set_clipboard_text("y")
+    fb.set_clipboard_text("hunter2")
+    assert not fb.clipboard_is_private()
+    assert fb.events_of("clipboard")[-1] == ("clipboard", "hunter2")
+
+
+def test_a_press_activates_the_window_under_the_pointer():
+    fb = FakeBackend(800, 600)
+    back = fb.add_window("A", Rect(0, 0, 300, 300))
+    dialog = fb.add_window("保存", Rect(50, 50, 100, 100), owner=back)
+    front = fb.add_window("B", Rect(400, 0, 300, 300))
+    note = fb.add_window("通知", Rect(500, 400, 200, 100), activate=False)
+    assert fb.foreground_window().handle == front.handle
+    fb.move(200, 250)
+    fb.mouse_down()
+    fb.mouse_up()
+    assert fb.foreground_window().handle == back.handle and fb.list_windows()[0].handle == back.handle
+    fb.move(80, 80)  # an owned dialog is activated like any other window
+    fb.mouse_down("right")
+    fb.mouse_up("right")
+    assert fb.foreground_window().handle == dialog.handle
+    fb.move(600, 450)  # a notification does not take the focus
+    fb.mouse_down()
+    fb.mouse_up()
+    assert fb.foreground_window().handle == dialog.handle
+    fb.move(700, 590)  # nothing there: the active window stays
+    fb.mouse_down()
+    fb.mouse_up()
+    assert fb.foreground_window().handle == dialog.handle and note.handle in [w.handle for w in fb.list_windows()]
+
+
+def test_a_window_can_change_its_title():
+    fb = FakeBackend(800, 600)
+    tab = fb.add_window("新しいタブ - Google Chrome", Rect(0, 0, 400, 300), "chrome.exe")
+    assert fb.set_title(tab.handle, "Example - Google Chrome").title == "Example - Google Chrome"
+    assert fb.foreground_window().title == "Example - Google Chrome" and fb.foreground_window().handle == tab.handle
