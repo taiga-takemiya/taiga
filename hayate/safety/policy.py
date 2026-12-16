@@ -49,7 +49,8 @@ class Verdict:
     #: "a protected app", the panel keeps the name. Empty: the title may be shown to the model.
     for_model: str = ""
     #: False for a question that shows what will go into a terminal, a command box or a password
-    #: field (typed or pasted text, the keys that run it). The model's batch card does not show
+    #: field (typed or pasted text, the keys that run it), and for one about sending a message
+    #: from a box that could not be told (``_focus_unknown``). The model's batch card does not show
     #: that, so approving the card never answers such a question (the executor's
     #: ``covered_by_batch``), however the input is made: keys, a click or a menu.
     batch_may_cover: bool = True
@@ -330,6 +331,12 @@ _EMAIL_ADDRESS = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 #: A mail's body: its text is what is sent (in its other fields the send key sends the whole mail).
 _MAIL_BODY_WORDS = ("本文", "メッセージ")
 _MAIL_BODY_NAME = re.compile(r"(?<![a-z])(?:body|message)(?![a-z])")
+#: Roles of a focus that is no control (a window, a pane, a custom element, a role UI Automation does not name):
+#: the keys go to a control inside it that the accessibility layer does not reach. Chromium answers with a pane
+#: that fills the window until it has built its accessibility tree, and the UIA client hands that pane on when
+#: the tree does not come (``win_uia.is_placeholder``); programs that draw their own controls report their
+#: window or a pane. A group is left out: Chromium makes every focusable <div> without a role one.
+_NO_CONTROL_ROLES = frozenset({"", "pane", "window", "custom"})
 
 #: Files that start a program (or a shortcut or script that does) when they are opened.
 _PROGRAM_EXTENSIONS = frozenset({
@@ -604,13 +611,26 @@ def _menu_program(window: WindowInfo | None, target: ElementInfo | None) -> str 
     return _program_item(target)
 
 
-def _is_paste_item(element: ElementInfo | None) -> bool:
-    """A "Paste" entry of a menu (貼り付け(P), Paste, ペースト) or a Paste button."""
-    if element is None or element.role.casefold() not in _PASTE_ROLES:
-        return False
+def _is_paste_name(element: ElementInfo) -> bool:
+    """A name that says "Paste" (貼り付け(P), Paste, ペースト, 「ターミナル: アクティブなターミナルに貼り付け」)."""
     name = _ACCESS_KEY_IN_NAME.sub("", _fold(element.name)).replace("&", "")
     compact = "".join(name.split())
     return any(word in compact for word in _PASTE_WORDS) or re.search(r"(?<![a-z])paste(?![a-z])", name) is not None
+
+
+def _is_paste_item(element: ElementInfo | None) -> bool:
+    """A "Paste" entry of a menu (貼り付け(P), Paste, ペースト) or a Paste button."""
+    return element is not None and element.role.casefold() in _PASTE_ROLES and _is_paste_name(element)
+
+
+def _is_palette_paste_row(
+    element: ElementInfo, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
+) -> bool:
+    """A row of a command palette that pastes: a list item named like Paste while a menu is open (``paste_into``).
+    The palettes of Windows Terminal and VS Code list their commands as list items ("Paste", "Terminal: Paste
+    into Active Terminal"), so a click on that row pastes into the menu's target as 「貼り付け」 does; a list
+    item is no paste entry anywhere else (a file named "paste.txt")."""
+    return paste_into is not None and element.role.casefold() == "listitem" and _is_paste_name(element)
 
 
 def _pastes_and_enters(element: ElementInfo) -> bool:
@@ -701,13 +721,36 @@ def _menu_may_still_be_open(
     """The focus is reported in the text field a menu was opened on, while the executor passes that menu's
     target: the menu may still be open (UI Automation keeps reporting the console's text area while its
     window menu is open), so a key may choose one of its entries or be typed. True when ``paste_into`` names
-    this window and this field, or this window and no control."""
+    this window and this field, or this window and no control (the executor's target for the palette of
+    Windows Terminal and WezTerm, whose box is part of the terminal window). Asked only for input into a
+    terminal, a command box or a password field; VS Code's palette, whose box is none of them, is
+    ``_in_terminal_palette``."""
     if paste_into is None or window is None or element is None:
         return False
     target_window, target = paste_into
     if target_window is None or target_window.handle != window.handle:
         return False
     return target is None or _same_control(target, element)
+
+
+def _in_terminal_palette(
+    window: WindowInfo | None, element: ElementInfo | None,
+    paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
+) -> bool:
+    """The command palette of VS Code (or an editor built on it) opened from its integrated terminal has the
+    focus: ``paste_into`` names this window and its integrated terminal, and the focus is another editable
+    text control, the palette's box (Ctrl+Shift+P and F1 move the focus there; the menu's target stays the
+    terminal). Text typed there only filters the palette's list, and that box takes no commands; Enter runs
+    the highlighted command, which may be "Terminal: Paste into Active Terminal" (``_check_key``)."""
+    if paste_into is None or window is None or element is None:
+        return False
+    target_window, target = paste_into
+    if target_window is None or target_window.handle != window.handle or target is None:
+        return False
+    return (
+        _is_integrated_terminal(window, target) and element.role.casefold() in _TEXT_ROLES
+        and not element.is_password and not _same_control(target, element)
+    )
 
 
 def _is_menu_letter(combo: KeyCombo) -> bool:
@@ -817,6 +860,17 @@ def _is_message_box(element: ElementInfo | None, kind: str = "chat") -> bool:
     if any(word in compact for word in _SEARCH_BOX_WORDS) or _SEARCH_BOX_NAME.search(name) is not None:
         return False
     return kind != "chat" or not _is_account_field(element)
+
+
+def _focus_unknown(element: ElementInfo | None) -> bool:
+    """The control that gets the keys cannot be told: none is reported (UI Automation gives no focused element;
+    the X11 backend reports none at all), or the focus is on no control (``_NO_CONTROL_ROLES``). A custom
+    element or one of no role that is named like a command (a self-drawn 「削除」: ``risky_word_in``) is that
+    control: Enter on it is asked about by its name (``_control_verdict``), not as sending a message."""
+    if element is None:
+        return True
+    role = element.role.casefold()
+    return role in _NO_CONTROL_ROLES and not (role in _CHECKED_ROLES and risky_word_in(element.name) is not None)
 
 
 def _is_mail_body(element: ElementInfo | None) -> bool:
@@ -1280,7 +1334,11 @@ class Policy:
         In a terminal, a command box or a password field this is ``check_keyboard`` for the one
         key; the executor asks once for a whole run of keys with ``check_keyboard`` instead.
         In the message box of a chat or mail app the keys that send the message ask
-        「メッセージを送信します」 with what is in the box."""
+        「メッセージを送信します」 with what is in the box; so do they in such an app when the focused
+        control cannot be told (``element`` None, or no control: ``_focus_unknown``), the question
+        saying that the box could not be read. Enter in the box of VS Code's command palette opened
+        from its integrated terminal runs a command that may paste into the terminal: asked like a key
+        that chooses an unknown entry of the terminal's menu (``_in_terminal_palette``)."""
         return self._check_key(combo, window, element, clipboard=clipboard, controls=controls, paste_into=paste_into)
 
     def _check_key(
@@ -1308,6 +1366,10 @@ class Policy:
             if not verdict.allowed:
                 return verdict
         else:
+            if combo.key == "enter" and "win" not in mods:  # VS Code's quick pick accepts with Ctrl, Alt or Shift too
+                verdict = self._palette_verdict(window, element, paste_into, clipboard)
+                if verdict is not None:
+                    return verdict
             send = self._send_verdict(combo, window, element, typed)
             if send is not None:
                 return send
@@ -1402,9 +1464,11 @@ class Policy:
     ) -> Verdict:
         """Typing ``text`` (a final line break is Enter). In a terminal, a command box or a
         password field it is asked about with everything shown (``check_keyboard``). In the
-        message box of a chat app a line break sends the message (「メッセージを送信します」).
-        ``paste_into``: the target of the menu now open (see ``check_click``); there the first
-        character chooses an entry, as the key it is typed with (``check_key``)."""
+        message box of a chat app a line break sends the message (「メッセージを送信します」), also
+        where the focused control cannot be told (``_focus_unknown``). ``paste_into``: the target of
+        the menu now open (see ``check_click``); there the first character chooses an entry, as the
+        key it is typed with (``check_key``), and in the box of VS Code's palette opened from its
+        integrated terminal a line break runs a command, as Enter does there."""
         return self._check_type(text, window, element, paste_into=paste_into)
 
     def _check_type(
@@ -1424,10 +1488,15 @@ class Policy:
                 verdict = self._menu_key_verdict(first, window, element, (), clipboard=None, paste_into=paste_into)
                 if verdict is not None:
                     return verdict
+        if "\n" in text or "\r" in text:  # a line break is Enter
+            verdict = self._palette_verdict(window, element, paste_into, None)
+            if verdict is not None:
+                return verdict
         found = _message_app(window)
-        if ("\n" in text or "\r" in text) and found is not None and found[0] == "chat" and _is_message_box(element):
+        box = None if _focus_unknown(element) else element  # a focus that cannot be told may be the message box
+        if ("\n" in text or "\r" in text) and found is not None and found[0] == "chat" and (box is None or _is_message_box(box)):
             sent = (before + text).replace("\r\n", "\n").replace("\r", "\n")
-            return self._message_verdict(window, element, sent[: sent.rindex("\n")].rstrip("\n"))  # up to the last line break
+            return self._message_verdict(window, box, sent[: sent.rindex("\n")].rstrip("\n"))  # up to the last line break
         return ALLOW
 
     # -- pointer --------------------------------------------------------------
@@ -1443,7 +1512,8 @@ class Policy:
         was right-clicked, or that had the keyboard focus when the menu was opened with a key that
         opens one (``opens_menu``), and its window. It serves two rules. Choosing "Paste" in the
         menu pastes there, so that is asked about like Ctrl+V when it is a terminal, a command box
-        or a password field (Tera Term's 「貼り付け<CR>」 also presses Enter). In the menu of a program
+        or a password field (Tera Term's 「貼り付け<CR>」 also presses Enter; a command palette's row
+        named Paste, a list item, counts: ``_is_palette_paste_row``). In the menu of a program
         item in a file view or in a file dialog's list, 「開く」 / "Open" (and the like: 「作成者モードで
         開く」, "Run with PowerShell 7") starts the program, so it is asked about like a double click
         on it; another entry of that menu that is not an everyday one (``_HARMLESS_ENTRY_WORDS``:
@@ -1538,7 +1608,7 @@ class Policy:
         its Paste entry and for the entries of a program item's menu."""
         if element is None:
             return ALLOW
-        if _is_paste_item(element):
+        if _is_paste_item(element) or _is_palette_paste_row(element, paste_into):
             target_window, target = paste_into if paste_into is not None else (window, None)
             blocked = self.check_window(target_window)
             if not blocked.allowed:
@@ -1629,6 +1699,19 @@ class Policy:
             return replace(opening, detail=opening.detail + "\n" + S.MENU_KEY_OPEN_NOTE)
         return None
 
+    def _palette_verdict(
+        self, window: WindowInfo | None, element: ElementInfo | None,
+        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None, clipboard: str | None,
+    ) -> Verdict | None:
+        """Enter in the box of VS Code's command palette opened from its integrated terminal
+        (``_in_terminal_palette``): it runs the highlighted command, which cannot be told from here, so
+        it is asked about as 「貼り付け」 into the terminal, like a key that chooses an unknown entry of a
+        terminal's menu (Enter with the focus on one of the palette's rows gets that rule as it is);
+        None elsewhere. Typing there filters the list and asks nothing."""
+        if paste_into is None or not _in_terminal_palette(window, element, paste_into):
+            return None
+        return self._unknown_entry_verdict(paste_into, clipboard)
+
     def _unknown_key_verdict(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, *, entry: bool = False,
     ) -> Verdict | None:
@@ -1652,9 +1735,13 @@ class Policy:
     ) -> Verdict | None:
         """A key that sends the message in the message box of a chat app (Enter, Ctrl+Enter, and
         the app's own: ``_MORE_SEND_KEYS``) or a mail app (Ctrl+Enter, Alt+S, also with Shift: an
-        access key ignores it); None for other keys and boxes."""
+        access key ignores it); None for other keys and boxes. Where the control that gets the keys
+        cannot be told (``_focus_unknown``) it may be the message box: the key is asked about too,
+        the question saying that the box could not be read (V1-16: Enter sent a chat message with
+        no question while UI Automation reported no focused element)."""
         found = _message_app(window)
-        if found is None or not _is_message_box(element, found[0]):
+        box = None if _focus_unknown(element) else element
+        if found is None or (box is not None and not _is_message_box(box, found[0])):
             return None
         kind, service = found
         mods = set(combo.modifiers)
@@ -1662,26 +1749,31 @@ class Policy:
             sends = (mods <= {"ctrl"} or mods == _MORE_SEND_KEYS.get(service)) if kind == "chat" else mods == {"ctrl"}
         else:
             sends = kind == "mail" and combo.key == "s" and mods in ({"alt"}, {"alt", "shift"})
-        return self._message_verdict(window, element, typed, kind=kind) if sends else None
+        return self._message_verdict(window, box, typed, kind=kind) if sends else None
 
     def _message_verdict(
         self, window: WindowInfo | None, element: ElementInfo | None, typed: str, *, kind: str = "chat",
     ) -> Verdict:
         """「メッセージを送信します」 with what is sent: the box's text (if it could be read) and
         ``typed``, what is typed into it before it is sent. In a mail's other fields (its subject,
-        its recipients) the whole mail is sent: the question says so instead of showing the field."""
+        its recipients) the whole mail is sent: the question says so instead of showing the field.
+        ``element`` None: the control with the keys could not be told (``_focus_unknown``); the
+        batch card cannot show what such a box holds, so it never answers the question
+        (``batch_may_cover``; the executor's ``_card_shows_message`` refuses it as well)."""
         name = _window_name(window)
         if kind == "mail" and not _is_mail_body(element):
-            return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, S.CONFIRM_SEND_MAIL_DETAIL.format(window=name))
-        value = element.value if element is not None else None
-        known = value if value is not None and value.strip() else ""
-        if not known and not typed:  # an empty box may still send an attachment: asked, saying so
-            empty = S.CONFIRM_SEND_MESSAGE_UNREAD if value is None else S.CONFIRM_SEND_MESSAGE_EMPTY
-            return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, empty.format(window=name))
-        detail = S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=name, text=_preview(known + typed))
-        if value is None:  # something was typed (else the question above), the box could not be read
-            detail += "\n" + S.SEND_MESSAGE_MORE_NOTE
-        return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, detail)
+            detail = S.CONFIRM_SEND_MAIL_DETAIL.format(window=name)
+        else:
+            value = element.value if element is not None else None
+            known = value if value is not None and value.strip() else ""
+            if not known and not typed:  # an empty box may still send an attachment: asked, saying so
+                empty = S.CONFIRM_SEND_MESSAGE_UNREAD if value is None else S.CONFIRM_SEND_MESSAGE_EMPTY
+                detail = empty.format(window=name)
+            else:
+                detail = S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=name, text=_preview(known + typed))
+                if value is None:  # something was typed (else the question above), the box could not be read
+                    detail += "\n" + S.SEND_MESSAGE_MORE_NOTE
+        return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, detail, batch_may_cover=element is not None)
 
     def _access_key_verdict(
         self, combo: KeyCombo, window: WindowInfo | None, controls: Sequence[ElementInfo], *,

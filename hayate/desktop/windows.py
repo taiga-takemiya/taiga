@@ -40,6 +40,10 @@ _ELEVATED = (
 )
 _LOCKED = "The screen is locked or showing a Windows security prompt. Wait for the user."
 _USER_MODIFIER = "The user is holding a modifier key; nothing was {done}."
+_USER_MODIFIER_HELD = (
+    "The user was holding a modifier key, so nothing was {done}: the screen may have changed meanwhile. "
+    "Look at it again before going on."
+)
 _CLIPBOARD_BUSY = "The clipboard is in use by another program."
 _CLIPBOARD_FAILED = "The clipboard could not be changed."
 _QUOTES_INSIDE = "Nothing was opened: {target!r} has quotes inside it. Give the name or path without quotes."
@@ -63,6 +67,9 @@ _REPLACED_KEEP = 16  # private or owned texts the backend replaced whose privacy
 _MONITOR_CACHE_S = 1.0
 _PROCESS_CACHE_S = 10.0  # elevation and executable name per process id
 _USER_MODIFIER_WAIT_S = 1.5
+_USER_MODIFIER_POLL_S = 0.01
+_USER_MODIFIER_GRACE_S = 0.05  # a modifier of the user's that comes up this soon only delays the input
+_OWN_RELEASE_LAG_S = 0.5  # how long a modifier the agent let go of may still read as down without being the user's
 _NO_FOREGROUND_WAIT_S = 0.3  # a switch between windows reports "no foreground window" briefly
 _CLIPBOARD_WAIT_S = 0.3
 _CLIPBOARD_RETRY_S = 0.03
@@ -169,6 +176,8 @@ class WindowsBackend(DesktopBackend):
         self._mss: Any = None
         self._last_input = UserInput(self._cursor() or (0, 0))
         self._held: dict[str, _Press] = {}
+        self._buttons: set[str] = set()  # mouse buttons the agent pressed and has not let go of
+        self._let_go: dict[str, float] = {}  # modifier the agent released -> when (``_wait_for_user_modifiers``)
         self._ime_off: list[int] = []  # IME windows switched off for the agent's input, to switch on again
         #: (token, private, owner) of what this backend put on the clipboard last
         self._clipboard_mark: tuple[bytes, bool, WindowInfo | None] | None = None
@@ -203,13 +212,21 @@ class WindowsBackend(DesktopBackend):
         this backend does all its work on its one thread; ``poll_user_input``, called from the
         takeover watchdog's thread, borrows the same awareness for its call (``_backend_dpi``),
         and so does the helper thread of the search for access keys.
-        The rectangles of the app's own windows, which the UI thread reads without the
-        correction, stay comparable: they come from DWMWA_EXTENDED_FRAME_BOUNDS, which Windows
-        never scales. Only where a thread cannot be made per-monitor aware (Windows before 10
-        1607, or a refusal) does the constructor refuse, with the reason in the log and the
-        app's general message on the screen: which monitors are scaled cannot be read reliably
-        from such a process (GetDpiForMonitor answers 96 or the system DPI there), and monitors
-        and scales change while the app runs, so going on would be right only by chance.
+
+        The UI thread keeps the process's awareness, so what it reads matches the backend's
+        coordinates only in part. The rectangles of the app's own windows come from
+        DWMWA_EXTENDED_FRAME_BOUNDS (``hayate.ui.native.window_rect``), which Windows does not
+        scale, but DWM has them only for a window that is shown. For one that is not shown yet
+        the UI falls back on GetWindowRect, which is scaled on that thread: the capture-exclusion
+        probe measures its windows before showing them, and the list of own windows is refreshed
+        on the Show event, which comes before the window is on the screen. Such a reading is in
+        physical pixels only when it is made inside ``win32.physical_pixels``.
+
+        Only where a thread cannot be made per-monitor aware (Windows before 10 1607, or a
+        refusal) does the constructor refuse, with the reason in the log and the app's general
+        message on the screen: which monitors are scaled cannot be read reliably from such a
+        process (GetDpiForMonitor answers 96 or the system DPI there), and monitors and scales
+        change while the app runs, so going on would be right only by chance.
         """
         if process in win32.PER_MONITOR_AWARENESS:
             return process
@@ -436,11 +453,13 @@ class WindowsBackend(DesktopBackend):
         self._wait_for_user_modifiers("clicked")
         self._check_pointer_target()
         self._send([win32.mouse_input(down)])
+        self._buttons.add(button)
 
     def mouse_up(self, button: MouseButton = "left") -> None:
         # Never waits for the user's modifiers: a release that failed would leave the button down.
         _down, up = win32.button_flags(button, self._buttons_swapped())
         self._send([win32.mouse_input(up)])
+        self._buttons.discard(button)
 
     def scroll(self, dx: int, dy: int) -> None:
         events = [win32.mouse_input(flags, data=data) for flags, data in win32.scroll_events(dx, dy)]
@@ -482,7 +501,7 @@ class WindowsBackend(DesktopBackend):
         if held is not None:
             self._send([held.down])  # already down: another key-down is an auto-repeat
             return
-        self._wait_for_user_modifiers()
+        self._wait_for_user_modifiers(cancelling=key == "esc" and bool(self._buttons))
         self._check_keyboard_target()
         press = self._plan_press(key)
         if (key == "space" or len(key) == 1) and not self._agent_modifiers() & {"ctrl", "alt", "win"}:
@@ -500,6 +519,11 @@ class WindowsBackend(DesktopBackend):
             return
         self._send(press.up_events())
         del self._held[key]
+        now = time.monotonic()
+        if key in win32.MODIFIER_VKS:
+            self._let_go[key] = now
+        if press.shift is not None:  # the Shift a shifted character was typed with
+            self._let_go["shift"] = now
 
     def type_text(self, text: str) -> None:
         steps = win32.text_to_events(text)
@@ -603,31 +627,61 @@ class WindowsBackend(DesktopBackend):
             held.add("shift")
         return held
 
-    def _wait_for_user_modifiers(self, done: str = "typed") -> None:
-        """Wait up to _USER_MODIFIER_WAIT_S until the human lets go of Ctrl, Alt, Shift and Win.
+    def _wait_for_user_modifiers(self, done: str = "typed", *, cancelling: bool = False) -> None:
+        """Hold the input back while the human holds Ctrl, Alt, Shift or Win, and refuse it if
+        they held one for more than a moment (unless it is ``cancelling``, see below).
 
-        Input sent meanwhile would mean something else: typed keys become shortcuts, a click
-        becomes Ctrl+click (adds to a selection, opens a link in a new tab), Shift+click
+        Input sent with such a key down would mean something else: typed keys become shortcuts,
+        a click becomes Ctrl+click (adds to a selection, opens a link in a new tab), Shift+click
         (extends a selection) or Alt+click, and the wheel zooms (Ctrl) or scrolls sideways
-        (Shift). The likely case is the push-to-talk key, Ctrl+Alt+Space held while the user
-        speaks the next request. Modifiers the agent holds itself (a Ctrl+click it asked for)
-        do not count. Raises ``BackendError`` saying that nothing was ``done``. Key releases,
+        (Shift). Going on once the key is up would not be safe either: the caller checked the
+        window under the point, the safety policy, the window that gets the keys and the
+        guard's stop before this call, and a held modifier means the user is busy right then.
+        Their shortcut can bring another window or tab under the point or to the keyboard
+        (Alt+Tab, Ctrl+Tab, Ctrl+W, Win+D), and taking the mouse with Shift down stops the run,
+        which this backend cannot see. The input therefore waits until the keys are up (at most
+        _USER_MODIFIER_WAIT_S), so that the caller's next look shows what the user did, and is
+        then refused all the same: ``BackendError`` saying that nothing was ``done``, after which
+        everything is looked at and checked afresh. Only a modifier that comes up within
+        _USER_MODIFIER_GRACE_S merely delays the input: the keys of a combination are let go a
+        moment apart, as the talk key's Ctrl+Alt after its Space, whose release lets the agent's
+        input go on (``RunGuard.check``). The Esc that cancels the agent's drag (``cancelling``:
+        Esc while a button the agent pressed is down) waits as well, but is never refused once
+        the keys are up: the button is let go right after it, also after a stop, and without the
+        Esc that would drop what is dragged wherever the pointer is.
+
+        Modifiers the agent holds itself (a Ctrl+click it asked for) do not count, and one it let
+        go of less than _OWN_RELEASE_LAG_S ago only delays: Windows updates the key state once
+        every low-level keyboard hook of other programs (hot key and overlay tools) has seen the
+        release, so a slow hook can keep the key down for a while after ``key_up``. Key releases,
         button releases and moves never wait: a release must always happen, and a move is the
         same with a modifier down. (The drop at the end of a drag takes the modifiers of that
         moment, so a modifier the user presses during a drag still changes the drop.)
         """
+        started = time.monotonic()
+        users_since: float | None = None  # when a modifier that can only be the user's was first seen down
+        while held := self._user_modifiers():
+            now = time.monotonic()
+            if users_since is None and held - self._just_let_go(now):
+                users_since = now
+            if now - started >= _USER_MODIFIER_WAIT_S:
+                raise BackendError(_USER_MODIFIER.format(done=done))
+            time.sleep(_USER_MODIFIER_POLL_S)
+        if not cancelling and users_since is not None and time.monotonic() - users_since > _USER_MODIFIER_GRACE_S:
+            raise BackendError(_USER_MODIFIER_HELD.format(done=done))
 
-        def released() -> bool:
-            ours = self._agent_modifiers()
-            return not any(
-                self._user32.GetAsyncKeyState(vk) & 0x8000
-                for name, vks in win32.MODIFIER_VKS.items()
-                if name not in ours
-                for vk in vks
-            )
+    def _user_modifiers(self) -> set[str]:
+        """The modifiers that Windows reports down and the agent does not hold itself."""
+        ours = self._agent_modifiers()
+        return {
+            name
+            for name, vks in win32.MODIFIER_VKS.items()
+            if name not in ours and any(self._user32.GetAsyncKeyState(vk) & 0x8000 for vk in vks)
+        }
 
-        if not _poll(released, _USER_MODIFIER_WAIT_S, 0.01):
-            raise BackendError(_USER_MODIFIER.format(done=done))
+    def _just_let_go(self, now: float) -> set[str]:
+        """The modifiers the agent released less than _OWN_RELEASE_LAG_S ago."""
+        return {name for name, released in self._let_go.items() if now - released < _OWN_RELEASE_LAG_S}
 
     def _check_keyboard_target(self) -> None:
         """Refuse to type on the lock screen or into a window that input cannot reach."""

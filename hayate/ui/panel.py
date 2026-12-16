@@ -177,7 +177,8 @@ class _Bar(DragArea):
         self.mark.hide()
         self.text = ElidedLabel()
         self.stop = button(S.STOP, "danger", focusable=False)
-        self.stop.setIcon(icons.icon("stop", "#FFFFFF", 12))
+        self._stop_icon_colour = ""
+        self._paint_stop_icon()
         self.stop.setFixedHeight(theme.ICON_BUTTON)
         self.expand = IconButton("expand", S.TIP_EXPAND)
         layout.addWidget(self.dot)
@@ -189,6 +190,18 @@ class _Bar(DragArea):
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         self.menu_requested.emit(event.globalPos())
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange) and hasattr(self, "stop"):
+            self._paint_stop_icon()  # the theme changed (a high-contrast theme's fill is not always dark)
+
+    def _paint_stop_icon(self) -> None:
+        """The icon in the colour of the button's text (white on our red, the theme's own in high contrast)."""
+        colour = theme.palette().on_fill
+        if colour != self._stop_icon_colour:
+            self._stop_icon_colour = colour
+            self.stop.setIcon(icons.icon("stop", colour, 12))
 
     def enterEvent(self, event: object) -> None:
         super().enterEvent(event)

@@ -17,11 +17,20 @@
 .PARAMETER NoPause
     終了時にキー入力を待ちません。
 #>
-[CmdletBinding()]
+# Not an advanced script ([CmdletBinding()]): it reads $input below, and Windows PowerShell hands the lines
+# of a redirected standard input to such a script as pipeline input, which an advanced script could not
+# bind to any parameter (the lines would be dropped with an error).
 param(
     [switch]$RemoveData,
     [switch]$NoPause
 )
+
+# Answers given on standard input (echo y| uninstall.bat, or a file in a test). A -File script that uses
+# $input gets the lines of a redirected standard input as its pipeline input: PowerShell reads all of
+# them before the script starts, so [Console]::In finds nothing left. Read-Answer takes them from here,
+# and falls back to [Console]::In for a host that leaves the stream to the script.
+$script:PipedAnswers = New-Object 'System.Collections.Generic.Queue[string]'
+foreach ($pipedLine in $input) { $script:PipedAnswers.Enqueue([string]$pipedLine) }
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -49,7 +58,11 @@ function Read-Answer {
     try {
         if ([Console]::IsInputRedirected) {
             Write-Host "${Prompt}: " -NoNewline
-            $line = [Console]::In.ReadLine()
+            if ($script:PipedAnswers.Count -gt 0) {
+                $line = $script:PipedAnswers.Dequeue()
+            } else {
+                $line = [Console]::In.ReadLine()
+            }
             Write-Host "$line"
             return $line
         }

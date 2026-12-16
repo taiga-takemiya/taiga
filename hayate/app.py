@@ -232,6 +232,7 @@ class HayateApp(QObject):
         self._summon_talking = False  # the summon key, held long, started listening: its release ends it
         self._summon_pending = False  # started a second time before this one had started
         self._elevation_told = False  # the warning about raised rights is given once a run
+        self._keys_down: set[str] = set()  # our hot keys held now: the agent's input waits meanwhile
         self.settings_dialog: Any = None  # created when first opened
 
         settings = store.get()
@@ -427,16 +428,37 @@ class HayateApp(QObject):
     def _on_hotkey_pressed(self, name: str) -> None:
         if self._closed:
             return
+        self._hold_agent(name)
         if name == SUMMON:
             self._summon_pressed()
         elif name == TALK:
             self.panel.start_talk()
 
     def _on_hotkey_released(self, name: str) -> None:
+        self._release_agent(name)  # also after shutdown: unregistering a held key reports it up
         if name == SUMMON:
             self._summon_released()
         elif name == TALK and not self._closed:
             self._talk_released()
+
+    def _hold_agent(self, name: str) -> None:
+        """One of our keys went down: the agent's input waits until it is up again.
+
+        Held, its Ctrl+Alt would join whatever the agent sends meanwhile: a click would arrive
+        as Ctrl+Alt+click, letters as Ctrl+Alt letters (AltGr characters on many layouts).
+        Holding the summon key is how the user talks, for as long as the sentence takes.
+        """
+        first = not self._keys_down
+        self._keys_down.add(name)
+        if first:
+            self._guarded("agent hold", self.controller.hold_for_user)
+
+    def _release_agent(self, name: str) -> None:
+        if name not in self._keys_down:
+            return
+        self._keys_down.discard(name)
+        if not self._keys_down:  # (both keys may be down at once: the last one up lets go)
+            self._guarded("agent hold", self.controller.release_user_hold)
 
     def _summon_pressed(self) -> None:
         """The summon key went down. Tapped, it shows or hides the panel; held long, it talks.

@@ -401,8 +401,9 @@ class SettingsDialog(QWidget):
             self.refresh_voice()
             self.move(self._position(avoid))
             # The real frame is known only once the window is up: correct a guess that was too small.
-            QTimer.singleShot(0, self._keep_on_screen)
-            QTimer.singleShot(250, self._keep_on_screen)
+            # (With the window as context: deleted meanwhile, at quit, the calls are dropped.)
+            QTimer.singleShot(0, self, self._keep_on_screen)
+            QTimer.singleShot(250, self, self._keep_on_screen)
         self.show()
         self.raise_()
         self.activateWindow()

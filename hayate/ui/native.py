@@ -39,6 +39,23 @@ ASFW_ANY = 0xFFFFFFFF  # AllowSetForegroundWindow: any process (the running Haya
 
 _HRESULT = ctypes.c_long  # plain integer: a failing HRESULT must not raise
 
+#: GetSysColor indices of the colours a Windows contrast theme sets, in its pairs: text on
+#: window, highlighted text on highlight, hyperlinks and disabled text on window. Windows 10
+#: and 11 support only these and the button pair (Microsoft's GetSysColor documentation).
+SYSTEM_COLOURS = (
+    ("window", 5),  # COLOR_WINDOW
+    ("window_text", 8),  # COLOR_WINDOWTEXT
+    ("highlight", 13),  # COLOR_HIGHLIGHT
+    ("highlight_text", 14),  # COLOR_HIGHLIGHTTEXT
+    ("gray_text", 17),  # COLOR_GRAYTEXT
+    ("hotlight", 26),  # COLOR_HOTLIGHT
+)
+
+TOKEN_QUERY = 0x0008
+TOKEN_ELEVATION_TYPE = 18  # TOKEN_INFORMATION_CLASS.TokenElevationType
+TOKEN_ELEVATION = 20  # TOKEN_INFORMATION_CLASS.TokenElevation
+ELEVATION_TYPE_DEFAULT = 1  # TokenElevationTypeDefault: no limited token beside this one (2 = full, 3 = limited)
+
 
 def is_windows() -> bool:
     return sys.platform == "win32"
@@ -46,17 +63,28 @@ def is_windows() -> bool:
 
 @functools.cache
 def _api() -> SimpleNamespace | None:
-    """user32 / dwmapi / shell32 with prototypes, or None off Windows."""
+    """user32 / dwmapi / shell32 / kernel32 / advapi32 with prototypes, or None off Windows."""
     if not is_windows():
         return None
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    # Instances of our own: the prototypes set here do not reach other modules' kernel32.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
     def proto(function, restype, *argtypes):
         function.restype = restype
         function.argtypes = list(argtypes)
 
+    proto(user32.GetSysColor, wintypes.DWORD, ctypes.c_int)
+    proto(kernel32.GetCurrentProcess, wintypes.HANDLE)
+    proto(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
+    proto(advapi32.OpenProcessToken, wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    proto(
+        advapi32.GetTokenInformation, wintypes.BOOL,
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
     proto(user32.SetWindowDisplayAffinity, wintypes.BOOL, wintypes.HWND, wintypes.DWORD)
     proto(user32.GetWindowRect, wintypes.BOOL, wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     proto(user32.GetForegroundWindow, wintypes.HWND)
@@ -69,7 +97,7 @@ def _api() -> SimpleNamespace | None:
     proto(dwmapi.DwmGetWindowAttribute, _HRESULT, wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
     proto(dwmapi.DwmFlush, _HRESULT)
     proto(shell32.SetCurrentProcessExplicitAppUserModelID, _HRESULT, wintypes.LPCWSTR)
-    return SimpleNamespace(user32=user32, dwmapi=dwmapi, shell32=shell32)
+    return SimpleNamespace(user32=user32, dwmapi=dwmapi, shell32=shell32, kernel32=kernel32, advapi32=advapi32)
 
 
 def _last_error() -> int:
@@ -216,6 +244,56 @@ def is_elevated() -> bool:
     except (AttributeError, OSError):
         log.debug("IsUserAnAdmin could not be asked", exc_info=True)
         return False
+
+
+def always_elevated() -> bool:
+    """Does every program of this user run with raised rights, Hayate started normally included?
+
+    So it is when Windows gives the account no limited token beside its full one: UAC is off
+    (EnableLUA 0), or it is Windows' built-in Administrator account. The token is then elevated
+    and its elevation type is "default"; started 「管理者として実行」 while UAC is on, the type is
+    "full", and a normal start helps. False off Windows, for a token that is not elevated, or
+    when Windows does not say.
+    """
+    api = _api()
+    if api is None:
+        return False
+    try:
+        token = wintypes.HANDLE()
+        if not api.advapi32.OpenProcessToken(api.kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+            return False
+        try:
+            elevated = _token_dword(api, token, TOKEN_ELEVATION)
+            return bool(elevated) and _token_dword(api, token, TOKEN_ELEVATION_TYPE) == ELEVATION_TYPE_DEFAULT
+        finally:
+            api.kernel32.CloseHandle(token)
+    except (AttributeError, OSError):
+        log.debug("the token's elevation type could not be read", exc_info=True)
+        return False
+
+
+def _token_dword(api: SimpleNamespace, token: wintypes.HANDLE, information: int) -> int | None:
+    """A DWORD-sized piece of information about a token (TokenElevation, TokenElevationType), or None."""
+    value, size = wintypes.DWORD(0), wintypes.DWORD(0)
+    if not api.advapi32.GetTokenInformation(token, information, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(size)):
+        return None
+    return int(value.value)
+
+
+def system_colours() -> dict[str, str] | None:
+    """Windows' system colours as "#RRGGBB", by the names of ``SYSTEM_COLOURS``; None off Windows.
+
+    While a contrast theme is on, these are the theme's own colours (what its settings page
+    calls background, text, selected text, hyperlink and inactive text).
+    """
+    api = _api()
+    if api is None:
+        return None
+    colours = {}
+    for name, index in SYSTEM_COLOURS:
+        value = int(api.user32.GetSysColor(index))  # a COLORREF: 0x00BBGGRR
+        colours[name] = f"#{value & 0xFF:02X}{(value >> 8) & 0xFF:02X}{(value >> 16) & 0xFF:02X}"
+    return colours
 
 
 def key_is_down(vk: int) -> bool:

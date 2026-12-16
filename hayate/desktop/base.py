@@ -169,7 +169,15 @@ class DesktopBackend(ABC):
 
     @abstractmethod
     def mouse_down(self, button: MouseButton = "left") -> None:
-        ...
+        """Press ``button`` where the pointer is.
+
+        Like ``scroll``, ``key_down`` and ``type_text``, it may refuse with ``BackendError`` and
+        send nothing where the input would not do what the caller checked it for: the Windows
+        backend refuses while the user holds Ctrl, Alt, Shift or Win, and also once they let go
+        of one they held for more than a moment, as the screen may have changed meanwhile.
+        Releases (``mouse_up``, ``key_up``) are never refused for that, nor is Esc while a button
+        the agent pressed is down, which cancels a drag before the button is let go.
+        """
 
     @abstractmethod
     def mouse_up(self, button: MouseButton = "left") -> None:

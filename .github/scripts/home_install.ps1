@@ -815,6 +815,29 @@ function Invoke-UninstallOldPhase {
     Test-LeftForCopy -Root $SecondRoot
 }
 
+function Write-StdinProbe {
+    # Notes how Windows PowerShell hands a redirected standard input to a -File script, which decides
+    # where the uninstaller finds an answer given that way: an advanced script reading [Console]::In,
+    # and a plain script reading $input (what uninstall.ps1 does). Notes only; the checks follow.
+    param([string]$AnswerFile)
+    $probes = [ordered]@{
+        'advanced script reading [Console]::In' = "[CmdletBinding()]`r`nparam()`r`n'redirected=' + [Console]::IsInputRedirected + ' line=[' + [Console]::In.ReadLine() + ']'"
+        'plain script reading $input'           = "param()`r`n`$lines = @(`$input)`r`n'redirected=' + [Console]::IsInputRedirected + ' lines=' + `$lines.Count + ' first=[' + (`$lines | Select-Object -First 1) + ']'"
+    }
+    $number = 0
+    foreach ($name in $probes.Keys) {
+        $number++
+        $probe = Join-Path $OutDir ('stdin-probe-{0}.ps1' -f $number)
+        [System.IO.File]::WriteAllText($probe, $probes[$name], $Utf8)
+        $log = Join-Path $OutDir ('stdin-probe-{0}.txt' -f $number)
+        $command = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $probe + '"'
+        $code = Invoke-Cmd -CommandLine $command -InputFile $AnswerFile -OutputFile $log -WorkingDirectory $OutDir -TimeoutSeconds 60
+        $text = ''
+        if (Test-Path -LiteralPath $log) { $text = ([System.IO.File]::ReadAllText($log)).Trim() }
+        Write-Note ('[stdin probe] {0} (exit code {1}): {2}' -f $name, $code, $text)
+    }
+}
+
 function Invoke-UninstallPhase {
     $ownBat = Join-Path $SecondRoot 'scripts\uninstall.bat'
     $command = [string](Get-RegistryValue $UninstallKey 'UninstallString')
@@ -832,6 +855,7 @@ function Invoke-UninstallPhase {
     Write-RunningNote
     $answer = Join-Path $OutDir 'answer-y.txt'
     [System.IO.File]::WriteAllText($answer, "y`r`n", [System.Text.Encoding]::ASCII)
+    Write-StdinProbe $answer
     $log = Join-Path $OutDir 'uninstall-b.txt'
     $code = Invoke-Cmd -CommandLine $command -InputFile $answer -OutputFile $log -WorkingDirectory (Join-Path $env:SystemRoot 'System32') -TimeoutSeconds 180
     Write-Check ($code -eq 0) ('the uninstaller, started as Settings → Apps starts it and answered with "y" on standard input, finished (exit code {0})' -f $code) (Get-LogTail $log)

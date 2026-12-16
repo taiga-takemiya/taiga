@@ -8,7 +8,9 @@ import sys
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QFocusEvent, QFontMetricsF, QHelpEvent, QInputMethodEvent, QMouseEvent
+from PySide6.QtGui import (
+    QColor, QEnterEvent, QFocusEvent, QFontMetricsF, QHelpEvent, QInputMethodEvent, QMouseEvent, QPalette,
+)
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
 from hayate import strings as S_CORE
@@ -133,10 +135,12 @@ def themed(qapp):
     theme.apply_theme(qapp, dark=True)
     yield
     if not state[0]:
-        try:
-            qapp.styleHints().colorSchemeChanged.disconnect(theme._on_scheme_changed)
-        except (RuntimeError, TypeError):
-            pass
+        hints = theme._accessibility_hints()
+        for signal in (qapp.styleHints().colorSchemeChanged, *([hints.contrastPreferenceChanged] if hints else [])):
+            try:
+                signal.disconnect(theme._on_scheme_changed)
+            except (RuntimeError, TypeError):
+                pass
         qapp.setProperty(theme._CONNECTED, False)
     theme._forced, theme._current = state[1], state[2]
     qapp.setStyleSheet("")
@@ -3912,6 +3916,88 @@ def test_panel_repaints_in_the_other_scheme(make, qapp):
     light = panel.grab().toImage().pixelColor(5, 5).name().upper()
     theme.apply_theme(qapp, dark=True)
     assert (dark, light) == (theme.DARK.bg, theme.LIGHT.bg)
+
+
+def night_sky() -> QPalette:
+    """The colours of Windows 11's high-contrast theme 「夜空」, as Qt reads them from the system."""
+    system = QPalette()
+    roles = QPalette.ColorRole
+    for role, colour in (
+        (roles.Window, "#000000"), (roles.WindowText, "#FFFFFF"), (roles.Base, "#000000"), (roles.Text, "#FFFFFF"),
+        (roles.Button, "#000000"), (roles.ButtonText, "#FFFFFF"), (roles.Highlight, "#8EE3F0"),
+        (roles.HighlightedText, "#263B50"), (roles.Link, "#FFFF00"),
+    ):
+        system.setColor(role, QColor(colour))
+    system.setColor(QPalette.ColorGroup.Disabled, roles.WindowText, QColor("#A6A6A6"))
+    return system
+
+
+def test_a_high_contrast_theme_gives_its_own_colours():
+    """wi-15: the theme's pairs only (no tints, no colours of ours), signal colours as text."""
+    p = theme.high_contrast_palette(night_sky())
+    assert p.high_contrast and p.dark
+    assert (p.bg, p.surface, p.field, p.text, p.muted, p.border) == ("#000000",) * 3 + ("#FFFFFF",) * 3
+    assert (p.ok, p.warn, p.danger) == ("#FFFFFF",) * 3  # the words and icons say which state it is
+    assert (p.accent, p.accent_fill, p.danger_fill, p.on_fill) == ("#FFFF00", "#8EE3F0", "#8EE3F0", "#263B50")
+    assert p.disabled == "#A6A6A6"  # the theme's GrayText
+    assert p.tint(p.warn) == p.bg and p.tint_border(p.accent) == p.text
+    sheet = theme.style_sheet(p)
+    assert "#8EE3F0" in sheet and theme.LIGHT.accent_fill not in sheet and theme.DARK.surface not in sheet
+    # The ordinary palettes are as before.
+    assert not theme.LIGHT.high_contrast and theme.LIGHT.disabled != theme.LIGHT.gray
+
+
+def test_the_app_follows_a_high_contrast_theme_while_it_is_on(qapp, monkeypatch):
+    """wi-15: switched on in Windows, the panel takes the theme's colours; switched off, ours again."""
+    monkeypatch.setattr(theme, "_forced", None)
+    monkeypatch.setattr(theme, "_system_is_dark", lambda: False)
+    on = [True]
+    monkeypatch.setattr(theme, "_system_wants_high_contrast", lambda: on[0])
+    system = night_sky()
+    monkeypatch.setattr(qapp, "palette", lambda *args: system)
+    bar = panel_module._Bar()
+    bar.ensurePolished()  # as in a panel that has been shown
+    try:
+        assert bar._stop_icon_colour == theme.DARK.on_fill  # white on our red
+        theme._on_scheme_changed()  # what Qt's contrastPreferenceChanged runs
+        assert theme.palette().high_contrast and theme.palette().bg == "#000000"
+        assert "#8EE3F0" in qapp.styleSheet()
+        assert bar._stop_icon_colour == "#263B50"  # the theme's text on its highlight, as the label
+        on[0] = False
+        theme._on_scheme_changed()
+        assert theme.palette() is theme.LIGHT and bar._stop_icon_colour == theme.LIGHT.on_fill
+    finally:
+        bar.deleteLater()
+        monkeypatch.undo()
+        theme.apply_theme(qapp, dark=True)  # (this module's look)
+
+
+def test_the_contrast_preference_can_be_asked_again_and_again(qapp, monkeypatch):
+    """PySide6 marks the hints deleted with the style hints they came from: they are held for it."""
+    monkeypatch.setattr(theme, "_style_hints", [])
+    for _ in range(3):
+        hints = theme._accessibility_hints()
+        if hints is None:
+            pytest.skip("Qt before 6.10 has no accessibility hints")
+        assert hints.contrastPreference() in tuple(Qt.ContrastPreference)  # not "already deleted"
+        del hints
+        assert theme._system_wants_high_contrast() is False  # (no high-contrast theme here)
+
+
+def test_the_contrast_preference_is_asked_of_qt(monkeypatch):
+    class Hints:
+        preference = Qt.ContrastPreference.HighContrast
+
+        def contrastPreference(self):  # noqa: N802 (Qt name)
+            return self.preference
+
+    hints = Hints()
+    monkeypatch.setattr(theme, "_accessibility_hints", lambda: hints)
+    assert theme._system_wants_high_contrast() is True
+    hints.preference = Qt.ContrastPreference.NoPreference
+    assert theme._system_wants_high_contrast() is False
+    monkeypatch.setattr(theme, "_accessibility_hints", lambda: None)  # Qt before 6.10
+    assert theme._system_wants_high_contrast() is False
 
 
 # ================================================================================== icons

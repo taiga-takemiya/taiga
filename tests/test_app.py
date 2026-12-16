@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QLockFile, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QLockFile, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 
 import hayate.__main__ as cli
@@ -28,22 +28,29 @@ from hayate.config import Settings, SettingsStore
 from hayate.desktop.fake import FakeBackend
 from hayate.events import (
     AssistantText,
+    ConfirmRequested,
     Notice,
     Phase,
     PhaseChanged,
     PointerFeedback,
+    QuestionAsked,
+    RequestClosed,
     SessionReady,
     TaskFinished,
     TaskStarted,
+    UsageChanged,
 )
 from hayate.ui import autostart, native
 from hayate.ui import settings_dialog as sd
 from hayate.ui import shell_strings as T
+from hayate.ui import strings as S
 from hayate.ui.bridge import ExclusionProbe
 from hayate.ui.effects import PointerEffects, ScreenBorder
 from hayate.ui.hotkeys import HotkeyManager, parse_hotkey
 from hayate.ui.panel import Panel, PanelActions
+from hayate.ui.widgets import ConfirmCard, ErrorCard, QuestionCard, SignInCard
 from hayate.voice.controller import VoiceInput
+from support.cleanup import delete_app, parentless
 from support.standins import assert_satisfies, assert_stands_in_for, differences
 
 on_windows = sys.platform == "win32"
@@ -266,13 +273,9 @@ class World:
         return shell
 
     def close(self) -> None:
+        """Shut each app down and delete what it made (TQ-05): nothing piles up for the next tests."""
         for shell in self.shells:
-            shell.shutdown()
-            shell.panel.deleteLater()
-            for window in shell.border.windows():  # the real border's strips have no parent
-                window.deleteLater()
-            if shell.settings_dialog is not None:
-                shell.settings_dialog.deleteLater()
+            delete_app(shell)
 
 
 @pytest.fixture
@@ -324,6 +327,24 @@ def test_what_the_app_sets_on_the_panel_is_what_the_real_panel_reads(world, qtbo
     world.parts_panel = app_module._make_panel
     shell = world.build(first_run_done=True)
     assert shell.panel.hotkey_in_use == shell.hotkey_registered
+
+
+def test_closing_the_world_deletes_what_its_apps_made(qapp, tmp_path, monkeypatch):
+    """TQ-05: the apps of a test (real panel, border and settings window included) go with it."""
+    import shiboken6
+
+    monkeypatch.setenv("HAYATE_HOME", str(tmp_path))
+    monkeypatch.setattr(sd, "missing_voice_packages", lambda: [])
+    monkeypatch.setattr(sd, "_model_installed", lambda: True)
+    made = World(tmp_path)
+    made.parts_panel, made.parts_border = app_module._make_panel, app_module._make_border
+    shell = made.started(first_run_done=True, show_screen_border=True)
+    shell.open_settings()
+    objects = parentless(shell) + [shell.hotkeys, shell.tray, shell.bridge]
+    assert shell.settings_dialog in objects and shell.tray.menu in objects and shell.panel in objects
+    made.close()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert [o for o in objects if shiboken6.isValid(o)] == []
 
 
 def test_the_fake_controller_refuses_what_agent_controller_has_not(world):
@@ -678,6 +699,42 @@ def test_a_held_summon_key_at_shutdown_ends_quietly(world, qtbot):
     assert not other._hold_timer.isActive()
     qtbot.wait(app_module.LONG_PRESS_MS + 100)
     assert "start_talk" not in other.panel.calls
+
+
+def holds(shell: HayateApp) -> list[str]:
+    return [call for call in shell.controller.calls if call in ("hold_for_user", "release_user_hold")]
+
+
+@pytest.mark.parametrize("long", [False, True], ids=["tap", "long press"])
+def test_the_agents_input_waits_while_the_summon_key_is_down(world, qtbot, long):
+    """Its Ctrl+Alt would join the agent's clicks and keys: they wait until the key is up."""
+    shell = world.started(first_run_done=True)
+    press(world, shell, "summon")
+    assert holds(shell) == ["hold_for_user"]
+    if long:
+        hold_long(qtbot, shell)  # talking meanwhile
+    let_go(world, qtbot, shell, "summon")
+    assert holds(shell) == ["hold_for_user", "release_user_hold"]
+
+
+def test_with_both_keys_down_the_last_one_up_lets_the_agent_go_on(world, qtbot):
+    shell = world.started(first_run_done=True, hotkey_talk="ctrl+alt+v")
+    press(world, shell, "summon")
+    press(world, shell, "talk")
+    assert holds(shell) == ["hold_for_user"]
+    let_go(world, qtbot, shell, "summon")
+    assert holds(shell) == ["hold_for_user"]  # the talk key is still down
+    let_go(world, qtbot, shell, "talk")
+    assert holds(shell) == ["hold_for_user", "release_user_hold"]
+
+
+def test_a_key_held_at_shutdown_lets_the_agent_go_and_none_holds_it_after(world, qtbot):
+    shell = world.started(first_run_done=True)
+    press(world, shell, "summon")
+    shell.shutdown()  # the manager reports the key as up: the agent's shutdown is not kept waiting
+    assert holds(shell) == ["hold_for_user", "release_user_hold"]
+    shell._on_hotkey_pressed("summon")  # (a late WM_HOTKEY)
+    assert holds(shell) == ["hold_for_user", "release_user_hold"]
 
 
 def test_a_taken_hot_key_is_announced_once_at_start(world):
@@ -1314,6 +1371,77 @@ def test_the_real_panel_starts_a_new_conversation_exactly_once(world):
     shell.tray.new_conversation_requested.emit()
     # Through Panel.new_conversation() once the panel has it, directly before that; never twice.
     assert shell.controller.calls.count("new_conversation") == 1
+
+
+def real_panel_app(world: World) -> HayateApp:
+    """The app with the real panel, signed in with a plan and ready."""
+    world.parts_panel = app_module._make_panel
+    shell = world.started(first_run_done=True, voice_enabled=False)
+    shell.bridge(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
+    shell.bridge(PhaseChanged(Phase.IDLE))
+    return shell
+
+
+def test_the_real_panels_sign_in_buttons_reach_the_agent(world):
+    """TQ-02: サインインする on the real panel's card opens the sign-in at the controller, through the app."""
+    shell = real_panel_app(world)
+    shell.bridge(PhaseChanged(Phase.NEEDS_LOGIN, "サインインが必要です。"))
+    card = shell.panel._card
+    assert isinstance(card, SignInCard) and card.login.text() == "サインインする"
+    card.login.click()
+    assert shell.controller.calls[-1] == "open_login"
+    card.recheck.click()
+    assert shell.controller.calls[-1] == "recheck_login"
+    shell.bridge(PhaseChanged(Phase.ERROR, "Claude に接続できませんでした。"))
+    card = shell.panel._card
+    assert isinstance(card, ErrorCard)
+    card.retry.click()  # the error card's retry checks again
+    assert shell.controller.calls[-1] == "recheck_login"
+
+
+def test_a_step_denied_on_the_real_panel_is_refused_at_the_agent(world):
+    """TQ-11: 「許可しない」 answers the agent's question with no."""
+    shell = real_panel_app(world)
+    shell.bridge(TaskStarted(1, "通知の履歴を消して"))
+    shell.bridge(ConfirmRequested(7, "すべて削除", "1. クリック 「すべて削除」", "model"))
+    shell.bridge(PhaseChanged(Phase.CONFIRMING))
+    card = shell.panel._card
+    assert isinstance(card, ConfirmCard) and shell.panel._view == "full"
+    card.deny.click()
+    assert shell.controller.calls[-1] == ("answer_confirm", 7, False)
+    assert not card.approve.isEnabled()  # one answer only
+
+
+def test_a_question_answered_on_the_real_panel_reaches_the_agent(world):
+    """TQ-11: a typed answer and a chosen option go to the agent with the question's number."""
+    shell = real_panel_app(world)
+    shell.bridge(TaskStarted(2, "メールを送って"))
+    shell.bridge(QuestionAsked(9, "宛先を教えてください", ("田中さん", "佐藤さん")))
+    card = shell.panel._card
+    assert isinstance(card, QuestionCard)
+    card.field.setText("  総務の鈴木さん ")
+    card.send.click()
+    assert shell.controller.calls[-1] == ("answer_question", 9, "総務の鈴木さん")
+    shell.bridge(RequestClosed(9))
+    shell.bridge(QuestionAsked(10, "件名はどうしますか？", ("打ち合わせの件", "ご相談")))
+    shell.panel._card.option_buttons[1].click()
+    assert shell.controller.calls[-1] == ("answer_question", 10, "ご相談")
+
+
+def test_the_real_panel_shows_a_plan_limit_and_paid_extra_usage(world):
+    """TQ-11: the status line says when the plan's limit is reached and when extra usage is paid for."""
+    shell = real_panel_app(world)
+    line = shell.panel._status_line
+    assert line.plan.text() == "プラン内で動作中（Claude Max）・Sonnet"
+    resets = int(time.time()) + 3600
+    shell.bridge(UsageChanged("rejected", "five_hour", None, resets))
+    assert line.usage.text() == "5時間枠 上限に到達" and line.usage.property("tone") == "danger"
+    assert line.usage.toolTip() == S.reset_tip(resets) and "にリセットされます" in line.usage.toolTip()
+    shell.bridge(UsageChanged("allowed_warning", "overage", 0.2, None, True))
+    assert line.plan.text() == "追加利用（課金）で動作中・Sonnet"  # never "プラン内" while it costs money
+    assert line.plan.toolTip() == S.OVERAGE_TIP and line.usage.text() == ""
+    shell.bridge(UsageChanged("allowed", "five_hour", 0.1, None, False))
+    assert line.plan.text() == "プラン内で動作中（Claude Max）・Sonnet" and line.usage.text() == "5時間枠 10%"
 
 
 def test_settings_open_from_the_panel_and_the_tray(world):

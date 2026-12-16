@@ -34,6 +34,7 @@ from hayate.ui import shell_strings as T
 from hayate.ui.bridge import _native_rect
 from hayate.ui.panel import Panel
 from hayate.ui.widgets import ConfirmCard
+from support.cleanup import delete_app
 from support.desk import Rig, Target, colour_close, note, shot, user_click, user_keys
 from support.scripted import PLAN_AUTH, Hub, assistant, tool_use
 
@@ -222,10 +223,7 @@ class AppRig(Rig):
         self._closed = True
         for name in list(self._gates):
             self.release(name)
-        self.shell.shutdown()
-        self.panel.deleteLater()
-        if self.shell.settings_dialog is not None:
-            self.shell.settings_dialog.deleteLater()
+        delete_app(self.shell)  # (TQ-05) the app, its windows and its tray menu go with the test
         QApplication.processEvents()
 
 

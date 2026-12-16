@@ -57,7 +57,6 @@ OUTCOME_STOPPED = "停止しました"
 OUTCOME_TAKEOVER = "マウス操作を検知したので停止しました"
 OUTCOME_ESCAPE = "Escキーで停止しました"
 OUTCOME_MAX_STEPS = "手順が上限（{n}回）に達したので中断しました。続ける場合は「続けて」と入力してください。"
-OUTCOME_ERROR = "エラーで中断しました: {message}"
 
 # ---- session / account ----------------------------------------------------------
 NEED_LOGIN = "Claude にサインインしていません。サインインしてください。"
@@ -130,17 +129,13 @@ STOPPED_FOR_PLAN_ONLY = (
 )
 LIMIT_WARNING_PLAIN = "プランの利用上限が近づいています。"
 CREDITS_ENABLED_NOTE = " 使用量クレジットがオンになっているため、上限を超えると課金に切り替わります（「プラン内のみで使う」がオンならハヤテは切り替わりを検知した時点で停止します）。"
-CLI_NOT_FOUND = "Claude Code が見つかりません。README の手順でインストールしてください。"
+CLI_NOT_FOUND = "Claude Code が見つかりません。ハヤテを終了してから、ハヤテのフォルダーの scripts\\install.bat をもう一度実行してください。"
 SESSION_LOST = "Claude との接続が切れました。再接続しています…"
-CONNECT_FAILED = "Claude を起動できませんでした: {message}"
 NO_RESPONSE = "Claude から応答がありません。通信環境を確認して、もう一度お試しください。"
-DESKTOP_INIT_FAILED = "画面操作の準備に失敗しました: {message}"
-DESKTOP_ERROR = "画面を取得できませんでした: {message}"
 DESKTOP_NOT_RESPONDING = "画面の操作が応答しません。操作先のアプリが固まっていないか確認して、もう一度お試しください。"
 LOGIN_EXPIRING = "Claude のサインインの有効期限があと{days}日ほどで切れます。設定の「サインインし直す」から更新してください。"
 LOGIN_EXPIRING_SOON = "Claude のサインインの有効期限がまもなく（1日以内に）切れます。設定の「サインインし直す」から更新してください。"
 LOGIN_EXPIRED = "Claude のサインインの有効期限が切れています。設定の「サインインし直す」からサインインし直してください。"
-LOGIN_COMMAND_HINT = "サインイン用の画面を開けませんでした。ターミナルで次のコマンドを実行してください:\n{command}"
 LOGIN_STARTED = "ブラウザーでサインインを完了してください。完了すると自動的に使えるようになります。"
 NOT_READY = "まだ準備ができていません。少し待ってからもう一度お試しください。"
 PLAN_LOGIN_OK = "プランのサインインで動作しています"
@@ -198,18 +193,15 @@ CONFIRM_PASSWORD_INPUT_DETAIL = "「{window}」のパスワード欄に次のと
 CONFIRM_COMMAND_BOX_PASTE = "コマンドを貼り付けます"
 INPUT_RUNS_NOTE = "⏎ の位置で Enter キーが押され、その行の内容（前から入力されていた分も含みます）がコマンドとして実行されます。"
 INPUT_SUBMIT_NOTE = "⏎ の位置で Enter キーが押され、入力した内容が送信されます。"
-INPUT_KEYS_NOTE = "[ ] で囲んだものはキー操作です（入力中の内容の編集や、前に入力した内容の呼び出しなど）。"
 INPUT_CLIPBOARD_NOTE = "［クリップボードの内容］の位置には、そのときクリップボードにある内容が入ります。"
 INPUT_MASK_NOTE = "キーで入力する文字は●で示しています。"
 INPUT_UNSURE_NOTE = "心当たりがなければ「やめる」を選んでください。"
 INPUT_BOX_CONTENT = "入力欄の今の内容: {value}"
 CLIPBOARD_PLACEHOLDER = "［クリップボードの内容］"
 BLOCK_INPUT_TOO_LONG = "コマンドやパスワードとして一度に入力できるのは {limit} 文字までです（{n} 文字ありました）"
-CONFIRM_OPEN_NO_FOLDER_DETAIL = "次のフォルダーは見つかりませんでした。開くと、同じ名前のプログラム（.exe、.bat、ショートカットなど）が実行されることがあります:\n{target}"
 CONFIRM_OPEN_SAME_NAME_DETAIL = "次の場所を開くと:\n{target}\n同じ名前の次のプログラムが実行されることがあります:\n{program}"
 # ---- round 2B (policy) ----
-# V3-03: keys are now shown in 【 】, which typed or pasted text cannot produce; this replaces the
-# text of INPUT_KEYS_NOTE above (same name, so every user of it gets the new legend).
+# V3-03: keys are shown in 【 】, which typed or pasted text cannot produce.
 INPUT_KEYS_NOTE = "【 】で囲んだものはキー操作です（【Space】は空白の入力、ほかは入力中の内容の編集、前に入力した内容の呼び出し、メニューを開く操作など）。[ ] はそのまま入力される文字です。"
 INPUT_MARKS_NOTE = "入力する文字のうち、キー操作や［クリップボードの内容］などの表示とまぎらわしい記号は � で示しています。"
 SELECTION_PLACEHOLDER = "［選択中の文字列］"
@@ -257,7 +249,6 @@ PRIVATE_PASTE_WHERE = "「{window}」に"
 PRIVATE_PASTE_NOTE = "クリップボードの内容は保護されたもの（パスワード管理ソフトなどがコピーしたもの）です。貼り付けると画面に表示され、Claude にも見えます。"
 # ---- round 2B (session) ----
 # What went wrong, in Japanese, and what to do; the technical detail goes to the log only.
-# These replace OUTCOME_ERROR, CONNECT_FAILED, DESKTOP_INIT_FAILED, DESKTOP_ERROR and LOGIN_COMMAND_HINT above.
 INTERNAL_ERROR = "ハヤテの内部でエラーが起きたため、依頼を中断しました。もう一度お試しください。"
 INTERNAL_ERROR_RESTART = "ハヤテの内部でエラーが起きたため、依頼を受け付けられなくなりました。ハヤテを起動し直してください。"
 DESKTOP_SETUP_FAILED = "画面を操作する準備ができませんでした。ハヤテを起動し直してください。"

@@ -2184,3 +2184,156 @@ def test_more_everyday_entries_of_a_programs_menu():
     assert p.check_click(button("Ctrl+C", role="MenuItem"), POPUP, paste_into=target).title == S.CONFIRM_PROGRAM_MENU_ENTRY.format(name="Ctrl+C")
     assert p.check_click(button("", role="MenuItem"), POPUP, paste_into=target).allowed  # no name: nothing to say
 
+
+# ---- V1-16: the send keys of a message app whose focus cannot be read ---------------------------------
+#: A focus that is no control: none reported (UI Automation gave none; the X11 backend reports none at all),
+#: Chromium's placeholder before its accessibility tree exists, the window or a pane of a program that draws
+#: its own controls, a role UI Automation does not name.
+UNREAD_FOCUS = [None, ElementInfo(name="Chrome Legacy Window", role="Pane"), ElementInfo(name="", role="Pane"),
+                ElementInfo(name="LINE", role="Window"), ElementInfo(name="", role="Custom"), ElementInfo(name="入力", role="")]
+
+
+@pytest.mark.parametrize("focus", UNREAD_FOCUS)
+def test_the_send_keys_of_a_chat_app_ask_where_the_focus_cannot_be_read(focus):
+    """S23b: Enter sent the message of a chat app whose box UI Automation did not report, with no question."""
+    p = Policy()
+    for window in (SLACK, win("general - Acme - Slack", "slack"), win("general - Acme - Slack - Google Chrome", "chrome.exe"),
+                   win("LINE", "LINE.exe"), win("Chatwork", "Chatwork.exe")):
+        for combo in ("enter", "ctrl+enter"):
+            v = p.check_key(key(combo), window, focus)
+            assert (v.kind, v.title) == ("confirm", S.CONFIRM_SEND_MESSAGE), (window.title, combo)
+            assert v.detail == S.CONFIRM_SEND_MESSAGE_UNREAD.format(window=window.title)
+            assert not v.batch_may_cover and not v.for_model  # the card cannot show what such a box holds
+        typed = p.check_type("了解です\n", window, focus)
+        assert typed.detail == "\n".join([S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=window.title, text="了解です"),
+                                          S.SEND_MESSAGE_MORE_NOTE]), window.title
+        run = p.check_keyboard(["了解", "です", key("enter")], window, focus)
+        assert run.detail == typed.detail and not run.batch_may_cover
+        assert p.check_type("了解です", window, focus).allowed  # typing alone sends nothing
+    assert p.check_key(key("shift+enter"), win("Chatwork", "Chatwork.exe"), focus).title == S.CONFIRM_SEND_MESSAGE
+    assert p.check_key(key("alt+enter"), win("LINE", "LINE.exe"), focus).title == S.CONFIRM_SEND_MESSAGE
+    for combo in ("shift+enter", "alt+enter", "tab", "ctrl+a", "space", "escape"):  # a line break, other keys
+        assert p.check_key(key(combo), SLACK, focus).allowed, combo
+
+
+@pytest.mark.parametrize("focus", UNREAD_FOCUS)
+def test_the_send_keys_of_a_mail_app_ask_where_the_focus_cannot_be_read(focus):
+    """The whole mail is sent: the question says so (whatever field had the focus)."""
+    p = Policy()
+    for window in (win("見積もりの件 - メッセージ (HTML)", "OUTLOOK.EXE"), win("作成: 見積もり - Thunderbird", "thunderbird"),
+                   win("受信トレイ (3) - taro@gmail.com - Gmail - Google Chrome", "chrome.exe")):
+        for combo in ("ctrl+enter", "alt+s", "alt+shift+s"):
+            v = p.check_key(key(combo), window, focus, controls=None)  # the send rule comes before an unknown access key
+            assert (v.title, v.detail) == (S.CONFIRM_SEND_MESSAGE, S.CONFIRM_SEND_MAIL_DETAIL.format(window=window.title)), combo
+            assert not v.batch_may_cover
+        for combo in ("enter", "shift+enter", "ctrl+s"):  # Enter is a line break in a mail
+            assert p.check_key(key(combo), window, focus).allowed, combo
+        assert p.check_type("一行目\n二行目\n", window, focus).allowed
+
+
+def test_a_focus_that_cannot_be_read_elsewhere_sends_nothing():
+    """Only a message app's send keys ask: in other programs, and where the box can be read, nothing changes."""
+    p = Policy()
+    for window in (win(), win("Google - Google Chrome", "chrome.exe"), win("Slack 導入メモ - メモ帳", "notepad.exe"), explorer(),
+                   win("Slack 運用ルール - Google ドキュメント - Google Chrome", "chrome.exe"), CODE, None):
+        for focus in UNREAD_FOCUS:
+            for combo in ("enter", "ctrl+enter"):
+                assert p.check_key(key(combo), window, focus).allowed, (window, focus, combo)
+            assert p.check_type("hello\n", window, focus).allowed, (window, focus)
+    # in a chat app a control that can be read and is no message box keeps its rules (a group is page content)
+    for focus in (ElementInfo(name="検索", role="Edit", value="議事録"), ElementInfo(name="Search Acme", role="ComboBox"),
+                  ElementInfo(name="メッセージ", role="Text", value="hi"), item("# general"), button("キャンセル"),
+                  ElementInfo(name="", role="Group"), ElementInfo(name="メッセージ一覧", role="List")):
+        assert p.check_key(key("enter"), SLACK, focus).allowed, focus
+        assert p.check_type("hello\n", SLACK, focus).allowed, focus
+    assert p.check_key(key("enter"), SLACK, button("送信")).title == S.CONFIRM_RISKY_CLICK.format(name="送信")  # by its name
+    # a box that can be read keeps its question, which the card may answer (the executor checks what it showed)
+    v = p.check_key(key("enter"), SLACK, MESSAGE)
+    assert v.detail == S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=SLACK.title, text=MESSAGE.value) and v.batch_may_cover
+    assert p.check_key(key("enter"), SLACK, ElementInfo(name="メッセージ", role="Edit")).batch_may_cover  # unread value: as before
+    vault = Policy(["Slack"]).check_key(key("enter"), SLACK, None)
+    assert vault.kind == "block" and vault.for_model == FOR_MODEL_PROTECTED
+
+
+def test_a_self_drawn_control_named_like_a_command_is_asked_about_by_its_name():
+    """A custom element (or one of no role) named 「削除」 is that control, not a box that cannot be read: the
+    question says what Enter does there, so a yes to 「メッセージを送信します」 can never press 「削除」."""
+    p = Policy()
+    for window in (SLACK, win("LINE", "LINE.exe"), win("見積もりの件 - メッセージ (HTML)", "OUTLOOK.EXE")):
+        for role in ("Custom", ""):
+            for name in ("削除", "メッセージを削除", "送信"):
+                for combo in ("enter", "ctrl+enter"):
+                    v = p.check_key(key(combo), window, ElementInfo(name=name, role=role))
+                    assert v.title == S.CONFIRM_RISKY_CLICK.format(name=name), (window.title, role, name, combo)
+    focus = ElementInfo(name="削除", role="Custom")
+    assert p.check_keyboard(["了解\n"], SLACK, focus).title == S.CONFIRM_RISKY_CLICK.format(name="削除")  # the typed line break
+    assert p.check_key(key("enter"), SLACK, ElementInfo(name="削除", role="Pane")).title == S.CONFIRM_SEND_MESSAGE  # a pane is no control
+
+
+# ---- VS Code's command palette opened from its integrated terminal ------------------------------------
+#: The palette's box: Ctrl+Shift+P and F1 move the focus there, while the menu's target stays the terminal.
+PALETTE_BOX = ElementInfo(name="実行するコマンドの名前を入力してください", role="ComboBox", value=">")
+SHELL = ElementInfo(name="Terminal 1, pwsh", role="Edit")
+
+
+def test_enter_in_the_palette_of_the_vs_code_terminal_asks_what_paste_would_put_in():
+    """Enter there runs the highlighted command, which may be "Terminal: Paste into Active Terminal"."""
+    p = Policy()
+    target = (CODE, SHELL)
+    english = ElementInfo(name="Type the name of a command to run.", role="Edit", value=">paste")
+    for box in (PALETTE_BOX, english, ElementInfo(name="", role="ComboBox")):
+        for combo in ("enter", "ctrl+enter", "shift+enter", "alt+enter"):  # VS Code's quick pick accepts with each
+            v = p.check_key(key(combo), CODE, box, clipboard=CLIP, paste_into=target)
+            assert (v.kind, v.title) == ("confirm", S.CONFIRM_COMMAND_BOX_PASTE), (box.name, combo)
+            assert v.detail.split("\n")[1] == "rd /s /q C:\\data⏎" and v.detail.endswith(S.MENU_KEY_PASTE_NOTE)
+            assert not v.batch_may_cover
+    # the executor asks about Enter there with check_keyboard (V1-07) and shows the clipboard once it is asked for
+    unknown = p.check_keyboard([key("enter")], CODE, PALETTE_BOX, paste_into=target)
+    assert S.CLIPBOARD_PLACEHOLDER in unknown.detail and S.INPUT_CLIPBOARD_NOTE in unknown.detail
+    run = p.check_keyboard(["paste", key("enter")], CODE, PALETTE_BOX, clipboard=CLIP, paste_into=target)
+    assert run.title == S.CONFIRM_COMMAND_BOX_PASTE and "rd /s /q C:\\data⏎" in run.detail
+    for text in ("paste\n", "paste\r"):  # a typed line break is Enter
+        assert p.check_type(text, CODE, PALETTE_BOX, paste_into=target).title == S.CONFIRM_COMMAND_BOX_PASTE, repr(text)
+    # Enter on the palette's row, where the focus may be reported instead, had that question already
+    row = item("Terminal: Paste into Active Terminal")
+    assert p.check_key(key("enter"), CODE, row, clipboard=CLIP, paste_into=target).detail == run.detail
+    # typing there only filters the list: nothing is asked until a command runs
+    assert p.check_type("Terminal: Paste", CODE, PALETTE_BOX, paste_into=target).allowed
+    for combo in ("p", "shift+p", "space", "down", "backspace", "ctrl+v", "tab", "escape", "win+enter"):
+        assert p.check_key(key(combo), CODE, PALETTE_BOX, clipboard=CLIP, paste_into=target).allowed, combo
+
+
+def test_other_text_boxes_near_the_vs_code_terminal_keep_their_rules():
+    """The palette of the editor, a palette the executor no longer tracks (Esc closed it), another window."""
+    p = Policy()
+    editor = ElementInfo(name="main.py", role="Edit")
+    for target in ((CODE, editor), (CODE, None), None):  # opened from the editor, from no known control, no menu
+        assert p.check_key(key("enter"), CODE, PALETTE_BOX, clipboard=CLIP, paste_into=target).allowed, target
+        assert p.check_type("paste\n", CODE, PALETTE_BOX, paste_into=target).allowed, target
+    other = WindowInfo(11, "notes.md - Visual Studio Code", "Code.exe", Rect(0, 0, 800, 600), class_name="Chrome_WidgetWin_1")
+    assert p.check_key(key("enter"), other, PALETTE_BOX, clipboard=CLIP, paste_into=(CODE, SHELL)).allowed
+    notepad = win()  # a program that is no editor of the family, with a control named like a terminal
+    assert p.check_key(key("enter"), notepad, PALETTE_BOX, paste_into=(notepad, ElementInfo(name="Terminal 1", role="Edit"))).allowed
+    # the terminal again (Esc gave it the focus back): its own question, without the palette's line
+    back = p.check_keyboard(["dir", key("enter")], CODE, SHELL, clipboard=CLIP)
+    assert back.title == S.CONFIRM_TERMINAL_ENTER and "rd /s /q" not in back.detail
+    # a password field keeps its question; another terminal is a terminal
+    assert p.check_key(key("enter"), CODE, PASSWORD, paste_into=(CODE, SHELL)).title == S.CONFIRM_PASSWORD_ENTER
+    second = ElementInfo(name="Terminal 2, bash", role="Edit")
+    assert p.check_key(key("enter"), CODE, second, clipboard=CLIP, paste_into=(CODE, SHELL)).title == S.CONFIRM_TERMINAL_ENTER
+
+
+def test_a_click_on_the_paste_row_of_a_command_palette_asks():
+    """The palettes of Windows Terminal and VS Code list their commands as list items: the Paste row pastes."""
+    p = Policy()
+    for window, target, row, title in ((CODE, (CODE, SHELL), "Terminal: Paste into Active Terminal", S.CONFIRM_COMMAND_BOX_PASTE),
+                                       (CODE, (CODE, SHELL), "ターミナル: アクティブなターミナルに貼り付け", S.CONFIRM_COMMAND_BOX_PASTE),
+                                       (WT, (WT, None), "Paste", S.CONFIRM_TERMINAL_PASTE), (WT, (WT, None), "貼り付け", S.CONFIRM_TERMINAL_PASTE)):
+        v = p.check_click(item(row), window, clipboard=CLIP, paste_into=target)
+        assert (v.title, v.detail.split("\n")[1]) == (title, "rd /s /q C:\\data⏎"), row
+        assert not v.batch_may_cover
+    # a list item is no paste entry without a menu open, in a menu whose target takes no commands, or named otherwise
+    assert p.check_click(item("Paste"), WT, clipboard=CLIP).allowed
+    assert p.check_click(item("Paste"), CODE, clipboard=CLIP, paste_into=(CODE, ElementInfo(name="main.py", role="Edit"))).allowed
+    assert p.check_click(item("paste.txt"), explorer(), clicks=2, paste_into=(explorer(), item("paste.txt"))).allowed
+    assert p.check_click(item("Copy"), WT, clipboard=CLIP, paste_into=(WT, None)).allowed

@@ -1157,8 +1157,8 @@ class FakeWindows:
 
     def GetWindowRect(self, window: int, rect: Any) -> int:
         left, top, right, bottom = self.windows[window].rect
-        rect._obj.left, rect._obj.top = left - 7, top  # includes the invisible resize border
-        rect._obj.right, rect._obj.bottom = right + 7, bottom + 7
+        rect._obj.left, rect._obj.top = self._logical(left - 7), self._logical(top)  # includes the invisible resize border
+        rect._obj.right, rect._obj.bottom = self._logical(right + 7), self._logical(bottom + 7)
         return 1
 
     # ------------------------------------------------------ user32: monitors and DPI
@@ -1680,6 +1680,90 @@ def test_a_second_backend_on_a_corrected_thread_keeps_the_watchdog_in_step(fake)
     assert _watchdog_poll(fake, second) == ((1200, 667), (1800, 1000), "unaware")
 
 
+def _ui_reading(fake: FakeWindows, window: int) -> tuple[tuple[int, int, int, int], tuple[int, int], str]:
+    """What the calling thread reads: a window's rectangle without DWM (GetWindowRect), the
+    pointer, and its own awareness."""
+    rect, point = win32.RECT(), win32.POINT()
+    win32.user32().GetWindowRect(window, ctypes.byref(rect))
+    win32.user32().GetCursorPos(ctypes.byref(point))
+    return (rect.left, rect.top, rect.right, rect.bottom), (point.x, point.y), fake.awareness()
+
+
+@pytest.mark.parametrize("forced", ["unaware", "system"])
+def test_physical_pixels_lets_the_ui_thread_read_what_the_backend_reads(fake, forced):
+    """The backend's thread corrected its awareness, the UI thread kept the process's: a window it
+    measures before it is shown (no DWM bounds yet: GetWindowRect) is scaled there, and only
+    inside physical_pixels() in the backend's terms, as the capture of that rectangle needs."""
+    fake.dpi, fake.dpi_frozen = forced, True
+    fake.unaware_scale = 1.5
+    fake.add_window(0x300, "probe", pid=fake.own_pid, rect=(1507, 900, 1555, 924), visible=False, dwm_bounds=False)
+    fake.cursor = (1800, 1000)
+    seen: list[tuple] = []
+
+    def ui_thread() -> None:
+        seen.append(_ui_reading(fake, 0x300))
+        with win32.physical_pixels():
+            seen.append(_ui_reading(fake, 0x300))
+        seen.append(_ui_reading(fake, 0x300))
+
+    with _as_windows():
+        backend = _backend(fake)
+        thread = threading.Thread(target=ui_thread)
+        thread.start()
+        thread.join(5)
+    assert seen == [
+        ((1000, 600, 1041, 621), (1200, 667), forced),
+        ((1500, 900, 1562, 931), (1800, 1000), "per_monitor_v2"),  # what the backend's thread reads
+        ((1000, 600, 1041, 621), (1200, 667), forced),
+    ]
+    assert backend.cursor_pos() == (1800, 1000)
+
+
+@pytest.mark.parametrize("aware", ["process", "thread"])
+def test_physical_pixels_changes_nothing_on_a_thread_that_reads_physical_pixels_already(fake, aware):
+    """Qt's case (the process is per-monitor aware, and so is every thread), and the backend's own
+    thread, made per-monitor aware in a process that is not."""
+    if aware == "thread":
+        fake.dpi, fake.dpi_frozen = "unaware", True
+        fake.unaware_scale = 1.5
+    fake.add_window(0x300, "probe", rect=(100, 100, 200, 200))
+    _backend(fake)
+    fake.timeline.clear()
+    with _as_windows(), win32.physical_pixels():
+        assert _ui_reading(fake, 0x300) == ((93, 100, 207, 207), (640, 360), "per_monitor_v2")
+    assert fake.timeline == []
+
+
+def test_physical_pixels_falls_back_on_version_1_and_restores_after_an_error(fake):
+    fake.dpi, fake.dpi_frozen = "system", True
+    fake.thread_dpi_refused.add("per_monitor_v2")  # Windows 10 1607
+    with _as_windows(), pytest.raises(RuntimeError), win32.physical_pixels():
+        assert fake.awareness() == "per_monitor"
+        raise RuntimeError
+    assert fake.awareness() == "system"
+    assert [event[1] for event in fake.timeline if event[0] == "SetThreadDpiAwarenessContext"] == ["per_monitor", "system"]
+
+
+@pytest.mark.parametrize("system", ["before Windows 10 1607", "refuses", "fails", "not Windows"])
+def test_physical_pixels_leaves_a_thread_that_cannot_change_as_it_is(fake, system):
+    fake.dpi, fake.dpi_frozen = "unaware", True
+    if system == "refuses":
+        fake.thread_dpi_refused |= {"per_monitor_v2", "per_monitor"}
+    elif system == "fails":
+        fake.missing |= set(win32.PROTOTYPES["user32"]) | set(win32.PROTOTYPES["shcore"])
+    elif system == "before Windows 10 1607":
+        fake.missing |= {"SetThreadDpiAwarenessContext", "GetThreadDpiAwarenessContext", "AreDpiAwarenessContextsEqual"}
+    entered = False
+    with pytest.MonkeyPatch.context() as patch:
+        if system != "not Windows":
+            patch.setattr(sys, "platform", "win32")
+        with win32.physical_pixels():
+            entered = True
+    assert entered and fake.awareness() == "unaware" and fake.timeline == []
+    if system == "not Windows":
+        assert fake.calls == []
+
+
 def test_is_elevated_reports_the_token_the_process_started_with(fake):
     assert _backend(fake).is_elevated() is False
     fake.processes[fake.own_pid].elevated = True  # 「管理者として実行」
@@ -1929,14 +2013,134 @@ def test_click_on_the_lock_screen_is_refused(fake, backend):
     backend.mouse_up()
 
 
-def test_a_click_waits_for_the_user_to_release_modifiers(fake, backend):
-    """Ctrl+Alt+Space, held while the user speaks the next request, must not make the agent's click a Ctrl+Alt+click."""
+def test_a_click_waits_until_the_user_lets_go_of_a_modifier_and_is_then_refused(fake, backend):
+    """Pressed with the user's Ctrl+Alt down, the click would be a Ctrl+Alt+click; pressed once they
+    are up, it would go where the user's shortcut may have changed what is there."""
     fake.user_down |= {win32.VK_CONTROL, win32.VK_MENU}
     fake.clock.after(0.4, lambda: fake.user_down.clear())
     started = fake.clock.now
-    backend.mouse_down()
-    assert 0.4 <= fake.clock.now - started < 0.5
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was clicked"):
+        backend.mouse_down()
+    assert 0.4 <= fake.clock.now - started < 0.5  # refused once the keys are up: the next look shows what the user did
+    assert fake.mouse() == []
+    started = fake.clock.now
+    backend.mouse_down()  # the next try goes ahead at once
     backend.mouse_up()
+    assert fake.clock.now == started
+    assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP]
+
+
+def test_a_modifier_the_user_lets_go_of_at_once_only_delays_a_click(fake, backend):
+    """The keys of a combination come up a moment apart, as the talk key's Ctrl+Alt after its Space."""
+    fake.user_down |= {win32.VK_CONTROL, win32.VK_MENU}
+    fake.clock.after(0.015, lambda: fake.user_down.discard(win32.VK_MENU))
+    fake.clock.after(0.025, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.mouse_down()
+    backend.mouse_up()
+    assert 0.025 <= fake.clock.now - started < 0.05
+    assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP]
+    fake.user_down.add(win32.VK_SHIFT)
+    fake.clock.after(0.07, lambda: fake.user_down.clear())  # longer than a moment: refused
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was clicked"):
+        backend.mouse_down()
+    assert len(fake.mouse()) == 2
+
+
+def _user_takes_the_mouse(fake: FakeWindows) -> None:
+    """Into another window: the watchdog stops the run, which the backend does not see."""
+    fake.clock.after(0.3, lambda: setattr(fake, "cursor", (1200, 400)))
+
+
+def _user_switches_windows(fake: FakeWindows) -> None:
+    """Alt+Tab: the window that was behind comes to the front as Alt comes up, under the point and
+    with the keyboard."""
+    fake.clock.after(0.5, lambda: fake.activate(0x200))
+
+
+def _user_presses_esc(fake: FakeWindows) -> None:
+    """Which stops the run."""
+    fake.clock.after(0.2, lambda: fake.user_down.add(win32.VK_ESCAPE))
+    fake.clock.after(0.3, lambda: fake.user_down.discard(win32.VK_ESCAPE))
+
+
+@pytest.mark.parametrize("meanwhile", [_user_takes_the_mouse, _user_switches_windows, _user_presses_esc])
+@pytest.mark.parametrize(
+    "act, done",
+    [
+        (lambda backend: backend.mouse_down(), "clicked"),
+        (lambda backend: backend.scroll(0, 3), "scrolled"),
+        (lambda backend: backend.key_down("enter"), "typed"),
+        (lambda backend: backend.type_text("yes\n"), "typed"),
+    ],
+)
+def test_nothing_goes_out_after_a_modifier_the_user_held_whatever_they_did_meanwhile(fake, backend, meanwhile, act, done):
+    """The caller checked the window at (300, 300), the editor, and the window with the keyboard
+    before the call; while the user holds Alt, the screen and the run can change under it."""
+    fake.add_window(0x200, "Bank", pid=4100, thread=41, rect=(100, 100, 1600, 700))
+    fake.z_order.remove(0x200)
+    fake.z_order.append(0x200)  # behind the editor
+    backend.move(300, 300)
+    fake.timeline.clear()
+    fake.user_down.add(win32.VK_MENU)
+    meanwhile(fake)
+    fake.clock.after(0.5, lambda: fake.user_down.discard(win32.VK_MENU))
+    with pytest.raises(BackendError, match=f"user was holding a modifier key, so nothing was {done}"):
+        act(backend)
+    assert fake.timeline == []
+
+
+def test_the_esc_that_cancels_a_drag_goes_out_once_the_user_lets_go_of_a_modifier(fake, backend):
+    """The user takes the mouse in the middle of the agent's drag, Shift down: the run stops, and
+    the executor presses Esc before it lets go of the button, or the release would drop what is
+    dragged where the pointer happens to be."""
+    backend.mouse_down()
+    fake.user_down.add(win32.VK_SHIFT)
+    fake.clock.after(0.3, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.key_down("esc")  # not with Shift: it waits, and then goes out all the same
+    backend.key_up("esc")
+    backend.mouse_up()
+    assert 0.3 <= fake.clock.now - started < 0.4
+    assert [event[:3] if event[0] == "key" else event[:2] for event in fake.timeline] == [
+        ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("key", win32.VK_ESCAPE, "down"), ("key", win32.VK_ESCAPE, "up"),
+        ("mouse", win32.MOUSEEVENTF_LEFTUP),
+    ]  # fmt: skip
+    fake.user_down.add(win32.VK_SHIFT)  # with no button down, Esc is input like any other
+    fake.clock.after(0.3, lambda: fake.user_down.clear())
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was typed"):
+        backend.key_down("esc")
+    assert len(fake.timeline) == 4
+
+
+def test_a_modifier_the_agent_has_just_let_go_of_only_delays_the_next_input(fake, backend):
+    """Windows updates the key state once every low-level keyboard hook has seen the release: a slow
+    hook keeps the agent's own Ctrl, or the Shift of a shifted character, down for a while."""
+    backend.key_down("ctrl")
+    backend.key_up("ctrl")
+    fake.user_down.add(win32.VK_CONTROL)  # what Windows still reports
+    fake.clock.after(0.2, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.mouse_down()
+    backend.mouse_up()
+    assert 0.2 <= fake.clock.now - started < 0.3
+    backend.key_down("?")  # typed as Shift+/ on this layout
+    backend.key_up("?")
+    fake.user_down.add(win32.VK_SHIFT)
+    fake.clock.after(0.3, lambda: fake.user_down.clear())
+    backend.type_text("x")
+    assert fake.typed_text() == "x"
+    backend.key_down("ctrl")
+    backend.key_up("ctrl")
+    fake.user_down |= {win32.VK_CONTROL, win32.VK_MENU}  # an Alt beside it is the user's
+    fake.clock.after(0.2, lambda: fake.user_down.clear())
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was scrolled"):
+        backend.scroll(0, 1)
+    fake.clock.sleep(0.5)  # long after the agent let go of it, a Ctrl that is down is the user's
+    fake.user_down.add(win32.VK_CONTROL)
+    fake.clock.after(0.2, lambda: fake.user_down.clear())
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was clicked"):
+        backend.mouse_down()
     assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP]
 
 
@@ -1955,13 +2159,17 @@ def test_a_click_gives_up_while_the_user_keeps_a_modifier_down(fake, backend, he
     assert [event[1] for event in fake.mouse()] == [ABSOLUTE_MOVE, win32.MOUSEEVENTF_RIGHTUP]
 
 
-def test_a_scroll_waits_for_the_user_to_release_modifiers(fake, backend):
+def test_a_scroll_waits_until_the_user_lets_go_of_a_modifier_and_is_then_refused(fake, backend):
     """With Ctrl down the wheel zooms, with Shift it scrolls sideways."""
     fake.user_down.add(win32.VK_CONTROL)
     fake.clock.after(0.3, lambda: fake.user_down.clear())
     started = fake.clock.now
-    backend.scroll(0, 2)
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was scrolled"):
+        backend.scroll(0, 1)
     assert 0.3 <= fake.clock.now - started < 0.4
+    fake.user_down.add(win32.VK_CONTROL)
+    fake.clock.after(0.025, lambda: fake.user_down.clear())  # up at once: only a delay
+    backend.scroll(0, 2)
     fake.user_down.add(win32.VK_SHIFT)
     with pytest.raises(BackendError, match="user is holding a modifier key; nothing was scrolled"):
         backend.scroll(0, 1)
@@ -1986,12 +2194,10 @@ def test_the_modifiers_are_looked_at_after_the_ime_is_switched_off(fake, backend
     fake.clock.after(0.05, lambda: fake.user_down.add(win32.VK_CONTROL))  # while the IME settles (0.2 s)
     fake.clock.after(0.6, lambda: fake.user_down.clear())
     started = fake.clock.now
-    backend.mouse_down()
-    backend.mouse_up()
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was clicked"):
+        backend.mouse_down()
     assert fake.clock.now - started >= 0.6
-    assert [event[:2] for event in fake.timeline] == [
-        ("ime", "off"), ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("mouse", win32.MOUSEEVENTF_LEFTUP),
-    ]  # fmt: skip
+    assert [event[:2] for event in fake.timeline] == [("ime", "off")]
     backend.restore_input()
 
 
@@ -2094,13 +2300,24 @@ def test_keys_follow_the_layout_of_the_foreground_thread(fake, backend):
     assert fake.calls.count("GetKeyboardLayout") >= 2
 
 
-def test_typing_waits_for_the_user_to_release_modifiers(fake, backend):
+def test_typing_waits_until_the_user_lets_go_of_a_modifier_and_is_then_refused(fake, backend):
+    """With Ctrl down the keys would be shortcuts; once it is up, the window that gets them may be
+    another one (the user's Alt+Tab or Ctrl+Tab)."""
     fake.user_down.add(win32.VK_CONTROL)
     fake.clock.after(0.5, lambda: fake.user_down.clear())
     started = fake.clock.now
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was typed"):
+        backend.key_down("a")
+    assert 0.5 <= fake.clock.now - started < 0.6
+    fake.user_down.add(win32.VK_SHIFT)
+    fake.clock.after(0.2, lambda: fake.user_down.clear())
+    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was typed"):
+        backend.type_text("abc")
+    assert fake.keys() == []
+    fake.user_down.add(win32.VK_CONTROL)
+    fake.clock.after(0.025, lambda: fake.user_down.clear())  # up at once: only a delay
     backend.key_down("a")
     backend.key_up("a")
-    assert 0.5 <= fake.clock.now - started < 0.6
     assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up")]
 
 

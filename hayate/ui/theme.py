@@ -75,6 +75,8 @@ class Palette:
     accent_fill: str = "#2F6FEB"  # primary button fill; white text reaches AA on it
     danger_fill: str = "#CD2B31"  # stop button fill; white text reaches AA on it
     on_fill: str = "#FFFFFF"
+    gray: str = ""  # text of disabled controls when the system names it (high contrast: GrayText)
+    high_contrast: bool = False  # the system's high-contrast colours: no tints of our own
 
     def tone(self, name: str) -> QColor:
         """Colour for a text tone: text, muted, accent, ok, warn or danger."""
@@ -95,7 +97,7 @@ class Palette:
     @property
     def disabled(self) -> str:
         """Text of disabled controls (deliberately below normal contrast)."""
-        return mix(self.muted, self.bg, 0.45)
+        return self.gray or mix(self.muted, self.bg, 0.45)
 
     @property
     def scroll_handle(self) -> str:
@@ -103,9 +105,13 @@ class Palette:
 
     def tint(self, color: str) -> str:
         """Background of a banner or tag in the given signal colour."""
+        if self.high_contrast:
+            return self.bg  # text keeps the contrast the user chose; the border marks the banner
         return mix(self.bg, color, 0.16 if self.dark else 0.10)
 
     def tint_border(self, color: str) -> str:
+        if self.high_contrast:
+            return self.text
         return mix(self.bg, color, 0.45 if self.dark else 0.40)
 
 
@@ -132,9 +138,62 @@ def _system_is_dark() -> bool:
     return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
 
 
-def apply_theme(app: QApplication, *, dark: bool | None = None) -> None:
-    """Set style, fonts, palette and style sheet, and keep following the system light/dark setting.
+_style_hints: list[object] = []  # see _accessibility_hints
 
+
+def _accessibility_hints() -> object | None:
+    """Qt's accessibility hints (Qt 6.10 and later; None before).
+
+    PySide6 (6.12.1, measured) marks the Python side of these hints as deleted as soon as that
+    of the style hints they came from goes, although Qt keeps both for the application's
+    lifetime: ``styleHints().accessibility().contrastPreference()`` in one expression raises
+    "already deleted". The style hints are therefore held here.
+    """
+    style_hints = QGuiApplication.styleHints()
+    accessibility = getattr(style_hints, "accessibility", None)
+    if not callable(accessibility):
+        return None
+    if not _style_hints or _style_hints[0] is not style_hints:
+        _style_hints[:] = [style_hints]
+    return accessibility()
+
+
+def _system_wants_high_contrast() -> bool:
+    """Is a high-contrast theme on (Windows: 設定 → アクセシビリティ → コントラスト テーマ)?"""
+    preference = getattr(Qt, "ContrastPreference", None)
+    try:
+        hints = _accessibility_hints()
+        return hints is not None and preference is not None and hints.contrastPreference() == preference.HighContrast
+    except RuntimeError:  # never a reason to go without the theme
+        return False
+
+
+def high_contrast_palette(system: QPalette) -> Palette:
+    """Our colours from a high-contrast theme's own: the system's pairs, nothing mixed in.
+
+    The theme guarantees its pairs (window text on window, highlighted text on highlight,
+    hyperlinks on window), not text on colours of our choosing: everything sits on the
+    window colour, and signal colours give way to the text colour (the words and icons
+    still say which state it is).
+    """
+    roles, disabled = QPalette.ColorRole, QPalette.ColorGroup.Disabled
+
+    def name(role: QPalette.ColorRole, group: QPalette.ColorGroup = QPalette.ColorGroup.Active) -> str:
+        return system.color(group, role).name().upper()
+
+    bg, text = name(roles.Window), name(roles.WindowText)
+    return Palette(
+        dark=QColor(bg).lightnessF() < 0.5, bg=bg, surface=bg, border=text, text=text, muted=text,
+        accent=name(roles.Link), ok=text, warn=text, danger=text, field=bg,
+        accent_fill=name(roles.Highlight), danger_fill=name(roles.Highlight), on_fill=name(roles.HighlightedText),
+        gray=name(roles.WindowText, disabled), high_contrast=True,
+    )
+
+
+def apply_theme(app: QApplication, *, dark: bool | None = None) -> None:
+    """Set style, fonts, palette and style sheet, and keep following the system's colours.
+
+    Light or dark as the system is; a high-contrast theme's own colours while one is on.
     ``dark`` pins one variant instead (used for tests and screenshots).
     """
     global _forced
@@ -142,6 +201,9 @@ def apply_theme(app: QApplication, *, dark: bool | None = None) -> None:
     if not app.property(_CONNECTED):
         app.setProperty(_CONNECTED, True)
         app.styleHints().colorSchemeChanged.connect(_on_scheme_changed)
+        hints = _accessibility_hints()
+        if hints is not None:
+            hints.contrastPreferenceChanged.connect(_on_scheme_changed)
         # Fusion looks the same on every platform and honours the palette everywhere,
         # which the native Windows styles do not.
         app.setStyle("Fusion")
@@ -156,7 +218,13 @@ def _on_scheme_changed(_scheme: object = None) -> None:
 
 def _refresh(app: QApplication) -> None:
     global _current
-    _current = (DARK if _forced else LIGHT) if _forced is not None else (DARK if _system_is_dark() else LIGHT)
+    if _forced is not None:
+        _current = DARK if _forced else LIGHT
+    elif _system_wants_high_contrast():
+        app.setPalette(QPalette())  # back to the platform's palette, which holds the theme's colours
+        _current = high_contrast_palette(app.palette())
+    else:
+        _current = DARK if _system_is_dark() else LIGHT
     app.setFont(ui_font())
     QToolTip.setFont(ui_font(SMALL_PT))
     app.setPalette(_qpalette(_current))

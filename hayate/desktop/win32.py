@@ -905,17 +905,54 @@ def raise_thread_dpi_awareness() -> str:
     if sys.platform != "win32":
         return "unaware"
     try:
-        try:
-            set_context = user32().SetThreadDpiAwarenessContext
-        except AttributeError:  # before Windows 10 1607: a thread has the awareness of its process
-            set_context = None
-        if set_context is not None:
-            for value in (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE):
-                if set_context(pointer_value(value)):  # the previous context; NULL for one it refuses
-                    break
+        _make_thread_per_monitor()
         return _dpi_awareness()
     except Exception:  # like ensure_dpi_awareness: the caller decides what an unaware thread means
         return "unaware"
+
+
+def _make_thread_per_monitor() -> int | None:
+    """Give the calling thread per-monitor awareness version 2, else version 1. Returns the context
+    it had before, or None where Windows refused both or knows no thread awareness at all (before
+    Windows 10 1607, where a thread has the awareness of its process)."""
+    try:
+        set_context = user32().SetThreadDpiAwarenessContext
+    except AttributeError:
+        return None
+    for value in (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE):
+        previous = set_context(pointer_value(value))  # NULL for a context it refuses
+        if previous:
+            return previous
+    return None
+
+
+@contextmanager
+def physical_pixels() -> Iterator[None]:
+    """Make the calling thread per-monitor DPI aware for the time of the block, unless it is so
+    already, and give it its own awareness back afterwards: the coordinates it reads meanwhile
+    (window and monitor rectangles, the pointer) are physical pixels, as the backend's are.
+
+    For a thread that keeps the process's awareness where the backend's thread had to correct
+    its own (``WindowsBackend._correct_dpi_awareness``): the UI thread, measuring the app's own
+    windows. DWM's extended frame bounds are physical on any thread, but a window that is not
+    shown yet has none, and GetWindowRect, the fallback, is scaled on a thread below per-monitor
+    awareness. Keep the block to reading: a window created inside it would stay per-monitor
+    aware, unlike the app's others. Nothing changes off Windows, nor where a thread can have no
+    awareness of its own (before Windows 10 1607; the backend refuses to start in such a process
+    when it is not per-monitor aware). Raises nothing of its own.
+    """
+    previous = None
+    if sys.platform == "win32":
+        try:
+            if _dpi_awareness() not in PER_MONITOR_AWARENESS:
+                previous = _make_thread_per_monitor()
+        except Exception:  # the reading in the block is then what it would have been anyway
+            previous = None
+    try:
+        yield
+    finally:
+        if previous:
+            user32().SetThreadDpiAwarenessContext(previous)
 
 
 def thread_dpi_context() -> int | None:
