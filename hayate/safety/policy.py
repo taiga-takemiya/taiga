@@ -264,6 +264,8 @@ _CODE_APPS = frozenset({
     "code", "code-insiders", "codium", "code-oss", "cursor", "windsurf",
 })  # fmt: skip
 _INTEGRATED_TERMINAL = re.compile(r"^(?:terminal|ターミナル)\s*\d")
+#: Keys of VS Code's quick input list that only move the highlight: they leave what its box holds as it is.
+_LIST_KEYS = frozenset({"up", "down", "pageup", "pagedown"})
 
 # Explorer windows and the desktop (and other file managers): opening an item there starts it
 # when it is a program.
@@ -320,6 +322,10 @@ _MAIL_SERVICES = frozenset({
 #: A text box with one of these in its name searches or navigates; Enter there sends no message.
 _SEARCH_BOX_WORDS = ("検索", "探す", "フィルタ", "絞り込み", "絞込", "アドレス", "移動")
 _SEARCH_BOX_NAME = re.compile(r"(?<![a-z])(?:search|find|filter|address|url|jump to)(?![a-z])")
+#: A channel or a person named in the name of a message box ("Message #search-team", 「#検索改善 へのメッセージ」):
+#: a word of that name says nothing about the box, so the search words are looked for outside it (on the folded
+#: name; a channel's name has no white space).
+_MENTION = re.compile(r"[#@][^\s#@]+")
 #: The sign-in fields of a chat service's page (by their whole name, folded, without white space): Enter
 #: there signs in, it sends no message.
 _ACCOUNT_FIELDS = frozenset({
@@ -337,6 +343,11 @@ _MAIL_BODY_NAME = re.compile(r"(?<![a-z])(?:body|message)(?![a-z])")
 #: the tree does not come (``win_uia.is_placeholder``); programs that draw their own controls report their
 #: window or a pane. A group is left out: Chromium makes every focusable <div> without a role one.
 _NO_CONTROL_ROLES = frozenset({"", "pane", "window", "custom"})
+#: Roles of what a click on an entry of a menu may hit instead of the entry: a piece of its label (a row of VS Code's
+#: palette is split where the filter matched it: "Terminal: ", "Paste", " into Active Terminal"; win_uia hands a
+#: named text up to its row only when the row has an item type), the text block of an entry drawn with XAML, an
+#: icon, a container, or no control (``_NO_CONTROL_ROLES``). Such a part does not tell which entry it belongs to.
+_ENTRY_PART_ROLES = frozenset({"text", "image", "group"}) | _NO_CONTROL_ROLES
 
 #: Files that start a program (or a shortcut or script that does) when they are opened.
 _PROGRAM_EXTENSIONS = frozenset({
