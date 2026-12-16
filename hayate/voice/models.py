@@ -15,12 +15,10 @@ import errno
 import hashlib
 import http.client
 import json
-import math
 import os
 import posixpath
 import shutil
 import tarfile
-import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -40,8 +38,6 @@ PART = ".part"
 TIMEOUT = 30.0  # seconds without a byte before a connection counts as lost
 _CHUNK = 1 << 16
 _PROGRESS_STEP = 0.002  # progress is reported in steps of this size, not once per chunk
-_SPARE_BYTES = 16 << 20  # free space asked for beyond the files themselves
-_one_download = threading.Lock()  # see download()
 
 # ---- text for the user ----------------------------------------------------------
 MSG_NETWORK = "ネットワークに接続できませんでした。接続を確認して、もう一度お試しください。"
@@ -87,29 +83,12 @@ def model_dir() -> Path:
 
 
 def is_installed(dest: Path | None = None) -> bool:
-    """True when the marker is there, every file still has its recorded size and the token table is intact.
-
-    Sizes are cheap to check and catch a damaged download; the large files are not hashed.
-    """
+    """True when the marker is there and every file still has its recorded size (cheap; no hashing)."""
     try:
         folder = Path(dest) if dest is not None else model_dir()
         recorded = json.loads((folder / MARKER).read_text(encoding="utf-8"))["files"]
-        sizes = all(recorded[f.name] == f.size and (folder / f.name).stat().st_size == f.size for f in FILES)
-        return sizes and tokens_intact(folder)
+        return all(recorded[f.name] == f.size and (folder / f.name).stat().st_size == f.size for f in FILES)
     except (OSError, ValueError, TypeError, KeyError):
-        return False
-
-
-def tokens_intact(folder: Path) -> bool:
-    """Does the token table still have its published hash?
-
-    Checked before every load (45 KB, well under a millisecond): sherpa-onnx ends the whole
-    process, instead of raising, when one of its lines is malformed, and since the model is
-    loaded at start-up the app would then die at every start.
-    """
-    try:
-        return hashlib.sha256((Path(folder) / TOKENS.name).read_bytes()).hexdigest() == TOKENS.sha256
-    except OSError:
         return False
 
 
@@ -134,20 +113,12 @@ def download(
 
     ``progress`` receives 0.0 .. 1.0 (by compressed bytes read) and ``cancelled`` is asked
     before every read. Raises ``ModelError``; after a failure nothing is left in ``dest``.
-
-    One download at a time per process: a cancelled run can stay stuck in a read for up to
-    ``timeout`` (a stalled connection outlives the voice input that started it), and when it
-    wakes up it removes its files, which must not be the files of the run that followed it.
     """
     folder = Path(dest) if dest is not None else model_dir()
-    with _one_download:
-        _download(folder, url, progress, cancelled, timeout)
-
-
-def _download(folder: Path, url: str, progress: Callable[[float], None], cancelled: Callable[[], bool], timeout: float) -> None:
     if is_installed(folder):
         progress(1.0)
         return
+    needed = sum(f.size for f in FILES)
     try:
         folder.mkdir(parents=True, exist_ok=True)
         _clear(folder, keep_folder=True)  # leftovers of a run that was killed
@@ -155,7 +126,7 @@ def _download(folder: Path, url: str, progress: Callable[[float], None], cancell
     except OSError as e:
         raise _disk_error(e) from e
     try:
-        if free < _space_needed():
+        if free < needed + (16 << 20):
             raise _disk_full()
         _fetch(url, folder, progress, cancelled, timeout)
         _install(folder)
@@ -275,14 +246,9 @@ def _clear(folder: Path, *, keep_folder: bool = False) -> None:
             pass  # absent, or it holds something that is not ours
 
 
-def _space_needed() -> int:
-    """Free bytes a download asks for: the kept files and some room to spare."""
-    return sum(f.size for f in FILES) + _SPARE_BYTES
-
-
 def _disk_full() -> ModelError:
-    megabytes = math.ceil(_space_needed() / 1e7) * 10  # what the check asks for, rounded up to 10 MB
-    return ModelError("disk", MSG_DISK_FULL.format(megabytes=megabytes))
+    megabytes = round(sum(f.size for f in FILES) / 1e6, -1)
+    return ModelError("disk", MSG_DISK_FULL.format(megabytes=int(megabytes)))
 
 
 def _disk_error(e: OSError) -> ModelError:
