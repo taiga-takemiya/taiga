@@ -463,6 +463,71 @@ def test_clipboard_actions():
     assert "メモ" in result.lines[0] and "untrusted" in result.lines[0]
 
 
+class PanelStandIn:
+    """The panel as the executor sees it: a rectangle that may or may not get out of the way."""
+
+    def __init__(self, rect, moves=True):
+        self.rect, self.moves, self.asked = rect, moves, []
+
+    def own_rects(self):
+        return [self.rect]
+
+    def clear_points(self, points):
+        self.asked.append(points)
+        if self.moves and any(self.rect.contains(x, y) for x, y in points):
+            self.rect = Rect(0, 700, self.rect.width, self.rect.height)
+
+    def before_capture(self):
+        return None
+
+
+def make_with_panel(panel, *, exclusion):
+    fb = FakeBackend(1000, 800)
+    fb.supports_capture_exclusion = exclusion
+    policy = Policy([])
+    log = EventLog()
+    guard = RunGuard(fb, interval=0.005, escape_grace=0.05)
+    observer = ScreenObserver(fb, policy, quality="max", own_pid=4242, own_rects=panel.own_rects)
+    ex = ActionExecutor(fb, observer, policy, guard, log, confirm=Asker(), bridge=panel, timing=Timing.instant())
+    guard.begin_task()
+    ex.begin_task(1)
+    ex.look()
+    return fb, ex
+
+
+def test_the_panel_steps_aside_for_a_click_the_model_could_not_know_it_covers():
+    panel = PanelStandIn(Rect(600, 500, 380, 200))
+    fb, ex = make_with_panel(panel, exclusion=True)
+    result = ex.run([{"action": "left_click", "coordinate": [700, 600]}])
+    assert not result.failed and fb.clicks() == [(700, 600, "left")]
+    assert panel.asked == [[(700, 600)]] and not panel.rect.contains(700, 600)
+
+
+def test_nothing_is_pressed_on_the_panel_when_it_cannot_step_aside():
+    panel = PanelStandIn(Rect(600, 500, 380, 200), moves=False)
+    fb, ex = make_with_panel(panel, exclusion=True)
+    result = ex.run([{"action": "left_click", "coordinate": [700, 600]}, {"action": "type", "text": "x"}])
+    assert result.failed and fb.clicks() == [] and fb.typed == []
+    assert "could not move aside" in result.lines[0] and NOT_EXECUTED in result.lines[1]
+
+    result = ex.run([{"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [700, 600]}])
+    assert result.failed and fb.events_of("mouse_down") == [] and "could not move aside" in result.lines[0]
+
+    result = ex.run([{"action": "scroll", "coordinate": [700, 600], "scroll_direction": "down", "scroll_amount": 3}])
+    assert result.failed and fb.events_of("scroll") == []
+
+    result = ex.run([{"action": "left_click", "coordinate": [100, 100]}])  # anywhere else still works
+    assert not result.failed and fb.clicks() == [(100, 100, "left")]
+
+
+def test_without_capture_exclusion_the_panel_area_is_refused_outright():
+    panel = PanelStandIn(Rect(600, 500, 380, 200))
+    fb, ex = make_with_panel(panel, exclusion=False)
+    result = ex.run([{"action": "left_click", "coordinate": [700, 600]}])
+    assert result.failed and fb.clicks() == [] and "covered by this assistant's own panel" in result.lines[0]
+    assert panel.asked == []  # the model saw the panel there; it must aim elsewhere
+
+
 def test_keyboard_goes_back_to_the_users_app_when_our_panel_has_focus():
     fb = FakeBackend(1000, 800)
     app = fb.add_window("メモ帳", Rect(0, 0, 500, 500), "notepad.exe", pid=10)

@@ -586,6 +586,22 @@ class ActionExecutor:
                     raise _Stop("that point is covered by this assistant's own panel.")
         return win
 
+    def _make_way(self, points: list[tuple[int, int]]) -> None:
+        """Have our own windows step aside, and never act on one that could not.
+
+        With capture exclusion the model cannot see the panel, so a target may well lie
+        under it; the panel then moves. If it found no room, pressing there would press the
+        panel itself (its Stop button, say), so the action is refused instead.
+        """
+        self.bridge.clear_points(points)
+        clip = self._obs.region if self._obs is not None else Rect(points[0][0], points[0][1], 1, 1)
+        own = self.observer.own_rects(clip)
+        if any(rect.contains(x, y) for rect in own for x, y in points):
+            raise _Stop(
+                "this assistant's own panel is in the way of that point and could not move aside. "
+                "Choose another way, or ask the user to move the panel."
+            )
+
     def _check_unchanged(self, x: int, y: int, stale_retry: tuple[int, int] | None) -> None:
         """Only press where the screen still looks like the screenshot the model saw."""
         obs = self._obs
@@ -634,7 +650,7 @@ class ActionExecutor:
         if element is not None and element.name.strip():
             ui_kind, title, detail = self._describe(action, element)
             self.emit(StepStarted(self._task_id, self._step_id, ui_kind, title, detail))
-        self.bridge.clear_points([(x, y)])
+        self._make_way([(x, y)])
         self._move(x, y)
         self.emit(PointerFeedback(x, y, "right" if button == "right" else ("double" if count > 1 else "click")))
         self.guard.sleep(self.timing.pointer_dwell)
@@ -655,7 +671,7 @@ class ActionExecutor:
         x1, y1 = self._target(action.coordinate)
         self._guard_press(x0, y0, stale_retry, check_element=False)
         self._enforce(self.policy.check_window(window_at(self._windows(), x1, y1)))
-        self.bridge.clear_points([(x0, y0), (x1, y1)])
+        self._make_way([(x0, y0), (x1, y1)])
         self._move(x0, y0)
         self.emit(PointerFeedback(x0, y0, "drag", x1, y1))
         self.guard.sleep(self.timing.pointer_dwell)
@@ -677,7 +693,7 @@ class ActionExecutor:
     def _hover(self, action: Action) -> str:
         x, y = self._target(action.coordinate)
         self._check_point(x, y)
-        self.bridge.clear_points([(x, y)])
+        self._make_way([(x, y)])
         self._move(x, y)
         self.emit(PointerFeedback(x, y, "move"))
         self._dirty = True
@@ -687,7 +703,7 @@ class ActionExecutor:
     def _button_down_action(self, stale_retry: tuple[int, int] | None) -> str:
         x, y = self.backend.cursor_pos()
         self._guard_press(x, y, stale_retry, check_element=True)
-        self.bridge.clear_points([(x, y)])
+        self._make_way([(x, y)])
         self._press_button("left")
         self._dirty = True
         self.guard.sleep(self.timing.drag_hold)
@@ -705,7 +721,7 @@ class ActionExecutor:
         if action.coordinate is not None:
             x, y = self._target(action.coordinate)
             self._check_point(x, y)
-            self.bridge.clear_points([(x, y)])
+            self._make_way([(x, y)])
             self._move(x, y)
         else:
             x, y = self.backend.cursor_pos()

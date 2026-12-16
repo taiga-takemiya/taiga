@@ -1,0 +1,4 @@
+# The Windows scripts depend on their exact bytes: CRLF line ends, a BOM on the PowerShell
+# files (Windows PowerShell 5.1 needs it to read Japanese text) and none on the batch files.
+scripts/*.bat -text
+scripts/*.ps1 -text
