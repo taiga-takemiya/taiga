@@ -15,8 +15,8 @@ Billing
 The session authenticates with the Claude plan sign-in of the bundled Claude Code. With
 ``plan_only`` on (the default) the controller works only when the plan sign-in is proven
 (by the sign-in check of the same connection attempt, or by what the session reports about
-itself), and stops a task as soon as Claude Code reports that usage credits beyond the plan
-are being spent.
+itself), stops a task as soon as Claude Code reports that usage credits beyond the plan are
+being spent, and from then on hands nothing to Claude Code until the plan's limit resets.
 """
 
 from __future__ import annotations
@@ -102,6 +102,8 @@ LOGIN_POLL_INTERVAL = 2.0
 LOGIN_POLL_TIMEOUT = 600.0
 EXPIRY_WARNING_DAYS = 3.0
 SIGN_IN_RECHECK_INTERVAL = 3 * 3600.0  # s between sign-in checks while one session stays open (expiry warning)
+CREDITS_HOLD_GUESS = 5 * 3600.0  # how long to hold off when Claude Code gave no reset time
+CREDITS_HOLD_LONGEST = 8 * 86400.0  # a reset time further away than this is not believed
 PROFILE_DIR_NAME = "anthropic_profiles"  # in the work folder: kept empty while "plan only" is on
 
 #: Environment for the Claude Code process: nothing but the conversation and our tools.
@@ -139,9 +141,14 @@ def build_options(settings: Settings, *, server: Any, prompt_path: Path, cwd: Pa
 
 
 def using_overage(info: Any) -> bool:
-    """True when a rate-limit report says usage credits beyond the plan are being spent."""
+    """True when a rate-limit report says usage credits beyond the plan are being spent.
+
+    ``isUsingOverage``: the plan's window is used up and credits carry the requests;
+    ``overageInUse``: credits carry them although the plan is not used up (a model the plan
+    does not cover, say), which the report's status alone does not show.
+    """
     raw = getattr(info, "raw", None)
-    if isinstance(raw, dict) and raw.get("isUsingOverage") is True:
+    if isinstance(raw, dict) and (raw.get("isUsingOverage") is True or raw.get("overageInUse") is True):
         return True
     if getattr(info, "rate_limit_type", None) == "overage":
         return True
@@ -375,6 +382,11 @@ class AgentController:
         self._last_sign_in_check = 0.0
         self._expiry_check: asyncio.Task | None = None
         self._expiry_warned: tuple[float, str] | None = None  # (expiry, kind) of the last warning
+        # Claude Code reported usage credits: with "plan only", nothing is handed to it before
+        # this time (a fresh process would only find out from its first billed response).
+        self._credits_until = 0.0  # unix time; 0: no such report
+        self._credits_reset_known = False  # the time is Claude Code's reset time, not a guess
+        self._credits_limit = ""  # the plan's window that ran out (rate_limit_type)
 
         self._turn_task: asyncio.Task | None = None
         self._turn: _Turn | None = None
@@ -599,6 +611,7 @@ class AgentController:
         elif command == "settings":
             if self._turn_task is not None:
                 self._settings_dirty = True
+                self._enforce_plan_only()  # does not wait for the request to end
             else:
                 await self._apply_settings()
         elif command == "recheck":
@@ -643,10 +656,13 @@ class AgentController:
             if removed:
                 log.warning("removed from the environment: %s", ", ".join(removed))
                 self._emit(Notice("warn", S.API_KEY_REMOVED.format(names="、".join(removed))))
+            if self._credits_active():
+                self._show_credits_hold()  # reported while "plan only" was off
             return
         restored = restore_environment(self._kept_env)
         if restored:
             log.info("given back to the environment: %s", ", ".join(restored))
+        self._end_credits_hold()  # credits may pay from now on
 
     def _create_desktop(self, settings: Settings) -> None:
         """Runs on the desktop worker thread, which owns the backend from here on."""
@@ -879,11 +895,15 @@ class AgentController:
             self._emit(SessionReady(settings.model, self._plan_login, self._cli_version, self._plan_name))
 
     async def _housekeeping(self) -> None:
+        self._credits_active()  # ends a hold whose time has come
         if self._turn_task is not None or self._queued is not None or self._client is None:
             return
         if self._conversation_stale():
             self._history.clear()
             await self._reconnect(recap=False)  # with a sign-in check of its own
+            return
+        if self._needs_reconnect:
+            await self._reconnect(recap=True)
             return
         if time.monotonic() - self._last_sign_in_check >= SIGN_IN_RECHECK_INTERVAL and (
             self._expiry_check is None or self._expiry_check.done()
@@ -998,6 +1018,19 @@ class AgentController:
             self._emit(TaskFinished(request.task_id, outcome, summary, time.monotonic() - request.started, 0))
         elif outcome == "error":
             self._emit(Notice("error", summary))
+        elif outcome == "limit":
+            self._emit(Notice("warn", summary))
+
+    def _refuse_for_credits(self) -> None:
+        """With "plan only", the waiting request ends unsent while usage credits would pay for it."""
+        request = self._queued
+        if request is None:
+            return
+        why = self._credits_hold_text()
+        if why:
+            self._queued = None
+            log.info("request not sent: the plan's limit is reached and usage credits would pay for it")
+            self._end_request(request, "limit", why)
 
     def _drop_pending(self, detail: str) -> None:
         request, self._queued = self._queued, None
@@ -1021,11 +1054,16 @@ class AgentController:
             return
         if self._queued is not None:
             self._announce(self._queued)
-            if self._client is not None and self._conversation_stale():
+            self._refuse_for_credits()
+        if self._queued is not None and self._client is not None:
+            if self._conversation_stale():
                 self._history.clear()
                 await self._reconnect(recap=False)
+            elif self._needs_reconnect:
+                await self._reconnect(recap=True)
         if self._queued is not None and self._client is None and not await self._ensure_session():
             self._drop_pending(self._phase_detail or S.NOT_READY)
+        self._refuse_for_credits()  # connecting takes a while: the mode may have changed meanwhile
         request = self._queued
         if request is None or self._turn_task is not None:
             self._settle()
@@ -1104,7 +1142,10 @@ class AgentController:
             if await self._begin_desktop(turn):
                 runtime.begin_task()
                 looked = await self._first_look(turn)
-                if looked is not None and not self._turn_stopped(turn):
+                hold = self._credits_hold_text() if looked is not None else ""
+                if hold and turn.forced is None:
+                    turn.forced = ("limit", hold)  # the last moment before anything is sent
+                if looked is not None and not hold and not self._turn_stopped(turn):
                     observation, state = looked
                     recap = list(self._history) if self._recap_pending else None
                     body = prompts.request_text(turn.text, state, recap=recap)
@@ -1120,7 +1161,7 @@ class AgentController:
                     async for message in client.receive_response():
                         turn.last_activity = time.monotonic()
                         turn.got_message = True
-                        self._on_message(turn, message, settings)
+                        self._on_message(turn, message)
         except asyncio.CancelledError:
             if not turn.abort:
                 raise  # shutting down
@@ -1295,7 +1336,7 @@ class AgentController:
         return self._runtime is not None and self._runtime.busy
 
     # ------------------------------------------------------------- messages
-    def _on_message(self, turn: _Turn, message: Any, settings: Settings) -> None:
+    def _on_message(self, turn: _Turn, message: Any) -> None:
         if isinstance(message, StreamEvent):
             if message.parent_tool_use_id is None:
                 event = message.event if isinstance(message.event, dict) else {}
@@ -1323,20 +1364,22 @@ class AgentController:
                 self._emit(AssistantText(turn.task_id, text))
             return
         if isinstance(message, RateLimitEvent):
-            self._on_rate_limit(turn, message.rate_limit_info, settings)
+            self._on_rate_limit(turn, message.rate_limit_info)
             return
         if isinstance(message, SystemMessage):
             if message.subtype == "init":
-                self._on_init(turn, message.data if isinstance(message.data, dict) else {}, settings)
+                self._on_init(turn, message.data if isinstance(message.data, dict) else {})
             return
         if isinstance(message, ResultMessage):
             turn.result = message
 
-    def _on_init(self, turn: _Turn, data: dict[str, Any], settings: Settings) -> None:
+    # The mode is read when a report arrives, not when the request started: switching
+    # "plan only" on holds for the request that is running.
+    def _on_init(self, turn: _Turn, data: dict[str, Any]) -> None:
         source = data.get("apiKeySource")
         if source not in (None, "", "none"):
             log.warning("session authenticates with %s", source)
-            if settings.plan_only:
+            if self.store.get().plan_only:
                 turn.forced = ("error", S.NOT_PLAN_LOGIN.format(found=_found(str(source))))
                 self._needs_reconnect = True
                 self._stop_turn(turn)
@@ -1348,20 +1391,31 @@ class AgentController:
         if extra:
             log.warning("unexpected tools in the session: %s", ", ".join(map(str, extra[:20])))
 
-    def _on_rate_limit(self, turn: _Turn, info: Any, settings: Settings) -> None:
+    def _on_rate_limit(self, turn: _Turn, info: Any) -> None:
         overage = using_overage(info)
         utilization = info.utilization
         if isinstance(utilization, (int, float)) and utilization > 1.5:
             utilization = utilization / 100.0  # reported as a percentage
+        if overage:
+            self._begin_credits_hold(info)
+        elif info.status != "rejected":
+            self._end_credits_hold()  # the plan carries the requests again
         self._emit(UsageChanged(
             status=info.status, limit_type=info.rate_limit_type or "", utilization=utilization,
             resets_at=info.resets_at, using_overage=overage,
         ))
-        if overage and settings.plan_only:
-            log.warning("usage credits in use; stopping (plan only)")
-            turn.forced = ("limit", S.OVERAGE_STOPPED)
-            self._stop_turn(turn)
-            return
+        if overage:
+            if self.store.get().plan_only:
+                log.warning("usage credits in use; stopping (plan only)")
+                if turn.forced is None or turn.forced[0] != "error":  # what was paid matters more than why it stopped
+                    turn.forced = ("limit", S.OVERAGE_STOPPED.format(until=self._until_text()))
+                self._stop_turn(turn)
+                self._refuse_for_credits()  # one that waits to replace it would pay too
+                self._show_credits_hold()
+            elif "credits" not in self._warned:
+                self._warned.add("credits")
+                self._emit(Notice("warn", S.CREDITS_IN_USE))
+            return  # what the credits carry is not a limit reached (the request goes on)
         if info.status == "rejected":
             turn.limit_rejected = True
             turn.limit_reset = info.resets_at
@@ -1373,6 +1427,73 @@ class AgentController:
                 if info.overage_status in ("allowed", "allowed_warning"):
                     text += S.CREDITS_ENABLED_NOTE
                 self._emit(Notice("warn", text))
+
+    # -------------------------------------------------------------- credits
+    # Claude Code learns that usage credits pay only from the response to a request already
+    # made, and reports it again only when the state changes. So the report is remembered
+    # here: with "plan only", nothing more is handed to Claude Code until the plan's limit
+    # resets (any process would pay for its first request again).
+    def _begin_credits_hold(self, info: Any) -> None:
+        now = time.time()
+        reset = info.resets_at
+        if isinstance(reset, (int, float)) and not isinstance(reset, bool) and now < reset < now + CREDITS_HOLD_LONGEST:
+            self._credits_until, self._credits_reset_known = float(reset), True
+        else:
+            self._credits_until, self._credits_reset_known = now + CREDITS_HOLD_GUESS, False
+        if info.rate_limit_type and info.rate_limit_type != "overage":
+            self._credits_limit = info.rate_limit_type
+        log.info("usage credits reported; holding off with \"plan only\" until %s", clock_text(self._credits_until))
+
+    def _end_credits_hold(self, *, expired: bool = False) -> None:
+        if not self._credits_until:
+            return
+        self._credits_until, self._credits_reset_known, self._credits_limit = 0.0, False, ""
+        self._warned.discard("credits")
+        log.info("usage credits hold ended%s", " (its time has come)" if expired else "")
+        if expired:
+            self._emit(UsageChanged(status="allowed"))  # nothing known about the new window yet
+            if self.store.get().plan_only:
+                # This process would not report again what it has reported, were credits still
+                # to pay: the next request goes to a fresh one, which reports its first response.
+                self._needs_reconnect = True
+
+    def _credits_active(self) -> bool:
+        """A report of usage credits is still to be heeded (ends the hold once its time has come)."""
+        if self._credits_until and time.time() >= self._credits_until:
+            self._end_credits_hold(expired=True)
+        return bool(self._credits_until)
+
+    def _credits_hold_text(self) -> str:
+        """Why nothing may be handed to Claude Code now; empty when it may."""
+        if not self._credits_active() or not self.store.get().plan_only:
+            return ""
+        return S.CREDITS_HOLD.format(until=self._until_text())
+
+    def _until_text(self) -> str:
+        template = S.CREDITS_UNTIL_RESET if self._credits_reset_known else S.CREDITS_UNTIL_GUESS
+        return template.format(time=clock_text(self._credits_until))
+
+    def _show_credits_hold(self) -> None:
+        """The panel's usage line: the plan's limit is reached (and nothing is spent on credits)."""
+        resets_at = int(self._credits_until) if self._credits_reset_known else None  # a guess is no reset time
+        self._emit(UsageChanged(status="rejected", limit_type=self._credits_limit, resets_at=resets_at))
+
+    def _enforce_plan_only(self) -> None:
+        """"Plan only" switched on while a request runs: it holds for that request at once."""
+        turn = self._turn
+        if turn is None or turn.finished or not self.store.get().plan_only:
+            return
+        if self._credits_active():
+            forced: tuple[Outcome, str] = ("limit", S.CREDITS_STOPPED_FOR_PLAN_ONLY.format(until=self._until_text()))
+            self._show_credits_hold()
+        elif not self._plan_login:
+            forced = ("stopped", S.STOPPED_FOR_PLAN_ONLY)
+        else:
+            return
+        log.warning("\"plan only\" switched on: stopping the running request")
+        if turn.forced is None and turn.stopped_at is None:  # not one that is ending anyway
+            turn.forced = forced
+        self._stop_turn(turn)
 
     # -------------------------------------------------------------- outcome
     def _finish_turn(self, turn: _Turn, settings: Settings, reason: StopReason | None) -> None:
@@ -1406,8 +1527,10 @@ class AgentController:
                 # The process was gone before we asked: the same task runs once more.
                 self._retry = _Request(turn.seq, turn.text, task_id=turn.task_id, started=turn.started)
             outcome, summary = "error", S.SESSION_LOST
-        elif turn.limit_rejected or turn.error_kind == "rate_limit":
+        elif turn.limit_rejected and self._plan_login:
             outcome, summary = "limit", S.LIMIT_REACHED.format(reset=reset_text(turn.limit_reset)).strip()
+        elif turn.limit_rejected or turn.error_kind == "rate_limit":
+            outcome, summary = "limit", S.MODEL_ERROR["rate_limit"]  # not known to be the plan's limit
         elif turn.error_kind:
             need_login = turn.error_kind == "authentication_failed"
             outcome, summary = "error", S.MODEL_ERROR.get(turn.error_kind, S.MODEL_ERROR["unknown"])

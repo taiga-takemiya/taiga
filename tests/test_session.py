@@ -647,9 +647,14 @@ def test_usage_credits_stop_the_task_when_plan_only(rig):
 
     rig.controller.submit("やって")
     done = rig.finished()
-    assert (done.outcome, done.summary) == ("limit", S.OVERAGE_STOPPED)
+    # No reset time came with the report: Hayate holds off for the length of a plan window.
+    until = S.CREDITS_UNTIL_GUESS.format(time=session_module.clock_text(rig.controller._credits_until))
+    assert (done.outcome, done.summary) == ("limit", S.OVERAGE_STOPPED.format(until=until))
     assert rig.hub.clients[0].interrupts == 1
     assert rig.log.of(UsageChanged)[0].using_overage is True
+    # The panel then shows the plan's limit as reached, and no credits as in use.
+    paused = rig.log.of(UsageChanged)[-1]
+    assert (paused.status, paused.using_overage, paused.resets_at) == ("rejected", False, None)
 
 
 def test_usage_credits_are_allowed_without_plan_only(make_rig):
@@ -1290,6 +1295,9 @@ def test_the_sign_in_check_does_not_hold_up_quitting(rig):
 # ---- helpers ------------------------------------------------------------------------
 def test_using_overage():
     assert using_overage(RateLimitInfo(status="allowed", raw={"isUsingOverage": True}))
+    # Credits carry the requests although the plan is not used up (a model the plan does not cover).
+    assert using_overage(RateLimitInfo(status="allowed", raw={"isUsingOverage": False, "overageInUse": True}))
+    assert not using_overage(RateLimitInfo(status="allowed", raw={"isUsingOverage": False, "overageInUse": False}))
     assert using_overage(RateLimitInfo(status="allowed", rate_limit_type="overage"))
     assert using_overage(RateLimitInfo(status="rejected", overage_status="allowed"))
     assert not using_overage(RateLimitInfo(status="rejected", overage_status="rejected"))

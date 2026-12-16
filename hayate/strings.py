@@ -97,9 +97,26 @@ AUTH_SOURCE_UNKNOWN = "種類を確認できない認証"
 LIMIT_REACHED = "プランの利用上限に達しました。{reset}"
 LIMIT_RESET_AT = "{time} にリセットされます。"
 LIMIT_WARNING = "プランの利用上限が近づいています（{percent}%）。"
-OVERAGE_STOPPED = "プラン外の追加利用（使用量クレジット）に切り替わるため停止しました。設定で「プラン内のみ」をオフにすると続行できます。"
+# {until} is CREDITS_UNTIL_RESET, or CREDITS_UNTIL_GUESS when Claude Code gave no reset time.
+OVERAGE_STOPPED = (
+    "プランの利用枠ではなく、使用量クレジット（課金）での利用に切り替わったため停止しました。"
+    "直前の1回分のやり取りは、クレジットで支払われた可能性があります。{until}"
+    "すぐに続けるには、設定で「プラン内のみで使う」をオフにしてください。"
+)
+CREDITS_HOLD = (
+    "今は使用量クレジット（課金）での利用になるため、この依頼は実行しませんでした。{until}"
+    "すぐに続けるには、設定で「プラン内のみで使う」をオフにしてください。"
+)
+CREDITS_STOPPED_FOR_PLAN_ONLY = "「プラン内のみで使う」をオンにしたため、使用量クレジット（課金）で動いていた依頼を停止しました。{until}"
+CREDITS_UNTIL_RESET = "{time} にプランの利用枠がリセットされるまで、実行しません。"
+CREDITS_UNTIL_GUESS = "リセットの時刻が分からないため、{time} 頃まで実行しません。"
+CREDITS_IN_USE = "プランの利用枠ではなく、使用量クレジット（課金）で続けています。課金を止めるには、設定で「プラン内のみで使う」をオンにしてください。"
+STOPPED_FOR_PLAN_ONLY = (
+    "「プラン内のみで使う」をオンにしたため、プランのサインインか確認できない認証で動いていた依頼を停止しました。"
+    "プランのサインインで使える状態になったら、もう一度依頼してください。"
+)
 LIMIT_WARNING_PLAIN = "プランの利用上限が近づいています。"
-CREDITS_ENABLED_NOTE = " 使用量クレジットがオンになっているため、上限を超えると課金に切り替わります（「プラン内のみ」がオンなら Hayate は切り替わりを検知した時点で停止します）。"
+CREDITS_ENABLED_NOTE = " 使用量クレジットがオンになっているため、上限を超えると課金に切り替わります（「プラン内のみで使う」がオンならハヤテは切り替わりを検知した時点で停止します）。"
 CLI_NOT_FOUND = "Claude Code が見つかりません。README の手順でインストールしてください。"
 SESSION_LOST = "Claude との接続が切れました。再接続しています…"
 CONNECT_FAILED = "Claude を起動できませんでした: {message}"
