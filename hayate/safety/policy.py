@@ -215,6 +215,8 @@ _TERMINAL_APPS = frozenset({
 _TERMINAL_APP_PATTERNS = (
     "conemu*.exe", "ubuntu*.exe", "debian*.exe", "kali*.exe", "opensuse*.exe", "sles*.exe", "fedora*.exe",
     "oraclelinux*.exe", "almalinux*.exe",
+    # the portable and versioned builds of KiTTY and MobaXterm (kitty_portable.exe, MobaXterm_Personal_24.2.exe)
+    "kitty[-_]*.exe", "mobaxterm[-_]*.exe",
 )
 # ... and window classes (lower case; Windows class names and X11 WM_CLASS instance or class).
 _TERMINAL_CLASSES = frozenset({
@@ -265,6 +267,9 @@ _LETTER_TAKING_ROLES = frozenset({"list", "listitem", "tree", "treeitem", "table
 #: In WPF only a list does (its text search marks the letter handled): its tree has no text search, and the cell of a
 #: grid that cannot be edited leaves the letter to the access keys.
 _WPF_LETTER_TAKING_ROLES = frozenset({"list", "listitem"})
+#: A grid and its cells (WPF's DataGridCell is a custom control), which take text typed into them in WPF and Windows
+#: Forms too: the cell opens its box for the text (a key pressed alone there is still checked in WPF, A1-2-1).
+_GRID_CELL_ROLES = frozenset({"table", "datagrid", "dataitem", "custom"})
 
 # Boxes that run what is typed although their window is not a terminal: the Start menu's search,
 # the address bar of Explorer and of the file dialogs, and the integrated terminal of VS Code
@@ -865,7 +870,8 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
     """Whether this key may open a menu in ``window`` (``element``: its focused control), after which a
     key may choose 「貼り付け」 or 「開く」 there: the menu key and Shift+F10 (the context menu), Alt+Space
     (the window menu; Shift does not matter), Alt or F10 alone (the menu bar), Alt and a letter in a
-    terminal with a menu bar (``_MENU_BAR_TERMINAL_APPS``: 編集(E); Tera Term's paste keys excepted),
+    terminal with a menu bar (``_MENU_BAR_TERMINAL_APPS``: 編集(E); Tera Term's paste keys excepted; not in
+    a dialog box of that program, which has no menu bar: there it presses a button, PE1-6),
     Ctrl+Shift+P in Windows Terminal and WezTerm (the command palette), and in the integrated terminal of
     VS Code, or in VS Code where the focus cannot be told (it may be that terminal), the keys that open its
     quick input (``_code_palette_key``: Ctrl+Shift+P, F1, Ctrl+P, Ctrl+E, Ctrl+Q). The executor remembers
@@ -885,7 +891,10 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
     if _code_palette_key(combo, window) and (_is_integrated_terminal(window, element) or _code_focus_unknown(window, element)):
         return True
     if len(key) == 1 and key.isascii() and key.isalpha() and "alt" in mods and mods <= {"alt", "shift"}:
-        return _program_in(window, _MENU_BAR_TERMINAL_APPS, _MENU_BAR_TERMINAL_CLASSES) and not is_paste_combo(combo, window)
+        return (
+            _program_in(window, _MENU_BAR_TERMINAL_APPS, _MENU_BAR_TERMINAL_CLASSES)
+            and not _is_file_dialog(window) and not is_paste_combo(combo, window)
+        )
     return False
 
 
@@ -1094,14 +1103,17 @@ def is_command_box(window: WindowInfo | None, element: ElementInfo | None = None
     search runs programs and commands), the address bar of an Explorer window or a file dialog,
     the integrated terminal of Visual Studio Code and the editors built on it, and a text field of
     a terminal program's dialog box (A1-5-1: Tera Term's ブロードキャストコマンド sends it to the
-    shell, ConEmu's "Create new console" starts it, PuTTY's リモートコマンド runs it on the server)."""
+    shell, ConEmu's "Create new console" starts it, PuTTY's リモートコマンド runs it on the server),
+    PuTTY's 設定 box under any program name too (its forks: KiTTY, PuTTYtray)."""
     if window is None:
         return False
     if window.app.casefold() in _SEARCH_APPS:
         return True
     if element is None:
         return False
-    if element.role.casefold() in _TEXT_ROLES and _is_file_dialog(window) and _is_terminal_program(window):
+    if element.role.casefold() in _TEXT_ROLES and _is_file_dialog(window) and (
+        _is_terminal_program(window) or "puttyconfigbox" in _classes(window)
+    ):
         return True
     if element.role.casefold() in ("edit", "combobox") and (
         window.app.casefold() == "explorer.exe" or _classes(window) & _ADDRESS_BAR_WINDOWS
@@ -1174,24 +1186,25 @@ def access_keys_matter(
 def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None, *, typed: bool = False) -> bool:
     """Whether a letter pressed alone may press a button through its access key: in a dialog box, in a
     window of WPF or Windows Forms (``_WPF_CLASS``, ``_FORMS_CLASS``: they take a letter the focused control
-    does not use as an access key, from a tab, a grid's cell that cannot be edited or a slider too: A1-2), or
-    with the focus on a button, check box or radio button of a program (a web page takes no access key without
-    Alt). Not where the focused control takes the letter itself: a list, a tree or a grid of the system's, in a
-    dialog box and in Windows Forms (``_LETTER_TAKING_ROLES``), a list in WPF (``_WPF_LETTER_TAKING_ROLES``),
-    A1-2-1. ``typed``: a letter of text typed into the focused control, which counts in a window of WPF or
-    Windows Forms only with the focus on a button, as elsewhere: text is typed into a grid's cell (it opens its
-    box for the text), not pressed (A1-2-1). A letter typed into a text field never gets here
-    (``is_access_key_press``), nor one typed into a password field (the password rule asks first). Elsewhere a
-    letter alone presses no control but in an open menu, whether the controls it could press are known or not."""
+    does not use as an access key, from a tab, a grid's cell that cannot be edited, a slider or a focus that
+    cannot be read too: A1-2), or with the focus on a button, check box or radio button of a program (a web
+    page takes no access key without Alt). Not where the focused control takes the letter itself: a list, a
+    tree or a grid of the system's, in a dialog box and in Windows Forms (``_LETTER_TAKING_ROLES``), a list in
+    WPF (``_WPF_LETTER_TAKING_ROLES``), A1-2-1. ``typed``: a letter of text typed into the focused control,
+    which Windows sends as the same character as the key: it is checked in the same places, but for a grid and
+    its cells in WPF and Windows Forms (``_GRID_CELL_ROLES``), which take the text into the box a cell opens
+    (A1-2-1). A letter typed into a text field never gets here (``is_access_key_press``), nor one typed into a
+    password field (the password rule asks first). Elsewhere a letter alone presses no control but in an open
+    menu, whether the controls it could press are known or not."""
     role = "" if element is None else element.role.casefold()
     if _is_file_dialog(window):
         return role not in _LETTER_TAKING_ROLES
-    if not typed and window is not None:
+    if window is not None:
         classes = _classes(window)
         if any(part.startswith(_WPF_CLASS) for part in classes):
-            return role not in _WPF_LETTER_TAKING_ROLES
+            return role not in (_WPF_LETTER_TAKING_ROLES | _GRID_CELL_ROLES if typed else _WPF_LETTER_TAKING_ROLES)
         if any(part.startswith(_FORMS_CLASS) for part in classes):
-            return role not in _LETTER_TAKING_ROLES
+            return role not in (_LETTER_TAKING_ROLES | _GRID_CELL_ROLES if typed else _LETTER_TAKING_ROLES)
     browser = window is not None and window.app.casefold().removesuffix(".exe") in _BROWSER_APPS
     return role in _BUTTON_ROLES and not browser
 

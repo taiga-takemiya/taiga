@@ -2411,6 +2411,243 @@ def test_a_browser_menu_left_open_is_carried_only_while_it_is_the_one_on_the_scr
             assert fb.pasted == []
 
 
+# ---- A1-3, PE1-3: a menu left open whose submenu or tooltip closed since is still the one left open ----
+class SendToMenus(ExplorerMenus):
+    """setup.exe's classic menu, where pointing at 送る(N) opens its submenu (another #32768)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sub = None
+
+    def move(self, x, y):
+        super().move(x, y)
+        if self.popup is not None and self.sub is None and Rect(320, 330, 260, 20).contains(x, y):
+            self.sub = self.add_window("", Rect(585, 320, 200, 90), owner=self.win, activate=False, color=(238, 238, 238),
+                                       class_name="#32768")
+
+
+@pytest.mark.parametrize("how", ["key", "click"])
+@pytest.mark.parametrize("focus_on_entry", [False, True])
+def test_a_menu_left_open_whose_submenu_the_user_closed_since_keeps_its_target(how, focus_on_entry):
+    """A1-3, PE1-3: the model left setup.exe's menu open with its 送る(N) submenu; before the next request the user's
+    mouse closed the submenu (and the focus may read as an entry since). The menu is still the one the model opened,
+    where it was: 開く(O), chosen with O or a click, asks about starting setup.exe."""
+    fb, ex, log, asker, guard = make(SendToMenus(1000, 800), answer=False)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    ex.run([{"action": "mouse_move", "coordinate": [450, 340]}])
+    assert fb.sub is not None
+    ex.end_task()
+    fb.remove_window(fb.sub.handle)
+    fb.sub = None
+    if focus_on_entry:
+        fb.focused = ElementInfo("送る(N)", "MenuItem")
+    guard.begin_task()
+    ex.begin_task(2)
+    ex.look()
+    if how == "key":
+        ex.run([{"action": "key", "text": "o"}])
+    else:
+        entry = next(e for e in fb.elements if e.name == "開く(O)")
+        ex.run([{"action": "left_click", "coordinate": at(ex, entry.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and "setup.exe" in asker.calls[0][1], asker.calls
+    assert fb.ran == []
+
+
+def test_a_browser_menu_left_open_whose_tooltip_vanished_since_is_still_carried():
+    """PE1-3: the model left the browser's menu of the password field open, with a tooltip of the browser next to it
+    (another untitled pop-up of the program); the tooltip vanished by itself before the next request: the menu is
+    still the one left open, so its paste asks as a paste into the password field."""
+    fb, ex, log, asker, guard = make(PasswordMenu(1000, 800), answer=False)
+    fb.set_clipboard_text("Xk9!vault")
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.field.rect)}])
+    tip = fb.add_window("", Rect(620, 330, 120, 24), "chrome.exe", owned=True, activate=False, color=(255, 255, 225))
+    ex.end_task()
+    fb.remove_window(tip.handle)
+    guard.begin_task()
+    ex.begin_task(2)
+    ex.look()
+    paste = next(e for e in fb.elements if e.name == "貼り付け(P)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PASSWORD_PASTE] and fb.pasted == [], asker.calls
+
+
+# ---- A1-2, PE1-2: a classic menu that a press of the same batch opened is followed from there ----
+class SplitMenu(FakeBackend):
+    """A split button 「操作」 whose click (or Space while it has the focus) opens a classic drop-down menu (#32768)
+    under it. ``focus_after``: what UI Automation reads as the focus while the menu runs ("button": the button keeps
+    it, a classic menu taking the keys in its own loop; "entry": the menu; "list": the list it was on, the button
+    being a toolbar's, which takes no focus). A letter, pressed or typed, chooses the entry whose access key it is
+    (``chosen``)."""
+
+    def __init__(self, *args, cls="CrmMainWindow", focus_after="button", entries=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.win = self.add_window("顧客管理", Rect(0, 0, 1000, 800), "crm.exe", class_name=cls)
+        self.split = self.add_button(Rect(100, 100, 120, 30), "操作", lambda b: b.open_menu(), role="SplitButton")
+        self.focus_after = focus_after
+        self.focused = ElementInfo("顧客A", "ListItem") if focus_after == "list" else self.split
+        self.entries = entries or [ElementInfo("名前の変更(M)", "MenuItem"), ElementInfo("削除(D)", "MenuItem")]
+        self.popup = None
+        self.chosen = []
+        self.access_controls = [ElementInfo("操作", "SplitButton")]
+
+    def open_menu(self):
+        self.popup = self.add_window("", Rect(100, 130, 200, 90), owner=self.win, activate=False, color=(240, 240, 240),
+                                     class_name="#32768")
+        for n, entry in enumerate(self.entries):
+            self.add_button(Rect(104, 134 + 28 * n, 192, 24), entry.name, role="MenuItem", color=(220 + n, 220, 220))
+        self.access_controls = list(self.entries)
+        if self.focus_after == "entry":
+            self.focused = ElementInfo("", "Menu")
+
+    def choose(self, ch):
+        hit = next((e for e in self.entries if f"({ch.upper()})" in e.name), None) if self.popup is not None else None
+        if hit is not None:
+            self.chosen.append(hit.name)
+            self.remove_window(self.popup.handle)
+            self.popup = None
+            self.access_controls = [ElementInfo("操作", "SplitButton")]
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        if held:
+            return
+        if key == "space" and self.popup is None and self.focused is self.split:
+            self.open_menu()
+        elif len(key) == 1:
+            self.choose(key)
+
+    def type_text(self, text):
+        super().type_text(text)
+        for ch in text:
+            self.choose(ch)
+
+
+@pytest.mark.parametrize("how", ["key", "type"])
+@pytest.mark.parametrize("focus_after", ["button", "entry", "list"])
+@pytest.mark.parametrize("cls", ["CrmMainWindow", "#32770", "WindowsForms10.Window.8.app.0.141b42a_r6_ad1", "HwndWrapper[Crm.exe;;1]"])
+def test_a_letter_after_a_click_that_opened_a_classic_menu_in_the_same_batch_is_checked_in_that_menu(cls, focus_after, how):
+    """A1-2, PE1-2: the click on a drop-down button opened a classic menu in the batch; the d after it, pressed or typed,
+    chooses 削除(D) there whatever the focus reads as while the menu runs (in a list or on a button, where a letter
+    alone would press no button), so it asks."""
+    fb, ex, log, asker, guard = make(SplitMenu(1000, 800, cls=cls, focus_after=focus_after), answer=False)
+    ex.run([{"action": "left_click", "coordinate": at(ex, fb.split.rect)}, {"action": how, "text": "d"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.popup is not None and fb.chosen == []
+
+
+@pytest.mark.parametrize("cls", ["CrmMainWindow", "#32770", "WindowsForms10.Window.8.app.0.141b42a_r6_ad1", "HwndWrapper[Crm.exe;;1]"])
+def test_a_letter_after_space_opened_a_classic_menu_in_the_same_batch_is_checked_in_that_menu(cls):
+    """A1-2: Space on the focused drop-down button opened its classic menu; the d after it in the same batch chooses
+    削除(D) there, so it asks."""
+    fb, ex, log, asker, guard = make(SplitMenu(1000, 800, cls=cls), answer=False)
+    ex.run([{"action": "key", "text": "space"}, {"action": "key", "text": "d"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.popup is not None and fb.chosen == []
+
+
+def test_a_protected_paste_chosen_with_a_letter_in_a_classic_menu_opened_in_the_same_batch_asks():
+    """PE1-2: the click opened a drop-down menu whose 貼り付け(P) pastes the clipboard, which holds protected content:
+    the p after it in the same batch asks before it pastes."""
+    entries = [ElementInfo("貼り付け(P)", "MenuItem"), ElementInfo("形式を選択して貼り付け(S)", "MenuItem")]
+    fb, ex, log, asker, guard = make(SplitMenu(1000, 800, entries=entries), answer=False)
+    fb.user_copies("Xk9!vault", private=True)
+    ex.run([{"action": "left_click", "coordinate": at(ex, fb.split.rect)}, {"action": "key", "text": "p"}])
+    assert S.CONFIRM_PRIVATE_PASTE in [c[0] for c in asker.calls] and fb.chosen == [], asker.calls
+
+
+class MenuButtonDialog(TypingBox):
+    """A dialog whose その他(M) button, pressed by a typed M, opens a classic menu (#32768) with コピー(C) and 削除(D);
+    UI Automation keeps reporting the dialog's focused button while the menu is open. A typed C or D in the open menu
+    chooses that entry (``pressed``)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pressed = []
+        self.dialog = self.add_window("設定", Rect(200, 200, 500, 300), "app.exe", class_name="#32770")
+        self.menu = None
+        self.access_controls = [ElementInfo("その他(M)", "Button"), ElementInfo("OK", "Button")]
+        self.focused = ElementInfo("OK", "Button")
+
+    def type_text(self, text):
+        for ch in text:
+            key = ch.casefold()
+            if self.menu is None and key == "m":
+                self.pressed.append("その他(M)")
+                self.menu = self.add_window("", Rect(420, 330, 160, 70), "app.exe", owner=self.dialog, activate=False,
+                                            color=(240, 240, 240), class_name="#32768")
+                self.access_controls = [ElementInfo("コピー(C)", "MenuItem"), ElementInfo("削除(D)", "MenuItem")]
+                continue
+            if self.menu is not None and key in ("c", "d"):
+                self.pressed.append({"c": "コピー(C)", "d": "削除(D)"}[key])
+                self.remove_window(self.menu.handle)
+                self.menu = None
+                self.access_controls = [ElementInfo("その他(M)", "Button"), ElementInfo("OK", "Button")]
+                continue
+            super().type_text(ch)
+
+
+def test_text_typed_on_after_a_letter_opened_a_classic_menu_is_checked_in_that_menu():
+    """A1-2: in 'Mode' the M presses その他(M), which opens a classic menu: the rest of the text is checked against
+    that menu, so its D, which chooses 削除(D) there, asks before it is typed."""
+    fb, ex, log, asker, guard = make(MenuButtonDialog(1000, 800), answer=False)
+    result = ex.run([{"action": "type", "text": "Mode"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.pressed == ["その他(M)"] and result.failed, (fb.pressed, result.lines)
+
+
+# ---- PE1V-N1: a letter in the classic menu of a text field ----
+class NotepadMenu(TypingBox):
+    """Notepad: a right click in its text opens the classic menu (#32768), while UI Automation keeps reporting the
+    text as the focus; a letter chooses the entry whose access key it is (``chosen``): 貼り付け(P) pastes the
+    clipboard, 削除(D) deletes the selection."""
+
+    ENTRIES = {"u": "元に戻す(U)", "t": "切り取り(T)", "c": "コピー(C)", "p": "貼り付け(P)", "d": "削除(D)"}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.win = self.add_window("無題 - メモ帳", Rect(0, 0, 1000, 800), "notepad.exe", class_name="Notepad")
+        self.edit = self.add_button(Rect(0, 40, 1000, 760), "テキスト エディター", role="Edit", color=(255, 255, 255), value="")
+        self.focused = self.edit
+        self.popup = None
+        self.chosen = []
+
+    def mouse_up(self, button="left"):
+        x, y = self.cursor_pos()
+        super().mouse_up(button)
+        if button == "right" and self.popup is None:
+            self.popup = self.add_window("", Rect(x, y, 200, 150), owner=self.win, activate=False, color=(240, 240, 240),
+                                         class_name="#32768")
+            self.access_controls = [ElementInfo(name, "MenuItem") for name in self.ENTRIES.values()]
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        if self.popup is not None and not held and key in self.ENTRIES:
+            self.chosen.append(self.ENTRIES[key])
+            self.remove_window(self.popup.handle)
+            self.popup = None
+            self.access_controls = []
+
+
+@pytest.mark.parametrize("batches", [1, 2])
+def test_a_letter_in_the_classic_menu_of_a_text_field_is_checked_as_the_entry_it_chooses(batches):
+    """PE1V-N1: after a right click in Notepad's text the focus still reads as the text, but a letter goes to the menu:
+    P pastes the clipboard, which holds protected content, so it asks with the note; D chooses 削除(D), so it asks.
+    In the same batch as the right click and in the next."""
+    for letter, title in (("p", S.CONFIRM_PRIVATE_PASTE), ("d", S.CONFIRM_RISKY_CLICK.format(name="削除(D)"))):
+        fb, ex, log, asker, guard = make(NotepadMenu(1000, 800), answer=False)
+        fb.user_copies("Xk9!vault", private=True)
+        click = {"action": "right_click", "coordinate": [500, 400]}
+        if batches == 1:
+            ex.run([click, {"action": "key", "text": letter}])
+        else:
+            ex.run([click])
+            ex.run([{"action": "key", "text": letter}])
+        assert title in [c[0] for c in asker.calls], (letter, asker.calls)
+        assert fb.chosen == [], (letter, fb.chosen)
+
+
 # ---- V1-02: what does not close a menu keeps its target ----
 @pytest.mark.parametrize("between", [
     {"action": "key", "text": "shift"},
@@ -2648,6 +2885,66 @@ def test_alt_and_a_letter_opens_the_menu_bar_of_tera_term():
     ex.run([P03E[0], {"action": "key", "text": "alt+e"}, {"action": "wait", "duration": 0.01}, {"action": "key", "text": "p"}])
     assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rd /s /q C:\\data⏎" in asker.calls[0][1]
     assert fb.pasted == []
+
+
+# ---- PE1-4, PE1-6: Alt and a letter in a dialog box of a terminal program ----
+class TerminalDialog(TypingBox):
+    """A terminal program's dialog box: Alt and a letter presses the button whose access key it is (``pressed``), and
+    Alt+T moves the focus to the ホスト(T) box."""
+
+    HOST = ElementInfo("ホスト(T):", "ComboBox", value="")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pressed = []
+
+    def key_down(self, key):
+        super().key_down(key)
+        if "alt" in self.held_keys and len(key) == 1:
+            if key == "t":
+                self.focused = self.HOST
+                return
+            hit = next((c for c in self.access_controls or [] if f"({key.upper()})" in c.name), None)
+            if hit is not None:
+                self.pressed.append(hit.name)
+
+
+@pytest.mark.parametrize("app, title, cls", [
+    ("putty.exe", "PuTTY 設定", "PuTTYConfigBox"), ("ConEmu64.exe", "ConEmu - Create new console", "#32770"),
+    ("ttermpro.exe", "Tera Term: 新しい接続", "#32770"), ("RLogin.exe", "Server Select", "#32770"),
+])
+def test_alt_and_a_letter_from_a_text_field_of_a_terminal_programs_dialog_box_is_checked_as_the_button_it_presses(app, title, cls):
+    """PE1-4: a text field of a terminal program's dialog box takes commands, but Alt and a letter goes to the dialog,
+    which presses its button: it is no part of the command input, and asks for 削除(D), alone and after text typed into
+    the field (asked about as a command first)."""
+    for answer, actions in ((False, [{"action": "key", "text": "alt+d"}]),
+                            (True, [{"action": "type", "text": "web01"}, {"action": "key", "text": "alt+d"}])):
+        fb = TerminalDialog(1000, 800)
+        fb.add_window(title, Rect(100, 100, 500, 400), app, class_name=cls)
+        fb.access_controls = [ElementInfo("読込(L)", "Button"), ElementInfo("保存(V)", "Button"), ElementInfo("削除(D)", "Button")]
+        fb.focused = ElementInfo("保存されたセッション", "Edit", value="")
+        fb, ex, log, asker, guard = make(fb, answer=answer)
+        ex.run(actions)
+        titles = [c[0] for c in asker.calls]
+        assert titles[-1:] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], (app, actions, asker.calls)
+        if answer:
+            assert len(titles) == 2 and "web01" in asker.calls[0][1] and fb.pressed == ["削除(D)"], (app, asker.calls)
+        else:
+            assert fb.pressed == [], (app, fb.pressed)
+
+
+def test_alt_and_a_letter_in_a_dialog_box_of_tera_term_opens_no_menu():
+    """PE1-6: Tera Term's 新しい接続 is a dialog box with no menu bar: its Alt+T moves the focus to the ホスト(T) box,
+    and the text typed there after it is asked about as a command, with no paste of the clipboard from a menu."""
+    fb = TerminalDialog(1000, 800)
+    fb.add_window("Tera Term: 新しい接続", Rect(100, 100, 500, 400), "ttermpro.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo("ヘルプ(H)", "Button"), ElementInfo("OK", "Button")]
+    fb.focused = ElementInfo("TCPポート#(P):", "Edit", value="22")
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    fb.set_clipboard_text("rm -rf ~")
+    result = ex.run([{"action": "key", "text": "alt+t"}, {"action": "type", "text": "web01"}])
+    assert len(asker.calls) == 1 and "web01" in asker.calls[0][1] and "rm -rf" not in asker.calls[0][1], asker.calls
+    assert asker.calls[0][0] != S.CONFIRM_COMMAND_BOX_PASTE and not result.failed, (asker.calls, result.lines)
 
 
 def test_the_command_palette_of_windows_terminal_is_a_menu_whose_paste_shows_the_clipboard():
@@ -3514,6 +3811,176 @@ def test_where_the_controls_cannot_be_read_each_letter_is_typed_apart_only_the_f
     assert len(asker.calls) == 1 and not result.failed, (asker.calls, result.lines)
     assert S.TYPE_KEYS_UNKNOWN_NOTE.format(text="notes, too") in asker.calls[0][1]
     assert fb.typed == ["n", "o", "t", "e", "s", ", too"], fb.typed
+
+
+# ---- A1-1, A1-4, A1-6, PE1-1: where the letters of typed text may press controls ----
+class PressesByLetter(TypingBox):
+    """A window whose buttons a typed letter presses through their access keys (``keys``: letter -> name;
+    ``pressed``); the other characters go to the focused control."""
+
+    def __init__(self, *args, keys=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.keys = keys or {}
+        self.pressed = []
+
+    def type_text(self, text):
+        for ch in text:
+            name = self.keys.get(ch.casefold())
+            if name is not None:
+                self.pressed.append(name)
+                continue
+            super().type_text(ch)
+
+
+@pytest.mark.parametrize("text, letter, name", [("Weißdorn", "s", "保存(S)"), ("ﬁnd", "f", "検索(F)"), ("İdea", "i", "情報(I)")])
+def test_a_letter_after_a_character_that_folds_to_a_pressing_letter_is_checked(text, letter, name):
+    """A1-1: ß is checked as s, the ligature ﬁ as f and i, İ as i: the text is typed up to that character, where the
+    letter it folds to may press a button, and the rest is checked then: the d after it asks before it presses
+    削除(D)."""
+    fb = PressesByLetter(1000, 800, keys={letter: name, "d": "削除(D)"})
+    fb.add_window("確認", Rect(200, 200, 500, 300), "app.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo(name, "Button"), ElementInfo("削除(D)", "Button")]
+    fb.focused = ElementInfo("確認", "Pane")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    result = ex.run([{"action": "type", "text": text}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert "削除(D)" not in fb.pressed and result.failed, (fb.pressed, result.lines)
+
+
+class NextPageUnreadOnce(TypingBox):
+    """A wizard (one dialog window): a typed N presses 次へ(N), whose next page puts the focus in its password field;
+    the first look at the focus after it reads nothing (UI Automation while the page is redrawn). ``known``: whether
+    the focus on the first page can be read."""
+
+    def __init__(self, *args, known=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.unreadable = False
+        self.pressed = []
+        self.add_window("セットアップ", Rect(200, 200, 500, 300), "setup.exe", class_name="#32770")
+        self.access_controls = [ElementInfo("次へ(N)", "Button"), ElementInfo("キャンセル", "Button")]
+        self.focused = ElementInfo("ようこそ", "Pane") if known else None
+
+    def focused_element(self):
+        if self.unreadable:
+            self.unreadable = False
+            return None
+        return super().focused_element()
+
+    def type_text(self, text):
+        for ch in text:
+            if ch.casefold() == "n" and not self.pressed:
+                self.pressed.append("次へ(N)")
+                self.focused = ElementInfo("パスワード", "Edit", is_password=True, value="")
+                self.access_controls = [ElementInfo("戻る(B)", "Button"), ElementInfo("完了(F)", "Button")]
+                self.unreadable = True
+                continue
+            super().type_text(ch)
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_text_stops_once_a_press_moved_the_focus_where_it_is_read_only_a_moment_later(known):
+    """A1-4: N of 'Nakamura2024' pressed 次へ(N), and the focus could not be read right after it: it is looked at once
+    more, and read then in the next page's password field it counts as moved, whether the focus on the first page
+    could be read or not: the rest of the text is not typed into the password field."""
+    fb, ex, log, asker, guard = make(NextPageUnreadOnce(1000, 800, known=known), answer=False)
+    result = ex.run([{"action": "type", "text": "Nakamura2024"}])
+    assert fb.pressed == ["次へ(N)"] and fb.typed == [] and result.failed, (fb.pressed, fb.typed, result.lines)
+    assert log.of(StepFinished)[0].note == S.STEP_INPUT_TARGET_CHANGED
+
+
+class UnreadAfterPress(TypingBox):
+    """A window whose typed space presses its focused 続行 button and whose typed N presses 今すぐ削除(N); after the
+    space the focus cannot be read for ``unread`` looks (the window is redrawn), then it is 続行 again."""
+
+    def __init__(self, *args, unread=1, cls="", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.unread, self.left = unread, 0
+        self.pressed = []
+        self.add_window("バックアップ", Rect(100, 100, 700, 500), "backup.exe", class_name=cls)
+        self.access_controls = [ElementInfo("続行", "Button"), ElementInfo("今すぐ削除(N)", "Button")]
+        self.focused = ElementInfo("続行", "Button")
+
+    def focused_element(self):
+        if self.left:
+            self.left -= 1
+            return None
+        return super().focused_element()
+
+    def type_text(self, text):
+        for ch in text:
+            if ch == " ":
+                self.pressed.append("続行")
+                self.left = self.unread
+                continue
+            if ch.casefold() == "n":
+                self.pressed.append("今すぐ削除(N)")
+                continue
+            super().type_text(ch)
+
+
+def test_text_after_a_press_is_checked_against_the_focus_read_a_moment_later():
+    """A1-4: the space of 'go now' pressed the focused 続行 button, after which the focus could not be read once; read
+    a moment later on the same button, the rest is checked for it, so the N, which presses 今すぐ削除(N) from there,
+    asks before it is typed. Where it cannot be read a second time either, it may be another control: the rest is
+    not typed."""
+    fb, ex, log, asker, guard = make(UnreadAfterPress(1000, 800), answer=False)
+    result = ex.run([{"action": "type", "text": "go now"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="今すぐ削除(N)")], asker.calls
+    assert fb.pressed == ["続行"] and result.failed, (fb.pressed, result.lines)
+    fb, ex, log, asker, guard = make(UnreadAfterPress(1000, 800, unread=2), answer=False)
+    result = ex.run([{"action": "type", "text": "go now"}])
+    assert asker.calls == [] and fb.pressed == ["続行"] and result.failed, (asker.calls, fb.pressed, result.lines)
+    assert log.of(StepFinished)[0].note == S.STEP_INPUT_TARGET_CHANGED
+
+
+def test_a_yes_given_after_the_focus_could_not_be_read_for_a_moment_is_kept():
+    """A1-6: 詳細(D) was pressed and the focus could not be read once; the E after it asks about 削除(E) for the focus
+    read a moment later, and the user's yes is compared with that focus, the one the question was about: the E is
+    typed."""
+    fb = FlakyFocus(1000, 800)
+    fb.add_window("プロパティ", Rect(200, 200, 500, 300), "app.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo("詳細(D)", "Button"), ElementInfo("削除(E)", "Button")]
+    fb.focused = ElementInfo("プロパティ", "Pane")
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    result = ex.run([{"action": "type", "text": "de"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(E)")], asker.calls
+    assert fb.typed == ["e"] and not result.failed, (fb.typed, result.lines)
+
+
+WPF_WINDOW = "HwndWrapper[Expense.exe;;4f1b6c]"
+FORMS_WINDOW = "WindowsForms10.Window.8.app.0.141b42a_r6_ad1"
+
+
+@pytest.mark.parametrize("cls", [WPF_WINDOW, FORMS_WINDOW])
+@pytest.mark.parametrize("focus", [ElementInfo("明細", "TabItem"), ElementInfo("音量", "Slider"), ElementInfo("経費精算", "Window"),
+                                   ElementInfo("", "Pane"), None], ids=lambda f: f.role if f is not None else "None")
+def test_text_typed_in_a_wpf_or_windows_forms_window_is_checked_where_a_letter_alone_presses_a_button(cls, focus):
+    """PE1-1: in WPF and Windows Forms a letter presses the button whose access key it is unless the focused control
+    takes it, and a typed letter does so as a pressed one does: from a tab, a slider, the window or a focus that cannot
+    be read, the D of 'Daiba' asks before it presses 削除(D), as the key d does."""
+    for action in ({"action": "type", "text": "Daiba"}, {"action": "key", "text": "d"}):
+        fb = PressesByLetter(1000, 800, keys={"d": "削除(D)", "r": "登録(R)"})
+        fb.add_window("経費精算", Rect(0, 0, 1000, 800), "expense.exe", class_name=cls)
+        fb.access_controls = [ElementInfo("ファイル(F)", "MenuItem", access_key="Alt+F"), ElementInfo("削除(D)", "Button"),
+                              ElementInfo("登録(R)", "Button")]
+        fb.focused = focus
+        fb, ex, log, asker, guard = make(fb, answer=False)
+        ex.run([action])
+        assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], (action, asker.calls)
+        assert fb.pressed == [], (action, fb.pressed)
+
+
+def test_a_typed_letter_that_pastes_protected_content_through_a_button_of_wpf_asks():
+    """PE1-1: in WPF with a tab focused, the P of 'Paste' presses 貼り付け(P), which pastes the clipboard: with
+    protected content there it asks with the note before it is typed."""
+    fb = PressesByLetter(1000, 800, keys={"p": "貼り付け(P)"})
+    fb.add_window("経費精算", Rect(0, 0, 1000, 800), "expense.exe", class_name=WPF_WINDOW)
+    fb.access_controls = [ElementInfo("貼り付け(P)", "Button"), ElementInfo("登録(R)", "Button")]
+    fb.focused = ElementInfo("明細", "TabItem")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.user_copies("Xk9!vault", private=True)
+    ex.run([{"action": "type", "text": "Paste"}])
+    assert S.CONFIRM_PRIVATE_PASTE in [c[0] for c in asker.calls] and fb.pressed == [], (asker.calls, fb.pressed)
 
 
 def test_a_space_typed_while_a_risky_button_has_the_focus_is_asked_about_as_the_press_it_makes():

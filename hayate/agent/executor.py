@@ -55,8 +55,8 @@ from ..events import Emit, Notice, PointerFeedback, StepFinished, StepStarted
 from ..safety.guard import RunGuard, RunStopped, StopReason
 from ..safety.policy import (
     ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _code_focus_unknown, _focus_unknown,
-    _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette, is_access_key_press,
-    is_double_click, is_paste_combo, opens_menu, takes_commands,
+    _is_file_dialog, _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette,
+    is_access_key_press, is_double_click, is_paste_combo, opens_menu, takes_commands,
 )
 from .actions import CLICKS, PASSIVE_ACTIONS, Action, ActionError, parse_actions
 from .observe import (
@@ -344,15 +344,6 @@ def _same_control(a: ElementInfo | None, b: ElementInfo | None) -> bool:
     return a.name == b.name and _role_name(a) == _role_name(b)
 
 
-def _typed_on(before: ElementInfo | None, after: ElementInfo | None) -> bool:
-    """After a character that may press a control was typed into ``before`` (the focused control then), whether the
-    rest may go to ``after`` (the focused control now): the same control, or a focus that cannot be read. Anything
-    else is a press that moved the focus (EXA-1, EXA1-4): the rest would go to a control nothing was checked for.
-    Typing that moves the focus by itself (a list's type-ahead, the box a grid's cell opens for the text) is never
-    checked as presses (``access_keys_matter``: those controls take the letters, A1-2-1)."""
-    return before is None or after is None or _same_control(before, after)
-
-
 def _in_text_field(element: ElementInfo | None) -> bool:
     return element is not None and (element.is_password or _role_name(element) in TEXT_ROLES)
 
@@ -427,12 +418,15 @@ def _ends_run(
     combo: KeyCombo, *, password: bool, window: WindowInfo | None = None, focus: ElementInfo | None = None,
 ) -> bool:
     """A key before which a run of keyboard input ends (W§2): it switches window or desktop,
-    copies, opens a menu (``opens_menu``: in ``window``, with ``focus``), or leaves a password field:
-    Tab, and Alt and a letter or digit, which presses the button whose access key it is (A1-4: then it
-    is checked as that button, not shown as typed into the field)."""
+    copies, opens a menu (``opens_menu``: in ``window``, with ``focus``), or leaves a password field
+    (Tab), and Alt and a letter or digit in a password field or a dialog box (a command box of a
+    terminal program's dialog: PuTTY's, ConEmu's), which presses the button whose access key it is
+    (A1-4, PE1-4: then it is checked as that button, 削除(D), not shown as typed into the field)."""
     if _switches_window(combo) or _is_copy_key(combo) or opens_menu(combo, window, focus):
         return True
-    return password and (combo.key == "tab" or ("alt" in combo.modifiers and is_access_key_press(combo, focus)))
+    if "alt" in combo.modifiers and is_access_key_press(combo, focus) and (password or _is_file_dialog(window)):
+        return True
+    return password and combo.key == "tab"
 
 
 def _plan_action(action: Action) -> list[_Piece]:
@@ -974,18 +968,20 @@ class ActionExecutor:
 
     def _menu_carried(self, menu: _Menu) -> bool:
         """At the first batch of a request: whether the menu the last request left open (``_menu_left_open``) is
-        still the one on the screen: each of its pop-ups still there and where it was, and the focus on its
-        target, on a menu's entry, or not known. Else the user may have closed it and opened another since (shown
-        by the same classic menu window, or by a new pop-up of the same program, which would count as its own):
-        the one open now is picked up instead, for the control it was opened on (A13-1, VX-1). A submenu opened
-        since counts as a level (A13-2). Never raises."""
+        still the one on the screen: some of its pop-ups still there, each where it was (one that closed since
+        was a submenu the user closed, or a pop-up beside the menu: A1-3, PE1-3), and the focus on its target, on
+        a menu's entry, or not known. Else the user may have closed it and opened another since (shown by the same
+        classic menu window at another place, or by a new pop-up of the same program, which would count as its
+        own): the one open now is picked up instead, for the control it was opened on (A13-1, VX-1). Its levels
+        are the classic menu windows open now (a submenu opened or closed since, A13-2). Never raises."""
         left, menu.left = menu.left, {}
         try:
             listed = self._all_windows()
             if listed is None:
                 return False
             now = {w.handle: w.rect for w in listed if not w.minimized}
-            if any(now.get(handle) != rect for handle, rect in left.items()):
+            still = {handle: rect for handle, rect in left.items() if handle in now}
+            if not still or any(now[handle] != rect for handle, rect in still.items()):
                 return False
             focus = self._focused()
             target = menu.target[1]
@@ -994,19 +990,21 @@ class ActionExecutor:
             ):
                 return False
             menus = sum(1 for w in listed if w.class_name == MENU_CLASS and not w.minimized)
-            menu.depth = max(menu.depth, min(menus, MENU_DEPTH_LIMIT))
+            if menus:
+                menu.depth = min(menus, MENU_DEPTH_LIMIT)
             return True
         except Exception:
             log.debug("could not look at the menu left open", exc_info=True)
             return False
 
     def _pick_up_open_menu(self) -> None:
-        """A classic pop-up menu ("#32768") on the screen as a batch starts with no menu followed (opened by a
-        press on a drop-down button, by the user, or by an earlier request that could not carry it over:
-        ``_menu_carried``): followed from here on, for the window in front and its focus, so that a letter is
-        checked as the entry it chooses there (A1-3). A focus on an entry of the menu tells nothing of the control
-        it was opened on (A13-3), and each pop-up open is a level that Esc closes (A13-2). Menus that are no such
-        window are not known here. Never raises."""
+        """A classic pop-up menu ("#32768") on the screen with no menu followed, as a batch starts (opened by
+        the user, or by an earlier request that could not carry it over: ``_menu_carried``) or before keys of
+        the batch (a press on a drop-down button opened it in this batch: A1-2, PE1-2): followed from here on,
+        for the window in front and its focus, so that a letter is checked as the entry it chooses there (A1-3).
+        A focus on an entry of the menu tells nothing of the control it was opened on (A13-3), and each pop-up
+        open is a level that Esc closes (A13-2). Menus that are no such window are not known here. Never
+        raises."""
         try:
             listed = self._all_windows()
             menus = {w.handle for w in listed or () if w.class_name == MENU_CLASS and not w.minimized}
@@ -2349,6 +2347,8 @@ class ActionExecutor:
         pieces = self._plan(number)
         if self._menu is not None:
             self._menu_evidence(self._menu)  # notes its pop-ups while they are on the screen
+        elif not self._covered(number, 0):
+            self._pick_up_open_menu()  # a press of this batch may have opened one (a drop-down button)
         focus: ElementInfo | None = None
         fresh = False  # ``focus`` was read for the piece at hand
         if action.kind == "type" and self._menu is not None and not self._covered(number, 0):
@@ -2372,6 +2372,8 @@ class ActionExecutor:
                 self._check_run_target(run, piece)
             else:
                 if not fresh:
+                    if previous is not None and self._menu is None:
+                        self._pick_up_open_menu()  # the piece before may have opened one (Space on a drop-down button)
                     focus, fresh = self._focus_for_keys(window), True
                 if self._starts_run(piece, window, focus):
                     run = self._start_run(number, k, window, focus)
@@ -2582,15 +2584,18 @@ class ActionExecutor:
         (and said yes).
         Sets ``_press_letters``, the characters ``_send`` types up to and looks again after (the first that
         presses something new, or, when the controls cannot be read, all of those checked), ``_press_known``,
-        whether they could be read, and ``_press_done``, ``done`` with the characters checked here."""
+        whether they could be read, and ``_press_done``, ``done`` with the characters checked here.
+        While a classic menu is open over the text field that has the focus (``_menu_over_field``) the letters
+        choose its entries: they are checked as keys in that menu (PE1V-N1)."""
         done = {} if done is None else done
         self._press_letters, self._press_known, self._press_done = frozenset(), True, done
-        space = " " in text and _role_name(focus) in SPACE_PRESS_ROLES
+        keys_focus = None if self._menu_over_field(focus) else focus  # where the keys go, as far as checking them goes
+        space = " " in text and _role_name(keys_focus) in SPACE_PRESS_ROLES
         chars = [
             ch for ch in dict.fromkeys(text.casefold())
             if (ch == " " and space) or (
                 ch.isascii() and ch.isalnum()
-                and access_keys_matter(KeyCombo((), ch), window, focus, self._menu_target, typed=True)
+                and access_keys_matter(KeyCombo((), ch), window, keys_focus, self._menu_target, typed=True)
             )
         ]
         if not chars:
@@ -2603,12 +2608,12 @@ class ActionExecutor:
         else:
             pressed: dict[str, frozenset[str]] = {}
             for ch in chars:
-                targets = access_key_targets(KeyCombo((), ch), controls, focus, self._menu_target) if ch != " " else []
+                targets = access_key_targets(KeyCombo((), ch), controls, keys_focus, self._menu_target) if ch != " " else []
                 if targets:
                     pressed[ch] = frozenset(name for control in targets for name in (_names(control) or {"?"}))
             if space:
-                assert focus is not None
-                pressed[" "] = frozenset({f"{_role_name(focus)}:{_flat(focus.name)}"})
+                assert keys_focus is not None
+                pressed[" "] = frozenset({f"{_role_name(keys_focus)}:{_flat(keys_focus.name)}"})
             cut = next((n for n, ch in enumerate(chars) if ch in pressed and done.get(ch) != pressed[ch]), None)
             upto = chars if cut is None else chars[: cut + 1]
             check = [ch for ch in upto if ch not in pressed or done.get(ch) != pressed[ch]]
@@ -2619,11 +2624,11 @@ class ActionExecutor:
         asked = unknown_asked = False
         for ch in check:
             if ch == " ":
-                verdict, names, clip = self._key_check(SPACE, window, focus)
+                verdict, names, clip = self._key_check(SPACE, window, keys_focus)
             elif unknown_asked:
                 continue
             else:
-                verdict, names, clip = self._key_check(KeyCombo((), ch), window, focus, searched=(controls,))
+                verdict, names, clip = self._key_check(KeyCombo((), ch), window, keys_focus, searched=(controls,))
                 if controls is None and letters > 1 and verdict.kind == "confirm":
                     note = S.TYPE_KEYS_UNKNOWN_NOTE.format(text=_card_text(whole or text))
                     verdict = replace(verdict, detail=f"{verdict.detail}\n{note}")
@@ -2657,6 +2662,25 @@ class ActionExecutor:
         window, element = target
         return target if (element is not None and element.is_password) or takes_commands(window, element) else None
 
+    def _menu_over_field(self, focus: ElementInfo | None) -> bool:
+        """PE1V-N1: whether a classic menu the agent follows is on the screen while the focus is still read in the
+        text field it was opened on (UI Automation keeps reporting that field while a menu opened with the mouse
+        runs, Notepad's for one): a letter then chooses an entry of the menu (貼り付け(P), 削除(D)) and is not
+        typed into the field. Not for a password field, a terminal or a command box: keys there are asked about
+        as input that a menu may take (``_menu_may_still_be_open``). Never raises."""
+        menu = self._menu
+        if menu is None or focus is None or focus.is_password or _role_name(focus) not in TEXT_ROLES:
+            return False
+        target_window, target = menu.target
+        if target is None or not _same_control(focus, target) or takes_commands(target_window, target):
+            return False
+        try:
+            listed = self._all_windows()
+            return any(w.class_name == MENU_CLASS and not w.minimized and self._is_popup(w, menu) for w in listed or ())
+        except Exception:
+            log.debug("could not look for the menu's pop-ups", exc_info=True)
+            return False
+
     def _key_check(
         self, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None, *, typed: str = "",
         searched: tuple[list[ElementInfo] | None] | None = None,
@@ -2671,7 +2695,11 @@ class ActionExecutor:
         it, a chat may send it, pasted line breaks included): ``check_key`` checks it with the key, so
         the question shows it.
         Returns the verdict, the names of the controls it is about (for the batch card) and the
-        clipboard text the question showed."""
+        clipboard text the question showed. A letter or digit alone while a classic menu is open over the
+        text field that has the focus chooses in that menu (``_menu_over_field``, PE1V-N1)."""
+        key = combo.key
+        if len(key) == 1 and key.isascii() and key.isalnum() and set(combo.modifiers) <= {"shift"} and self._menu_over_field(focus):
+            focus = None
         matter = access_keys_matter(combo, window, focus, self._menu_target)
         controls: list[ElementInfo] | None = [] if not matter else self._access_controls() if searched is None else searched[0]
         both = (
@@ -2796,18 +2824,22 @@ class ActionExecutor:
     ) -> None:
         """EXA-1: ``text`` where some of its characters may press a control (``letters``, from
         ``_check_letters``; ``done``: those checked so far): it is typed up to and including the first of
-        them, and the rest only into the same window (a press may have closed a dialog; the questions were
-        about the window as it was) and the same focused control (``_typed_on``: a press may have moved the
-        focus to another control; one that could not be read for a moment is compared with the last one read).
-        Where the controls could be read (``known``), the rest
-        is checked first as ``_check_letters`` checks text, against the controls and the focused control as
-        they are then (a press can show other controls); where they could not, each character is typed apart
-        only once, the first time it comes (later ones press what it pressed)."""
+        them (also where it is part of what a character folds to: ß is checked as s, A1-1), and the rest only
+        into the same window (a press may have closed a dialog; the questions were about the window as it was)
+        and the same focused control (a press may have moved the focus to another control). A focus that cannot
+        be read is looked at once more, as a press may be redrawing the window; one that still cannot be read
+        where it could be before, or that can be read where it could not be before, may be another control and
+        counts as moved (A1-4); one that could not be read before and still cannot be tells nothing. A
+        classic menu the press opened is followed from there (``_pick_up_open_menu``, A1-2). Where the controls
+        could be read (``known``), the rest is checked first as ``_check_letters`` checks text, against the
+        controls and the focused control as they are then (a press can show other controls); where they could
+        not, each character is typed apart only once, the first time it comes (later ones press what it
+        pressed)."""
         whole = text
         handle = _handle(window)
         first = True
         while text:
-            cut = next((i + 1 for i, ch in enumerate(text) if ch.casefold() in letters), len(text))
+            cut = next((i + 1 for i, ch in enumerate(text) if any(c in letters for c in ch.casefold())), len(text))
             part, text = text[:cut], text[cut:]
             self._type_chunks(part, window, None, first=first)
             first = False
@@ -2815,17 +2847,22 @@ class ActionExecutor:
                 break
             self.guard.sleep(self.timing.after_key)  # what the character pressed shows before the look
             self._check_same_window(handle)
+            if self._menu is None:
+                self._pick_up_open_menu()
             now = self._focused()
-            if not _typed_on(focus, now):
+            if now is None:  # the press may be redrawing the window: looked at once more
+                self.guard.sleep(self.timing.after_key)
+                self._check_same_window(handle)
+                now = self._focused()
+            if not _same_control(focus, now):
                 raise _Stop(_INPUT_TARGET_CHANGED, note=S.STEP_INPUT_TARGET_CHANGED)
+            focus = now
             if known:
-                self._check_letters(text, window, now, done, whole)
+                self._check_letters(text, window, focus, done, whole)
                 letters, known = self._press_letters, self._press_known
                 self._press_letters, self._press_known, self._press_done = frozenset(), True, {}
             else:
-                letters = letters - {part[-1].casefold()}
-            if now is not None:  # a focus that could not be read for a moment is compared with the last one read
-                focus = now
+                letters = letters - set(part[-1].casefold())
 
     def _type_in_menu(self, number: int, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
         """A ``type`` while a menu is open and the focus is not in a text field: its letters choose
@@ -2902,6 +2939,8 @@ class ActionExecutor:
         window = self._keyboard_window()
         if self._menu is not None:
             self._menu_evidence(self._menu)
+        else:
+            self._pick_up_open_menu()  # a press of this batch may have opened one (a drop-down button)
         focus = self._focused()
         verdict, names, clip = self._key_check(combo, window, focus)  # never part of a run
         if self._enforce(verdict, covered_by_batch=self._on_card(names) and self._card_shows_message(verdict, focus)):

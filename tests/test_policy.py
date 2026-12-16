@@ -275,7 +275,8 @@ def test_the_question_shows_a_flat_short_name():
      ("ConEmu64.exe", ""), ("Hyper.exe", ""), ("Tabby.exe", ""), ("ubuntu2204.exe", ""), ("windowsterminal.exe", ""),
      ("", "gnome-terminal-server\0Gnome-terminal-server"), ("", "xterm\0XTerm"), ("", "konsole\0konsole"), ("", "Alacritty\0Alacritty"),
      ("", "kitty\0kitty"), ("", "org.wezfurlong.wezterm"), ("gnome-terminal-server", ""), ("xfce4-terminal", ""), ("", "MINTTY"),
-     ("RLogin.exe", ""), ("Poderosa.exe", ""), ("Xshell.exe", ""), ("SecureCRT.exe", ""), ("ttermpro.exe", "")],
+     ("RLogin.exe", ""), ("Poderosa.exe", ""), ("Xshell.exe", ""), ("SecureCRT.exe", ""), ("ttermpro.exe", ""),
+     ("kitty_portable.exe", ""), ("MobaXterm_Personal_24.2.exe", "")],
 )
 def test_terminals_are_recognised_by_window_class_or_program(app, class_name):
     assert is_terminal(term(app, "user@host: ~", class_name))
@@ -286,7 +287,7 @@ def test_terminals_are_recognised_by_window_class_or_program(app, class_name):
     [("notepad.exe", "Notepad", "無題 - メモ帳"), ("chrome.exe", "Chrome_WidgetWin_1", "Terminal - Wikipedia"),
      ("explorer.exe", "CabinetWClass", "ダウンロード"), ("taskmgr.exe", "TaskManagerWindow", "タスク マネージャー"),
      ("winword.exe", "OpusApp", "cmd.exe の使い方.docx - Word"), ("", "", ""),
-     ("Code.exe", "Chrome_WidgetWin_1", "main.py - Visual Studio Code")],
+     ("Code.exe", "Chrome_WidgetWin_1", "main.py - Visual Studio Code"), ("kittyhawk.exe", "KittyHawkMain", "Kitty Hawk")],
 )
 def test_ordinary_windows_are_not_terminals(app, class_name, title):
     assert not is_terminal(term(app, title, class_name))
@@ -337,6 +338,24 @@ def test_a_text_field_of_a_terminal_programs_dialog_box_takes_commands():
         assert p.check_key(key("enter"), dialog, field).kind == "confirm", title
     # a dialog of another program is no command box
     assert not takes_commands(term("notepad.exe", "検索", "#32770"), ElementInfo(name="検索する文字列(N):", role="Edit"))
+
+
+def test_the_settings_box_of_putty_under_any_name_and_the_dialogs_of_portable_terminals_take_commands():
+    """PuTTY's 設定 box (PuTTYConfigBox) under the program name of a fork (PuTTYtray, a renamed KiTTY), and the
+    dialog boxes of the portable and versioned builds of KiTTY and MobaXterm: what is typed into their text fields is
+    asked about as a command; their buttons are no command boxes, and the boxes are no terminals."""
+    p = Policy()
+    field = ElementInfo(name="リモートコマンド(R):", role="Edit")
+    for app, title, class_name in (
+        ("puttytray.exe", "PuTTYtray 設定", "PuTTYConfigBox"), ("kitty_portable.exe", "KiTTY Configuration", "PuTTYConfigBox"),
+        ("kitty_portable.exe", "KiTTY - 確認", "#32770"), ("MobaXterm_Personal_24.2.exe", "MobaXterm - 確認", "#32770"),
+    ):
+        dialog = term(app, title, class_name)
+        assert not is_terminal(dialog) and takes_commands(dialog, field), (app, class_name)
+        assert not takes_commands(dialog, button("開く(O)")), (app, class_name)
+        assert p.check_type("rm -rf ~/projects", dialog, field).kind == "confirm", (app, class_name)
+    # the dialog box of a program that is no terminal stays no command box, whatever its name
+    assert not takes_commands(term("kittyhawk.exe", "設定", "#32770"), field)
 
 
 def test_paste_combos():
@@ -1765,6 +1784,18 @@ def test_a_menu_bar_opened_with_alt_and_a_letter_shows_what_paste_would_put_in()
     assert not opens_menu("alt+v", TERATERM) and not opens_menu("ctrl+e", ISE) and not opens_menu("alt+1", XFCE)
 
 
+def test_alt_and_a_letter_in_a_dialog_box_of_a_terminal_with_a_menu_bar_opens_no_menu():
+    """PE1-6: a dialog box of Tera Term has no menu bar: Alt and a letter there presses its button or moves to the box it
+    labels, so no paste from a menu is shown for the keys after it."""
+    dialog = term("ttermpro.exe", "Tera Term: 新しい接続", "#32770")
+    host = ElementInfo(name="ホスト(T):", role="ComboBox")
+    assert not opens_menu("alt+e", dialog, host) and not opens_menu("alt+t", dialog, host) and not opens_menu("alt+shift+e", dialog)
+    run = Policy().check_keyboard([key("alt+e"), key("p")], dialog, host, clipboard=CLIP)
+    assert S.MENU_RUN_PASTE.split("\n")[0] not in run.detail and "rd /s /q" not in run.detail, run.detail
+    # its main window has one
+    assert opens_menu("alt+e", TERATERM)
+
+
 def test_paste_and_enter_chosen_in_tera_terms_menu():
     p = Policy()
     target = (TERATERM, None)
@@ -2318,17 +2349,28 @@ def test_a_letter_alone_presses_no_entry_of_a_menu_bar():
     assert access_key_targets(key("f"), controls, None, (forms, None)) == bar[:1]
 
 
-def test_a_letter_of_text_typed_in_a_wpf_or_windows_forms_window_is_checked_only_with_a_button_focused():
-    """A1-2-1: text typed into a grid's cell goes into the box the cell opens for it, and text typed into a list
-    searches its rows: their letters press no button, so they are not checked as access keys (nor asked about as
-    keys the controls of which cannot be read). With a button focused they are, as in any program."""
+def test_a_letter_of_text_typed_in_a_wpf_or_windows_forms_window_is_checked_but_in_a_grid_or_a_list():
+    """A1-2-1, PE1-1: text typed into a grid's cell goes into the box the cell opens for it, and text typed into a
+    list searches its rows: their letters press no button, so they are not checked as access keys. Windows sends a
+    typed letter as the same character as the key, so anywhere else it is checked as the key is: from a button, a
+    tab, a slider, WPF's tree (no text search), the window or a focus that cannot be read."""
     wpf = WindowInfo(4, "経費精算", "Expense.exe", Rect(0, 0, 800, 600), class_name="HwndWrapper[Expense.exe;;4f1b6c]")
     forms = WindowInfo(5, "顧客管理", "Crm.exe", Rect(0, 0, 800, 600), class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1")
     for window in (wpf, forms):
         for focus in (ElementInfo(name="金額 行 1", role="Custom"), ElementInfo(name="金額 行 1", role="DataItem"),
-                      item("経費", role="TreeItem"), item("2024-12 交通費"), item("明細", role="TabItem"), None):
+                      ElementInfo(name="明細", role="DataGrid"), ElementInfo(name="明細", role="Table"),
+                      item("2024-12 交通費"), ElementInfo(name="経費の一覧", role="List")):
             assert not access_keys_matter(key("d"), window, focus, typed=True), (window.title, focus)
-        assert access_keys_matter(key("d"), window, button("登録(R)"), typed=True), window.title
+        for focus in (button("登録(R)"), item("明細", role="TabItem"), ElementInfo(name="金額", role="Slider"),
+                      ElementInfo(name="", role="Pane"), ElementInfo(name="経費精算", role="Window"), None):
+            assert access_keys_matter(key("d"), window, focus, typed=True), (window.title, focus)
+            assert access_keys_matter(key("d"), window, focus), (window.title, focus)  # as the key alone
+    # a tree: WPF's has no text search, the system's (Windows Forms) searches its rows
+    assert access_keys_matter(key("d"), wpf, item("経費", role="TreeItem"), typed=True)
+    assert access_keys_matter(key("d"), wpf, ElementInfo(name="経費", role="Tree"), typed=True)
+    assert not access_keys_matter(key("d"), forms, item("経費", role="TreeItem"), typed=True)
+    # a key alone in a WPF grid's cell is still checked (the cell of a grid that cannot be edited leaves it to the keys)
+    assert access_keys_matter(key("d"), wpf, ElementInfo(name="金額 行 1", role="Custom"))
     # a dialog box takes a typed letter as its buttons' access key, as before (but in its list: see the test above)
     assert access_keys_matter(key("d"), term("notepad.exe", "メモ帳", "#32770"), None, typed=True)
 
