@@ -274,14 +274,16 @@ def user_click(x: int, y: int, pause=time.sleep) -> None:
         d.close()
 
 
-def user_keys(*codes: int, pause=time.sleep) -> None:
-    """The user presses the given virtual keys together (Windows only)."""
+def user_keys(*codes: int, pause=time.sleep, hold: float = 0.0) -> None:
+    """The user presses the given virtual keys together (Windows only), and keeps them down ``hold`` s longer."""
     import ctypes
 
     user32 = ctypes.WinDLL("user32")
     for code in codes:
         user32.keybd_event(code, 0, 0, 0)
         pause(0.03)
+    if hold > 0:
+        pause(hold)
     for code in reversed(codes):
         user32.keybd_event(code, 0, 0x0002, 0)  # key up
         pause(0.03)

@@ -50,8 +50,8 @@ GAP_TO_PANEL = 12
 FRAME_GUESS = QMargins(8, 32, 8, 8)  # title bar and borders, until the window system reports the real ones
 _FALLBACK_COLORS = {"ok": "#18794E", "warn": "#AD5700", "muted": "#687076"}  # when no theme is loaded
 _HOTKEY_FIELDS = (
-    ("hotkey_summon", T.HOTKEY_SUMMON, T.HOTKEY_EXAMPLE),
-    ("hotkey_talk", T.HOTKEY_TALK, T.HOTKEY_TALK_NOTE),
+    ("hotkey_summon", T.HOTKEY_SUMMON, T.HOTKEY_SUMMON_NOTE),
+    ("hotkey_talk", T.HOTKEY_TALK, T.HOTKEY_TALK_NOTE),  # optional: "" = none
 )
 
 
@@ -146,12 +146,13 @@ class HotkeyField(QLineEdit):
     capture_started = Signal()  # the field has the keyboard and waits for a combination
     capture_ended = Signal()
 
-    def __init__(self, text: str = "", parent: QWidget | None = None):
+    def __init__(self, text: str = "", parent: QWidget | None = None, *, empty: str = S.HOTKEY_CAPTURE):
         super().__init__(text, parent)
         # Key names are typed in Latin letters: with the Japanese input method on they
         # would come out full-width or as kana.
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
-        self.setPlaceholderText(S.HOTKEY_CAPTURE)
+        self._empty = empty  # what an empty field says while it does not wait for a key ("なし")
+        self.setPlaceholderText(empty)
         self.capturing = False  # the field has the keyboard and waits for a combination
 
     def show_key(self, label: str) -> None:
@@ -167,12 +168,14 @@ class HotkeyField(QLineEdit):
     def focusInEvent(self, event: QFocusEvent) -> None:
         super().focusInEvent(event)
         self.capturing = True
+        self.setPlaceholderText(S.HOTKEY_CAPTURE)
         self.clear()  # "キーを押してください" shows; leaving without a key brings the old one back
         self.capture_started.emit()
 
     def focusOutEvent(self, event: QFocusEvent) -> None:
         super().focusOutEvent(event)
         self.capturing = False
+        self.setPlaceholderText(self._empty)
         self.capture_ended.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -207,7 +210,9 @@ class SettingsHost(Protocol):
         """Store the changes and pass them on (agent, panel, voice)."""
 
     def set_hotkey(self, field: str, combo: str) -> bool:
-        """Re-register a hot key and store it; False (nothing changed) when it cannot be used."""
+        """Re-register a hot key and store it; False (nothing changed) when it cannot be used.
+
+        An empty ``combo`` for "hotkey_talk" removes the extra talk key."""
 
     def hotkeys_supported(self) -> bool: ...
 
@@ -637,10 +642,11 @@ class SettingsDialog(QWidget):
         self._hotkey_note_texts: dict[str, str] = {}
         self._capture_notes: dict[str, str] = {}  # the note shown while a field waits for a key
         for field, title, note in _HOTKEY_FIELDS:
+            optional = field == "hotkey_talk"
             layout.addWidget(QLabel(title))
             row = QHBoxLayout()
             row.setSpacing(8)
-            edit = HotkeyField(self._hotkey_label(getattr(settings, field)))
+            edit = HotkeyField(self._hotkey_label(getattr(settings, field)), empty=T.HOTKEY_NONE if optional else S.HOTKEY_CAPTURE)
             edit.setEnabled(supported)
             edit.returnPressed.connect(lambda field=field: self._apply_hotkey(field))
             edit.captured.connect(lambda field=field: self._apply_hotkey(field))
@@ -651,6 +657,10 @@ class SettingsDialog(QWidget):
             button.setEnabled(supported)
             row.addWidget(edit, 1)
             row.addWidget(button)
+            if optional:  # the extra talk key can go again: holding the summon key talks anyway
+                self.hotkey_clear = _button(T.HOTKEY_CLEAR, self._clear_talk_key)
+                self.hotkey_clear.setEnabled(supported and bool(settings.hotkey_talk))
+                row.addWidget(self.hotkey_clear)
             layout.addLayout(row)
             self.hotkey_edits[field] = edit
             self.hotkey_notes[field] = _note(note)
@@ -661,14 +671,20 @@ class SettingsDialog(QWidget):
             layout.addWidget(_note(T.HOTKEY_WINDOWS_ONLY))
         layout.addSpacing(6)
 
-        on_windows = sys.platform == "win32"
+        on_windows = autostart.supported()
         self.autostart = QCheckBox(T.AUTOSTART)
         self.autostart.setEnabled(on_windows)
+        # What Windows will do at the next sign-in: also clear when switched off in Windows' own
+        # list of startup apps, or when the entry starts another (or a deleted) copy of Hayate.
         self.autostart.setChecked(on_windows and autostart.is_enabled())
         self.autostart.clicked.connect(self._apply_autostart)
         layout.addWidget(self.autostart)
-        self.autostart_note = _note("" if on_windows else T.AUTOSTART_WINDOWS_ONLY)
-        self.autostart_note.setVisible(not on_windows)
+        if not on_windows:
+            autostart_note = T.AUTOSTART_WINDOWS_ONLY
+        else:
+            autostart_note = T.AUTOSTART_OFF_IN_WINDOWS if autostart.switched_off_in_windows() else ""
+        self.autostart_note = _note(autostart_note)
+        self.autostart_note.setVisible(bool(autostart_note))
         layout.addWidget(self.autostart_note)
         layout.addStretch(1)
         layout.addWidget(_note(T.STOP_HINT))
@@ -693,7 +709,7 @@ class SettingsDialog(QWidget):
         ask = getattr(self._host, "hotkey_registered", None)
         if callable(ask):
             return bool(ask(field))
-        if not self._host.hotkeys_supported():
+        if not self._host.hotkeys_supported() or not getattr(self._store.get(), field):
             return False
         return field != "hotkey_talk" or self._host.current_voice() is not None
 
@@ -731,6 +747,10 @@ class SettingsDialog(QWidget):
         if not typed and edit.capturing:
             edit.show_key(self._hotkey_label(stored))  # Enter before any key: nothing was tried, the key stays
             return
+        if not typed:
+            # 変更 next to an empty field (no extra talk key yet): it waits for the keys.
+            edit.setFocus(Qt.FocusReason.OtherFocusReason)
+            return
         reason = T.HOTKEY_UNUSABLE_TAKEN
         try:
             hotkey = parse_hotkey(typed)
@@ -747,12 +767,24 @@ class SettingsDialog(QWidget):
             edit.show_key(hotkey.label)
             note.setText(T.HOTKEY_OK)
             _set_tone(note, "ok")
+            if field == "hotkey_talk":
+                self.hotkey_clear.setEnabled(True)
             return
         # Not usable: say why, and show the combination that is still in force.
         attempted = hotkey.label if hotkey is not None else typed
         note.setText(f"{attempted}: {reason}" if attempted else reason)
         _set_tone(note, "warn")
         edit.show_key(self._hotkey_label(stored))
+
+    def _clear_talk_key(self) -> None:
+        """なしにする: no extra talk key any more (holding the summon key still talks)."""
+        edit, note = self.hotkey_edits["hotkey_talk"], self.hotkey_notes["hotkey_talk"]
+        if not self._host.set_hotkey("hotkey_talk", ""):
+            return
+        edit.show_key("")
+        note.setText(T.HOTKEY_CLEARED)
+        _set_tone(note, "ok")
+        self.hotkey_clear.setEnabled(False)
 
     def _apply_autostart(self, on: bool) -> None:
         try:

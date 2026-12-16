@@ -1,9 +1,10 @@
 """Windows desktop backend: SendInput, GDI capture through mss, Win32 window management.
 
-All coordinates are physical pixels of the virtual desktop, which only holds in a
-per-monitor DPI aware process: the constructor makes the process aware and records the
-outcome in ``dpi_awareness``. An instance belongs to one worker thread; ``poll_user_input``
-alone may be called from another thread.
+All coordinates are physical pixels of the virtual desktop, which only holds where Windows
+does not scale them: the constructor makes the process per-monitor DPI aware, or else its
+own thread (``_correct_dpi_awareness``), and records the outcome in ``dpi_awareness``. An
+instance belongs to one worker thread; ``poll_user_input`` alone may be called from another
+thread (and ``is_elevated``, which only reads what the constructor found).
 
 Importing this module is harmless on any OS. Constructing ``WindowsBackend`` needs Windows.
 """
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from typing import Any, Callable, Generic, Iterator, Sequence, TypeVar
@@ -38,10 +39,14 @@ _ELEVATED = (
     "Ask the user to do this step."
 )
 _LOCKED = "The screen is locked or showing a Windows security prompt. Wait for the user."
-_USER_MODIFIER = "The user is holding a modifier key; nothing was typed."
+_USER_MODIFIER = "The user is holding a modifier key; nothing was {done}."
 _CLIPBOARD_BUSY = "The clipboard is in use by another program."
 _CLIPBOARD_FAILED = "The clipboard could not be changed."
 _QUOTES_INSIDE = "Nothing was opened: {target!r} has quotes inside it. Give the name or path without quotes."
+_DPI_UNAWARE = (
+    "Windows scales the screen coordinates for this program (DPI awareness: {awareness}), so clicks would miss. "
+    "Remove the high-DPI compatibility setting of python(w).exe and start Hayate again."
+)
 
 #: Registered clipboard formats that keep a clipboard change out of the Windows clipboard
 #: history and out of cloud sync.
@@ -142,8 +147,15 @@ class WindowsBackend(DesktopBackend):
     def __init__(self) -> None:
         if sys.platform != "win32":
             raise BackendError("The Windows backend only runs on Windows.")
-        #: "per_monitor_v2" or "per_monitor" when coordinates can be trusted on every monitor
-        self.dpi_awareness = win32.ensure_dpi_awareness()
+        #: The DPI awareness this thread got from the process: "per_monitor_v2" once Qt has made
+        #: the process aware, which happens before the backend starts, unless a compatibility
+        #: setting of the program forces an older mode.
+        self.process_dpi_awareness = win32.ensure_dpi_awareness()
+        #: The awareness this backend's coordinates are in: "per_monitor_v2" or "per_monitor",
+        #: the process's or this thread's own (``_correct_dpi_awareness``); never less.
+        self.dpi_awareness = self._correct_dpi_awareness(self.process_dpi_awareness)
+        #: This thread's DPI awareness context, for the calls that come from another thread.
+        self._dpi_context = win32.thread_dpi_context()
         #: The UI clears this if its self-test of WDA_EXCLUDEFROMCAPTURE fails.
         self.supports_capture_exclusion = sys.getwindowsversion().build >= _CAPTURE_EXCLUSION_BUILD
         self._user32 = win32.user32()
@@ -169,6 +181,57 @@ class WindowsBackend(DesktopBackend):
         self._start_apps_until = 0.0
         self._uia: win_uia.UiaClient | None = None
         self._uia_unavailable = False
+
+    # --------------------------------------------------------------------- DPI
+    @staticmethod
+    def _correct_dpi_awareness(process: str) -> str:
+        """The DPI awareness this backend works in: the process's when that is per-monitor, else
+        this thread's own, made per-monitor; ``BackendError`` when neither can be had.
+
+        Below per-monitor awareness Windows scales coordinates on every monitor whose scale is
+        not the one the process is drawn for (100 % for an unaware one, the primary monitor's
+        scale at sign-in for a system-aware one): pointer positions, window and monitor
+        rectangles and screen metrics come and go scaled, a capture is cut short, and clicks
+        land beside their targets. Qt makes the process per-monitor aware before the backend
+        starts, so this happens only where something forced the mode earlier: a compatibility
+        setting of the program (its properties, 互換性, 高 DPI 設定の変更, 「システム」 or
+        「システム (拡張)」, an advice often given for blurry programs) or a manifest.
+
+        Running with a correction was chosen over refusing to start: it keeps every coordinate
+        right without asking the user to find and undo that setting. Since Windows 10 1607 a
+        thread can have an awareness of its own (``win32.raise_thread_dpi_awareness``), and
+        this backend does all its work on its one thread; ``poll_user_input``, called from the
+        takeover watchdog's thread, borrows the same awareness for its call (``_backend_dpi``),
+        and so does the helper thread of the search for access keys.
+        The rectangles of the app's own windows, which the UI thread reads without the
+        correction, stay comparable: they come from DWMWA_EXTENDED_FRAME_BOUNDS, which Windows
+        never scales. Only where a thread cannot be made per-monitor aware (Windows before 10
+        1607, or a refusal) does the constructor refuse, with the reason in the log and the
+        app's general message on the screen: which monitors are scaled cannot be read reliably
+        from such a process (GetDpiForMonitor answers 96 or the system DPI there), and monitors
+        and scales change while the app runs, so going on would be right only by chance.
+        """
+        if process in win32.PER_MONITOR_AWARENESS:
+            return process
+        awareness = win32.raise_thread_dpi_awareness()
+        if awareness not in win32.PER_MONITOR_AWARENESS:
+            log.error("The process is DPI %s and this thread could not be made per-monitor aware", process)
+            raise BackendError(_DPI_UNAWARE.format(awareness=process))
+        log.warning(
+            "The process is DPI %s (a compatibility setting of the program?); the backend's thread is %s aware instead",
+            process, awareness,
+        )  # fmt: skip
+        return awareness
+
+    def _backend_dpi(self) -> AbstractContextManager[None]:
+        """Give the calling thread the DPI awareness of the backend's thread for a call from it.
+
+        A thread's awareness decides whether the coordinates it gets are scaled, and the
+        backend's thread can be per-monitor aware in a process that is not
+        (``_correct_dpi_awareness``): the pointer position read in other terms would look as
+        if the user had moved the mouse. Nothing changes where the two already agree.
+        """
+        return win32.borrowed_dpi_awareness(self._dpi_context)
 
     # ------------------------------------------------------------------ screen
     def monitors(self) -> list[Monitor]:
@@ -254,7 +317,8 @@ class WindowsBackend(DesktopBackend):
 
     def poll_user_input(self) -> UserInput:
         try:
-            position = self._cursor()
+            with self._backend_dpi():
+                position = self._cursor()
             if position is not None:
                 escape = bool(self._user32.GetAsyncKeyState(win32.VK_ESCAPE) & 0x8000)
                 self._last_input = UserInput(position, escape)
@@ -302,6 +366,13 @@ class WindowsBackend(DesktopBackend):
         pid = win32.DWORD(0)
         self._user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
         return pid.value
+
+    def is_elevated(self) -> bool:
+        """Whether this process has an elevated token (TokenElevation), as read once at start;
+        a token that Windows does not describe counts as not elevated. Elevated, the guard in
+        ``_check_controllable`` lets input reach every window, and the programs ``open_target``
+        starts inherit the token: the app warns about it (see ``DesktopBackend.is_elevated``)."""
+        return self._elevated
 
     def _check_controllable(self, pid: int) -> None:
         """Refuse input for a process that UIPI shields: SendInput would silently do nothing."""
@@ -361,16 +432,20 @@ class WindowsBackend(DesktopBackend):
     def mouse_down(self, button: MouseButton = "left") -> None:
         down, _up = win32.button_flags(button, self._buttons_swapped())
         self._switch_ime_off(own_windows=False)  # the IME's suggestion window may cover the very spot to click
+        # Waited for after the IME (which can take 0.2 s), so that the press follows the check closely.
+        self._wait_for_user_modifiers("clicked")
         self._check_pointer_target()
         self._send([win32.mouse_input(down)])
 
     def mouse_up(self, button: MouseButton = "left") -> None:
+        # Never waits for the user's modifiers: a release that failed would leave the button down.
         _down, up = win32.button_flags(button, self._buttons_swapped())
         self._send([win32.mouse_input(up)])
 
     def scroll(self, dx: int, dy: int) -> None:
         events = [win32.mouse_input(flags, data=data) for flags, data in win32.scroll_events(dx, dy)]
         if events:
+            self._wait_for_user_modifiers("scrolled")
             self._send(events)
 
     def _buttons_swapped(self) -> bool:
@@ -528,8 +603,19 @@ class WindowsBackend(DesktopBackend):
             held.add("shift")
         return held
 
-    def _wait_for_user_modifiers(self) -> None:
-        """Typing while the human holds Ctrl, Alt or Win would trigger shortcuts instead."""
+    def _wait_for_user_modifiers(self, done: str = "typed") -> None:
+        """Wait up to _USER_MODIFIER_WAIT_S until the human lets go of Ctrl, Alt, Shift and Win.
+
+        Input sent meanwhile would mean something else: typed keys become shortcuts, a click
+        becomes Ctrl+click (adds to a selection, opens a link in a new tab), Shift+click
+        (extends a selection) or Alt+click, and the wheel zooms (Ctrl) or scrolls sideways
+        (Shift). The likely case is the push-to-talk key, Ctrl+Alt+Space held while the user
+        speaks the next request. Modifiers the agent holds itself (a Ctrl+click it asked for)
+        do not count. Raises ``BackendError`` saying that nothing was ``done``. Key releases,
+        button releases and moves never wait: a release must always happen, and a move is the
+        same with a modifier down. (The drop at the end of a drag takes the modifiers of that
+        moment, so a modifier the user presses during a drag still changes the drop.)
+        """
 
         def released() -> bool:
             ours = self._agent_modifiers()
@@ -541,7 +627,7 @@ class WindowsBackend(DesktopBackend):
             )
 
         if not _poll(released, _USER_MODIFIER_WAIT_S, 0.01):
-            raise BackendError(_USER_MODIFIER)
+            raise BackendError(_USER_MODIFIER.format(done=done))
 
     def _check_keyboard_target(self) -> None:
         """Refuse to type on the lock screen or into a window that input cannot reach."""
@@ -1189,23 +1275,24 @@ class WindowsBackend(DesktopBackend):
             return client.focused_element(0)
         return client.focused_element(self._window_pid(window), self._chromium_rect(window))
 
-    def access_key_controls(self) -> list[ElementInfo]:
+    def access_key_controls(self) -> list[ElementInfo] | None:
         """The enabled buttons, split buttons, check boxes and menu items that a letter or
         Alt+letter can press now, with their access keys (see ``win_uia.UiaClient.access_key_controls``):
         those of the classic pop-up menu on the screen if there is one, else those of the menu
         that has the keyboard focus or of the foreground window. Returns within about
-        ``win_uia.ACCESS_KEY_BUDGET_S``, all of them or [] (not known: no UI Automation, no
-        answer in time, too many controls, the focus in a menu that was not found), never a
-        part, nor another window's controls, that would pass for the whole.
+        ``win_uia.ACCESS_KEY_BUDGET_S``: all of them, [] only when a complete search found none,
+        and None when that is not known (no UI Automation, no foreground window to search, no
+        answer in time, a search that failed, too many controls, the focus in a menu that was
+        not found); never a part, nor another window's controls, that would pass for the whole.
         """
         client = self._uia_client()
         if client is None:
-            return []
+            return None
         menu = self._open_menu()
         window = menu or self._user32.GetForegroundWindow()
-        if not window:
-            return []
-        return client.access_key_controls(window, self._window_pid(window), menu=bool(menu))
+        if not window:  # a switch between windows, or the lock screen: whose keys they are is not known
+            return None
+        return client.access_key_controls(window, self._window_pid(window), menu=bool(menu), dpi_context=self._dpi_context)
 
     def _open_menu(self) -> int:
         """The front-most classic pop-up menu on the screen (a visible "#32768" window), or 0.

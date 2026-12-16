@@ -158,8 +158,11 @@ def test_full_run_on_the_demo_desktop(store, backend, no_cli):
     assert checks[T.CHECK_INPUT].status == "skip"  # only with --input-test
     if not on_windows:
         assert checks[T.CHECK_OS].status == "skip"
+        assert checks[T.CHECK_ELEVATION].status == "skip"
         assert checks[T.CHECK_EXCLUSION].status == "skip"
         assert checks[T.CHECK_HOTKEYS].status == "skip"
+    else:
+        assert checks[T.CHECK_ELEVATION].status == "ok"  # the demo desktop says: not elevated
     for name in (T.CHECK_VOICE_PACKAGES, T.CHECK_VOICE_MODEL, T.CHECK_MICROPHONE):
         assert checks[name].status in ("ok", "warn", "skip")  # depends on what is installed, never a crash
     assert all(check.hint for check in checks.values() if check.status == "fail")
@@ -168,10 +171,13 @@ def test_full_run_on_the_demo_desktop(store, backend, no_cli):
 def test_a_missing_claude_code_on_an_arm_pc_is_not_sent_to_the_installer(store, backend, no_cli, monkeypatch):
     from hayate import strings as S
 
-    assert by_name(run_selftest(store=store))[T.CHECK_CLI].hint == T.HINT_CLI
+    check = by_name(run_selftest(store=store))[T.CHECK_CLI]
+    assert (check.detail, check.hint) == (T.DETAIL_CLI_MISSING, T.HINT_CLI)
     monkeypatch.setattr(auth, "no_cli_for_this_cpu", lambda: True)  # an Arm Python on Windows
     check = by_name(run_selftest(store=store))[T.CHECK_CLI]
     assert check.status == "fail" and check.hint == S.CLI_NOT_FOR_THIS_PC
+    assert check.detail == T.DETAIL_CLI_NOT_FOR_THIS_PC  # says why, not just "見つかりません"
+    assert "install.bat" not in check.detail + check.hint  # installing again would not help
 
 
 def test_the_self_test_never_touches_the_desktop(store, backend, no_cli):
@@ -539,10 +545,52 @@ def test_a_stalled_audio_driver_does_not_hold_back_the_report(store, backend, no
     assert (checks[T.CHECK_MICROPHONE].status, checks[T.CHECK_MICROPHONE].detail) == ("skip", T.DETAIL_AFTER_HANG)
 
 
+# ============================================================== raised rights
+ELEVATION_ONLY = ((T.CHECK_BACKEND, selftest._check_backend), (T.CHECK_ELEVATION, selftest._check_elevation))
+
+
+def test_raised_rights_are_a_warning_that_says_what_to_do(store, backend, no_cli, monkeypatch):
+    """wi-10: started 「管理者として実行」, everything Hayate opens gets those rights too."""
+    from hayate.ui import native
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(selftest, "_CHECKS", ELEVATION_ONLY)
+    monkeypatch.setattr(native, "is_elevated", lambda: pytest.fail("the backend knows"))
+    monkeypatch.setattr(backend, "is_elevated", lambda: True)
+    check = by_name(run_selftest(store=store, in_app=True))[T.CHECK_ELEVATION]
+    assert (check.status, check.detail, check.hint) == ("warn", T.DETAIL_ELEVATED, T.HINT_ELEVATED_APP)
+    assert "「Hayate」をダブルクリック" in check.hint and "コマンド" not in check.hint
+    check = by_name(run_selftest(store=store))[T.CHECK_ELEVATION]
+    assert check.hint == T.HINT_ELEVATED  # outside the app: the window it was started from may be the cause
+    assert "--" not in check.hint and "コマンド" not in check.hint
+
+    monkeypatch.setattr(backend, "is_elevated", lambda: False)
+    check = by_name(run_selftest(store=store))[T.CHECK_ELEVATION]
+    assert (check.status, check.detail, check.hint) == ("ok", T.DETAIL_NOT_ELEVATED, "")
+
+
+def test_without_a_backend_windows_is_asked_about_raised_rights(store, no_cli, monkeypatch):
+    from hayate.ui import native
+
+    def unavailable():
+        raise BackendError("No supported desktop found.")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(selftest, "_CHECKS", ELEVATION_ONLY)
+    monkeypatch.setattr(factory, "create_backend", unavailable)
+    monkeypatch.setattr(native, "is_elevated", lambda: True)
+    checks = by_name(run_selftest(store=store))
+    assert checks[T.CHECK_BACKEND].status == "fail" and checks[T.CHECK_ELEVATION].status == "warn"
+
+
 # =================================================================== hot keys
 def test_hot_keys_use_what_the_running_app_reports(store, backend, no_cli, monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(selftest, "_CHECKS", (("ショートカットキー", selftest._check_hotkeys),))
+    (check,) = run_selftest(store=store, hotkeys_active={"hotkey_summon": True})
+    assert (check.status, check.detail) == ("ok", "Ctrl+Alt+Space 使用可")  # no extra talk key: not checked
+
+    store.update(hotkey_talk="ctrl+alt+v")
     (check,) = run_selftest(store=store, hotkeys_active={"hotkey_summon": True, "hotkey_talk": False})
     assert check.status == "fail" and check.hint
     assert "Ctrl+Alt+Space" in check.detail and "Ctrl+Alt+V" in check.detail
@@ -563,6 +611,11 @@ def test_hot_keys_are_registered_and_released_when_no_app_is_running(store, monk
     monkeypatch.setattr(native, "register_hotkey", lambda hotkey_id, mods, vk: log.append(("register", mods, vk)) or vk != 0x56)
     monkeypatch.setattr(native, "unregister_hotkey", lambda hotkey_id: log.append(("unregister",)))
     monkeypatch.setattr(selftest, "_CHECKS", (("ショートカットキー", selftest._check_hotkeys),))
+    (check,) = run_selftest(store=store)
+    assert check.status == "ok" and log == [("register", 3, 0x20), ("unregister",)]  # only the summon key by default
+
+    log.clear()
+    store.update(hotkey_talk="ctrl+alt+v")
     (check,) = run_selftest(store=store)
     assert check.status == "fail"  # Ctrl+Alt+V is "taken" here
     assert log == [("register", 3, 0x20), ("unregister",), ("register", 3, 0x56)]  # nothing stays registered

@@ -30,7 +30,7 @@ from .config import SettingsStore, app_dir
 from .desktop.base import DesktopBackend
 from .events import Notice, PhaseChanged, SessionReady
 from .logsetup import close_logging, log_path, setup_logging
-from .ui import native
+from .ui import autostart, native
 from .ui import shell_strings as T
 from .ui.bridge import EventBridge, ExclusionProbe, GuiCalls, OwnWindows, QtUiBridge
 from .ui.gcguard import collect_on_gui_thread
@@ -52,6 +52,10 @@ LOW_DISK_BYTES = 1 << 20  # less free space than this: a write that failed did s
 FOCUS_POLL_MS = 300
 SUMMON, TALK = "summon", "talk"  # hot key names
 _HOTKEY_NAMES = {"hotkey_summon": SUMMON, "hotkey_talk": TALK}
+#: The summon key held down at least this long talks (voice input until it comes up) instead of
+#: showing or hiding the panel. A quick press of the three keys is over well before it, and
+#: listening that starts later than this would feel slow to someone who holds the key to speak.
+LONG_PRESS_MS = 400
 #: Settings that only the UI reads; a change to any other field is passed on to the agent.
 UI_ONLY_FIELDS = frozenset({
     "show_pointer_effects", "show_screen_border", "hotkey_summon", "hotkey_talk", "voice_enabled",
@@ -104,6 +108,18 @@ def _open_path(path: Path) -> bool:
     return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
+def _refresh_autostart() -> bool:
+    return autostart.refresh()
+
+
+def _process_elevated(backend: DesktopBackend) -> bool:
+    """Does Hayate run with raised rights? The backend knows (it read its token); else Windows is asked."""
+    hook = getattr(backend, "is_elevated", None)
+    if callable(hook):
+        return bool(hook())
+    return native.is_elevated()
+
+
 @dataclass
 class Parts:
     """How each piece is built. The defaults are the real ones; tests replace them."""
@@ -118,6 +134,8 @@ class Parts:
     tray: Callable[[QObject, Callable[[], bool]], Tray] = _make_tray
     foreground: Callable[[], int | None] = native.foreground_handle
     open_path: Callable[[Path], bool] = _open_path
+    elevated: Callable[[DesktopBackend], bool] = _process_elevated  # called on the desktop worker thread
+    autostart: Callable[[], Any] = _refresh_autostart  # at start: the sign-in start points at this copy
 
 
 def default_parts() -> Parts:
@@ -184,6 +202,7 @@ class HayateApp(QObject):
 
     _selftest_done = Signal(str)
     _exclusion_known = Signal()  # emitted on the desktop worker thread once the probe has decided
+    _elevated_found = Signal()  # emitted on the desktop worker thread: Hayate runs with raised rights
 
     def __init__(
         self,
@@ -209,7 +228,10 @@ class HayateApp(QObject):
         self._selftest_thread: threading.Thread | None = None
         self._voice_problem: Exception | None = None  # why voice input could not be created although wanted
         self._talk_release_pending = False  # the talk key came up during the decode of a cut recording
+        self._hide_on_tap = False  # the panel was in front when the summon key went down: a tap hides it
+        self._summon_talking = False  # the summon key, held long, started listening: its release ends it
         self._summon_pending = False  # started a second time before this one had started
+        self._elevation_told = False  # the warning about raised rights is given once a run
         self.settings_dialog: Any = None  # created when first opened
 
         settings = store.get()
@@ -249,10 +271,15 @@ class HayateApp(QObject):
         self.panel.quit_requested.connect(self.quit)
         self._selftest_done.connect(self._on_selftest_done)
         self._exclusion_known.connect(self._on_exclusion_changed)  # queued: emitted on the worker thread
+        self._elevated_found.connect(self._warn_elevated)  # queued as well
         self._app.aboutToQuit.connect(self.shutdown)
         self._focus_timer = QTimer(self)
         self._focus_timer.setInterval(FOCUS_POLL_MS)
         self._focus_timer.timeout.connect(self._sample_foreground)
+        self._hold_timer = QTimer(self)  # runs while the summon key is down: a tap or a long press
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(LONG_PRESS_MS)
+        self._hold_timer.timeout.connect(self._summon_held)
 
     # ============================================================ life cycle
     def start(self) -> None:
@@ -261,6 +288,11 @@ class HayateApp(QObject):
             return
         self._started = True
         failed = self._register_hotkeys()
+        try:
+            # Updated into a new folder, the sign-in start may still name the old copy.
+            self._parts.autostart()
+        except Exception:
+            log.exception("the autostart entry could not be checked")
         self.controller.start()
         self._focus_timer.start()
         settings = self.store.get()
@@ -314,6 +346,7 @@ class HayateApp(QObject):
         except (RuntimeError, TypeError):
             pass
         self._focus_timer.stop()
+        self._hold_timer.stop()
         self._guarded("hot keys", self.hotkeys.unregister_all)
         # Everything visible goes first: stopping the agent can take a few seconds.
         if self.settings_dialog is not None:
@@ -392,14 +425,59 @@ class HayateApp(QObject):
 
     # ============================================================== hot keys
     def _on_hotkey_pressed(self, name: str) -> None:
+        if self._closed:
+            return
         if name == SUMMON:
-            self.panel.toggle()
+            self._summon_pressed()
         elif name == TALK:
             self.panel.start_talk()
 
     def _on_hotkey_released(self, name: str) -> None:
-        if name != TALK:
+        if name == SUMMON:
+            self._summon_released()
+        elif name == TALK and not self._closed:
+            self._talk_released()
+
+    def _summon_pressed(self) -> None:
+        """The summon key went down. Tapped, it shows or hides the panel; held long, it talks.
+
+        The panel comes at once, not when the key comes up: Windows lets a program take the
+        foreground while it handles its hot key, and the key coming up goes to the window in
+        front, after which the panel might no longer get the keyboard. Only hiding waits for
+        the release, because holding the key over a panel in front talks instead.
+        """
+        self._summon_talking = False
+        self._hide_on_tap = bool(self.panel.in_front)
+        if not self._hide_on_tap:
+            self.panel.summon()
+        self._hold_timer.start()
+
+    def _summon_held(self) -> None:
+        """The summon key has been down for ``LONG_PRESS_MS``: it talks while it stays down.
+
+        Without voice input that can listen (switched off, not installed, its model not
+        downloaded yet) a long press only shows the panel.
+        """
+        self._hide_on_tap = False
+        if self._closed or not self.panel.can_talk():
             return
+        self._summon_talking = True
+        self.panel.start_talk()
+
+    def _summon_released(self) -> None:
+        tapped = self._hold_timer.isActive()
+        self._hold_timer.stop()
+        hide, self._hide_on_tap = self._hide_on_tap, False
+        talking, self._summon_talking = self._summon_talking, False
+        if self._closed:
+            return
+        if tapped and hide:
+            self.panel.toggle()  # hides it (unless it has stopped being in front meanwhile)
+        elif talking:
+            self._talk_released()
+
+    def _talk_released(self) -> None:
+        """A key held to talk came up: the listening ends and the words go where the settings say."""
         voice = self.voice
         if voice is not None and voice.state == "transcribing" and getattr(voice, "cut_short", False):
             # Listening was cut (time limit, silent microphone) while the key was still down, and
@@ -434,8 +512,10 @@ class HayateApp(QObject):
         failed: dict[str, str] = {}
         if not self.hotkeys.register(SUMMON, settings.hotkey_summon):
             failed[SUMMON] = settings.hotkey_summon
-        if self.voice is None:
-            self.hotkeys.unregister(TALK)  # nothing to talk to: leave the keys to other programs
+        if self.voice is None or not settings.hotkey_talk:
+            # Nothing to talk to, or no extra talk key (the summon key, held, talks): leave
+            # the keys to other programs.
+            self.hotkeys.unregister(TALK)
         elif not self.hotkeys.register(TALK, settings.hotkey_talk):
             failed[TALK] = settings.hotkey_talk
         return failed
@@ -518,10 +598,19 @@ class HayateApp(QObject):
         self.panel.refresh_settings()
 
     def set_hotkey(self, field: str, combo: str) -> bool:
-        """Switch a hot key to ``combo`` and store it; False (nothing changed) when it cannot be used."""
+        """Switch a hot key to ``combo`` and store it; False (nothing changed) when it cannot be used.
+
+        An empty ``combo`` removes the extra talk key (the summon key, held, still talks);
+        the summon key cannot be removed.
+        """
         name = _HOTKEY_NAMES.get(field)
         if name is None:
             return False
+        if name == TALK and not combo.strip():
+            self.hotkeys.unregister(TALK)
+            self.store.update(hotkey_talk="")
+            self.panel.refresh_settings()
+            return True
         settings = self.store.get()
         if any(_same_hotkey(combo, getattr(settings, other)) for other in _HOTKEY_NAMES if other != field):
             return False  # the two keys must differ, also while one of them is not registered
@@ -570,8 +659,9 @@ class HayateApp(QObject):
         if self._selftest_thread is not None and self._selftest_thread.is_alive():
             return
         active = {field: self.hotkeys.registered(name) is not None for field, name in _HOTKEY_NAMES.items()}
-        if self.voice is None:
-            del active["hotkey_talk"]  # not held by us: let the self-test try it for real
+        if self.voice is None or not self.store.get().hotkey_talk:
+            # Not held by us: the self-test tries it for real (and passes over an empty one).
+            del active["hotkey_talk"]
         if not self.hotkeys.supported:
             active = {}
         self._selftest_thread = threading.Thread(
@@ -659,6 +749,7 @@ class HayateApp(QObject):
         # Known before the probe: a window that Windows refuses meanwhile (the GUI thread
         # handles that in _on_exclusion_failed) must be able to switch this backend off.
         self._backend = backend
+        self._check_elevation(backend)
         excluded = bool(backend.supports_capture_exclusion) and native.is_windows() and self.own.excluded_ok
         if excluded:
             excluded = ExclusionProbe(self.calls, near=self._panel_rect).run(backend.capture)
@@ -677,6 +768,33 @@ class HayateApp(QObject):
         except RuntimeError:  # the app went away meanwhile
             pass
         return backend
+
+    def _check_elevation(self, backend: DesktopBackend) -> None:
+        """Worker thread: started with raised rights (「管理者として実行」)? Then the user is told.
+
+        Nothing then keeps the agent's input out of programs that run as administrator, and
+        every program it opens gets those rights too, without the UAC prompt. Hayate works
+        as before: the warning says how to start it normally.
+        """
+        try:
+            elevated = bool(self._parts.elevated(backend))
+        except Exception:
+            log.exception("could not tell whether Hayate runs with raised rights")
+            return
+        if not elevated:
+            return
+        log.warning("Hayate runs with raised rights (elevated): the user is asked to start it normally")
+        try:
+            self._elevated_found.emit()
+        except RuntimeError:  # the app went away meanwhile
+            pass
+
+    def _warn_elevated(self) -> None:
+        """GUI thread: the warning goes where notices appear (a tray balloon while the panel is hidden)."""
+        if self._closed or self._elevation_told:
+            return
+        self._elevation_told = True  # the agent may make a new backend later in the run: once is enough
+        self._notify("warn", T.ELEVATED_NOTICE)
 
     def _on_exclusion_failed(self) -> None:
         """Windows refused to exclude one of our windows: stop relying on exclusion."""

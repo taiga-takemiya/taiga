@@ -263,8 +263,8 @@ class Panel(QWidget):
         self._in_relayout = False
         self._relayout_again = False
         self._menu: QMenu | None = None
-        self._talk_held = False  # the hold-to-talk key is down
-        self._talk_bar = False  # the bar shows only because the hold-to-talk key brought up the hidden panel
+        self._talk_held = False  # a key held to talk is down (see start_talk)
+        self._talk_bar = False  # the bar shows only because a key held to talk brought up the hidden panel
         self._refusal_told = False  # the field said why it takes no typing while speech is shown
         self._keyboard_answer = False  # summoned to answer a question or confirmation by keyboard
         self._return_focus = 0  # ... and this window had the keyboard before (Windows handle, 0 = unknown)
@@ -425,15 +425,33 @@ class Panel(QWidget):
             self.activateWindow()
             self._edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
-    def toggle(self) -> None:
-        """The summon hot key: hide when visible and active, otherwise ``summon()``.
+    @property
+    def in_front(self) -> bool:
+        """Visible, the active window and idle: what a tap of the summon key hides.
 
         While a request runs the panel is never hidden: there must always be a visible Stop.
         """
-        if self.isVisible() and self.isActiveWindow() and not self.busy:
+        return self.isVisible() and self.isActiveWindow() and not self.busy
+
+    def toggle(self) -> None:
+        """A tap of the summon hot key: hide when ``in_front``, otherwise ``summon()``."""
+        if self.in_front:
             self.hide()
         else:
             self.summon()
+
+    def can_talk(self) -> bool:
+        """Does holding the summon key talk? Only once voice input is set up and switched on.
+
+        Before its speech model is on the PC a long press only shows the panel: someone who
+        never set up voice input and holds the key a moment longer is not told about the
+        model each time. (Loading, an error, a decode still running: ``start_talk`` says so.)
+        """
+        voice = self._voice
+        return (
+            voice is not None and self._store.get().voice_enabled
+            and voice.state not in ("off", "needs_model", "downloading")
+        )
 
     def avoid(self, points: list[tuple[int, int]]) -> bool:
         """Move away if one of these physical-pixel points is under (or close to) the panel."""
@@ -483,7 +501,7 @@ class Panel(QWidget):
         self._voice_state_changed(voice.state if voice is not None else "off")
 
     def start_talk(self) -> None:
-        """The hold-to-talk key went down."""
+        """A key held to talk went down (the summon key held long, or the extra talk key)."""
         voice = self._voice
         if voice is None or not self._store.get().voice_enabled:
             self._tell(S.VOICE_UNAVAILABLE)
@@ -500,7 +518,7 @@ class Panel(QWidget):
             self._tell(S.VOICE_NOT_READY.get(state, S.VOICE_UNAVAILABLE))
 
     def end_talk(self) -> None:
-        """The hold-to-talk key came up."""
+        """The key held to talk came up."""
         self._talk_held = False
         if self._voice is not None and self._voice.state == "listening":
             self._voice.stop()
@@ -1003,11 +1021,12 @@ class Panel(QWidget):
     def _idle_hints(self) -> list[str]:
         """The empty field's hint, then shorter forms of it for a narrow or crowded panel.
 
-        The hint names the hot keys (the user's own; the voice key only while voice input
-        is on), one per line: joined on one line they are too long for the field and would
-        break in the middle of a word. The field shows the first form that fits whole, so
-        where the room is short "（Enterで送信）" goes first, then the hot keys from the last
-        one up; a hot key is never shown without its keys.
+        The hint names the hot keys (the user's own; holding the summon key to talk only
+        while that works, an extra talk key only while voice input is on), one per line:
+        joined on one line they are too long for the field and would break in the middle of
+        a word. The field shows the first form that fits whole, so where the room is short
+        "（Enterで送信）" goes first, then the hot key lines from the last one up; a hot key is
+        never shown without its keys, nor the long press without the key it belongs to.
         """
         keys: list[str] = []
         if self.hotkeys_shown:
@@ -1021,6 +1040,8 @@ class Panel(QWidget):
             summon = named("hotkey_summon")
             if summon:
                 keys.append(S.HOTKEY_HINT_SUMMON.format(keys=summon))
+                if self.can_talk():
+                    keys.append(S.HOTKEY_HINT_HOLD)
             talk = named("hotkey_talk") if self._voice_usable(settings.voice_enabled) else ""
             if talk:
                 keys.append(S.HOTKEY_HINT_TALK.format(keys=talk))

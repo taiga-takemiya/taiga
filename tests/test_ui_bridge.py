@@ -24,6 +24,9 @@ from hayate.ui.bridge import (
     marker_fraction,
     probe_verdict,
 )
+from hayate.ui.effects import PointerEffects, ScreenBorder
+from hayate.ui.panel import Panel
+from support.standins import assert_stands_in_for
 
 
 class Background:
@@ -336,6 +339,13 @@ class FakeEffects:
         self.hidden += 1
         was, self.visible = self.visible, False
         return was
+
+
+def test_the_stand_ins_are_shaped_like_the_real_parts():
+    """TQ-01: the bridge is tested with what the real panel and effects offer, under the same names."""
+    assert_stands_in_for(FakePanel, Panel, base=QWidget)
+    for effects in (PointerEffects, ScreenBorder):
+        assert_stands_in_for(FakeEffects, effects)
 
 
 @pytest.fixture

@@ -314,10 +314,12 @@ class DesktopBackend(ABC):
         menu items of an open menu, or else of the foreground window, each with its name and
         ``access_key``. For the safety check of access keys; best effort, must return quickly.
 
-        A list is complete: ``[]`` means there is nothing such a key can press. None means
-        "not known" (a search that ran out of time or failed, too many controls); the policy
-        then asks before a key press that may choose an access key. The base implementation,
-        for backends without accessibility (X11), returns ``[]``."""
+        A list is complete: ``[]`` means a search ran to its end and found nothing such a key can
+        press. None means "not known": the accessibility layer cannot be used on this machine,
+        there is no window to search, or the search ran out of time, failed, found too many
+        controls or did not reach the menu that has the focus; the policy then asks before a key
+        press that may choose an access key. The base implementation, for backends without any
+        accessibility layer (X11), returns ``[]``."""
         return []
 
     def double_click_limits(self) -> tuple[float, int, int]:
@@ -326,6 +328,19 @@ class DesktopBackend(ABC):
         for the system (Windows: ``GetDoubleClickTime``, ``SM_CXDOUBLECLK``,
         ``SM_CYDOUBLECLK``). The base implementation gives the Windows defaults."""
         return (0.5, 4, 4)
+
+    # -------------------------------------------------------------- privileges
+    def is_elevated(self) -> bool:
+        """Whether the assistant itself runs with raised rights (Windows: an elevated token, as
+        after 「管理者として実行」), so that the app can warn the user.
+
+        Then nothing keeps the agent's input out of programs that run as administrator (Windows
+        blocks input into those only for programs without raised rights), and what
+        ``open_target`` starts gets the raised rights too, without a UAC prompt. Behaviour does
+        not change with it. Known from the start: cheap, never raises, and may be called from
+        any thread. The base implementation returns False.
+        """
+        return False
 
     # --------------------------------------------------------------- lifecycle
     def close(self) -> None:

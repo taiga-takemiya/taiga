@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator
 import pytest
 
 from hayate.desktop import win32, win_uia, windows
-from hayate.desktop.base import BackendError, ElementInfo, Rect
+from hayate.desktop.base import BackendError, DesktopBackend, ElementInfo, Rect
 from hayate.desktop.keys import NAMED_KEYS
 from hayate.desktop.windows import WindowsBackend
 
@@ -719,8 +719,13 @@ class FakeWindows:
         self.double_click = (500, 4, 4)  # GetDoubleClickTime, SM_CXDOUBLECLK, SM_CYDOUBLECLK
         self.secure_desktop = False  # lock screen / UAC prompt has the input
         self.desktop_name = "Default"
-        self.dpi = "unaware"
+        self.dpi = "unaware"  # the process's awareness
         self.dpi_frozen = False
+        self.thread_dpi: dict[int, str] = {}  # awareness a thread set for itself, by thread id
+        self.thread_dpi_refused: set[str] = set()  # awareness SetThreadDpiAwarenessContext refuses ("per_monitor_v2" before 1703)
+        #: A thread that is not per-monitor aware sees coordinates divided by this (one monitor
+        #: scaled to 150 %: 1.5); 1.0 leaves every thread with physical pixels.
+        self.unaware_scale = 1.0
         # keyboard
         self.user_down: set[int] = set()
         self.injected_down: set[int] = set()
@@ -955,16 +960,16 @@ class FakeWindows:
     def GetCursorPos(self, point: Any) -> int:
         if self.secure_desktop:
             return self._fail(win32.ERROR_ACCESS_DENIED)
-        point._obj.x, point._obj.y = self.cursor
+        point._obj.x, point._obj.y = (self._logical(value) for value in self.cursor)
         return 1
 
     def SetCursorPos(self, x: int, y: int) -> int:
-        self.cursor = (x, y)
-        self.timeline.append(("SetCursorPos", x, y))
+        self.cursor = (self._physical(x), self._physical(y))
+        self.timeline.append(("SetCursorPos", *self.cursor))
         return 1
 
     def GetSystemMetrics(self, index: int) -> int:
-        left, top, width, height = self.virtual
+        left, top, width, height = (self._logical(value) for value in self.virtual)
         _time, box_width, box_height = self.double_click
         return {76: left, 77: top, 78: width, 79: height, 23: int(self.swap_buttons), 36: box_width, 37: box_height}[index]
 
@@ -1167,14 +1172,36 @@ class FakeWindows:
         target = info._obj
         assert target.cbSize == ctypes.sizeof(win32.MONITORINFOEXW)
         found = self.monitors[monitor]
-        target.rcMonitor = win32.RECT(*found.rect)
-        target.rcWork = win32.RECT(*found.rect)
+        target.rcMonitor = win32.RECT(*(self._logical(value) for value in found.rect))
+        target.rcWork = win32.RECT(*(self._logical(value) for value in found.rect))
         target.dwFlags = win32.MONITORINFOF_PRIMARY if found.primary else 0
         for index, unit in enumerate(struct.unpack(f"<{len(found.name)}H", found.name.encode("utf-16-le"))):
             target.szDevice[index] = unit
         return 1
 
     _CONTEXTS = {"unaware": 0x6010, "system": 0x9011, "per_monitor": 0x12, "per_monitor_v2": 0x22}
+    _PSEUDO_CONTEXTS = {-1: "unaware", -2: "system", -3: "per_monitor", -4: "per_monitor_v2"}  # DPI_AWARENESS_CONTEXT_*
+
+    def awareness(self) -> str:
+        """The awareness of the calling thread: its own if it set one, else the process's."""
+        return self.thread_dpi.get(threading.get_ident(), self.dpi)
+
+    def _context_awareness(self, context: int) -> str | None:
+        """The awareness a context names, a pseudo handle such as (HANDLE)-4 or one GetThreadDpiAwarenessContext gave."""
+        pseudo = {win32.pointer_value(value): name for value, name in self._PSEUDO_CONTEXTS.items()}
+        real = {value: name for name, value in self._CONTEXTS.items()}
+        return pseudo.get(context) or real.get(context)
+
+    def _logical(self, value: int) -> int:
+        """A physical coordinate as the calling thread gets it: scaled down unless it is per-monitor aware."""
+        if self.unaware_scale == 1.0 or self.awareness() in win32.PER_MONITOR_AWARENESS:
+            return value
+        return round(value / self.unaware_scale)
+
+    def _physical(self, value: int) -> int:
+        if self.unaware_scale == 1.0 or self.awareness() in win32.PER_MONITOR_AWARENESS:
+            return value
+        return round(value * self.unaware_scale)
 
     def SetProcessDpiAwarenessContext(self, context: int) -> int:
         assert context == win32.pointer_value(-4)
@@ -1183,12 +1210,22 @@ class FakeWindows:
         self.dpi, self.dpi_frozen = "per_monitor_v2", True
         return 1
 
+    def SetThreadDpiAwarenessContext(self, context: int) -> int:
+        wanted = self._context_awareness(context)
+        if wanted is None or wanted in self.thread_dpi_refused:
+            return self._fail(87)  # NULL: ERROR_INVALID_PARAMETER, as for a context this Windows does not know
+        previous = self._CONTEXTS[self.awareness()]
+        self.thread_dpi[threading.get_ident()] = wanted
+        self.timeline.append(("SetThreadDpiAwarenessContext", wanted))
+        return previous
+
     def GetThreadDpiAwarenessContext(self) -> int:
-        return self._CONTEXTS[self.dpi]
+        return self._CONTEXTS[self.awareness()]
 
     def AreDpiAwarenessContextsEqual(self, first: int, second: int) -> int:
-        assert second == win32.pointer_value(-4)
-        return int(first == self._CONTEXTS["per_monitor_v2"])
+        named = self._context_awareness(first), self._context_awareness(second)
+        assert None not in named, "not a DPI awareness context"
+        return int(named[0] == named[1])
 
     def GetAwarenessFromDpiAwarenessContext(self, context: int) -> int:
         return {0x6010: 0, 0x9011: 1, 0x12: 2, 0x22: 2}[context]
@@ -1554,6 +1591,109 @@ def test_dpi_awareness_never_raises(fake):
     fake.missing |= set(win32.PROTOTYPES["user32"]) | set(win32.PROTOTYPES["shcore"])
     with _as_windows():
         assert win32.ensure_dpi_awareness() == "unaware"
+        assert win32.raise_thread_dpi_awareness() == "unaware"
+        assert win32.thread_dpi_context() is None
+
+
+def _watchdog_poll(fake: FakeWindows, backend: WindowsBackend) -> tuple[tuple[int, int], tuple[int, int], str]:
+    """On a thread of its own, as the takeover watchdog: (the pointer as that thread reads it
+    itself, what ``poll_user_input`` reports there, the thread's awareness afterwards)."""
+    seen: list[tuple[tuple[int, int], tuple[int, int], str]] = []
+
+    def watch() -> None:
+        own = win32.POINT()
+        win32.user32().GetCursorPos(ctypes.byref(own))
+        seen.append(((own.x, own.y), backend.poll_user_input().cursor, fake.awareness()))
+
+    thread = threading.Thread(target=watch)
+    thread.start()
+    thread.join(5)
+    assert seen, "poll_user_input did not return"
+    return seen[0]
+
+
+@pytest.mark.parametrize("forced", ["unaware", "system"])
+def test_a_process_forced_below_per_monitor_awareness_gets_a_per_monitor_thread(fake, caplog, forced):
+    """A compatibility setting (高 DPI 設定の変更 → 「システム」) fixes the process's mode before Qt can set it."""
+    fake.dpi, fake.dpi_frozen = forced, True
+    fake.unaware_scale = 1.5  # the monitor is at 150 %: a thread that is not per-monitor aware sees 1280 x 720
+    fake.add_window(0x100, "Editor")
+    fake.foreground = 0x100
+    fake.cursor = (1500, 900)
+    with caplog.at_level(logging.WARNING, logger="hayate.desktop.windows"):
+        backend = _backend(fake)
+    assert (backend.process_dpi_awareness, backend.dpi_awareness) == (forced, "per_monitor_v2")
+    assert fake.dpi == forced and fake.awareness() == "per_monitor_v2"  # this thread's own, the process stays as it is
+    assert [record.levelname for record in caplog.records] == ["WARNING"] and f"DPI {forced}" in caplog.text
+    # The backend's thread works in physical pixels ...
+    assert backend.monitors()[0].rect == backend.virtual_rect() == Rect(0, 0, 1920, 1080)
+    assert backend.cursor_pos() == (1500, 900)
+    backend.move(1800, 1000)
+    assert fake.cursor == (1800, 1000) and "SetCursorPos" not in fake.calls
+    # ... and so does the watchdog's poll, whose thread gets its own awareness back afterwards
+    assert _watchdog_poll(fake, backend) == ((1200, 667), (1800, 1000), forced)
+
+
+def test_a_thread_is_made_per_monitor_v1_aware_where_windows_knows_no_v2(fake):
+    fake.dpi, fake.dpi_frozen = "system", True
+    fake.thread_dpi_refused.add("per_monitor_v2")  # Windows 10 1607
+    backend = _backend(fake)
+    assert (backend.process_dpi_awareness, backend.dpi_awareness) == ("system", "per_monitor")
+    assert [event for event in fake.timeline if event[0] == "SetThreadDpiAwarenessContext"] == [
+        ("SetThreadDpiAwarenessContext", "per_monitor")
+    ]
+
+
+@pytest.mark.parametrize("windows_version", ["before 10 1607", "refuses"])
+def test_the_backend_refuses_to_start_where_no_thread_can_be_made_per_monitor_aware(fake, caplog, windows_version):
+    fake.dpi, fake.dpi_frozen = "unaware", True
+    if windows_version == "refuses":
+        fake.thread_dpi_refused |= {"per_monitor_v2", "per_monitor"}
+    else:  # no awareness contexts at all: the process's awareness is all there is
+        fake.missing |= {
+            "SetProcessDpiAwarenessContext", "SetThreadDpiAwarenessContext", "GetThreadDpiAwarenessContext",
+            "AreDpiAwarenessContextsEqual", "GetAwarenessFromDpiAwarenessContext",
+        }  # fmt: skip
+    with caplog.at_level(logging.ERROR, logger="hayate.desktop.windows"), pytest.raises(BackendError, match=r"DPI awareness: unaware.*compatibility setting"):
+        _backend(fake)
+    assert "could not be made per-monitor aware" in caplog.text
+    assert fake.timeline == [] and fake.awareness() == "unaware"
+
+
+def test_a_per_monitor_aware_process_changes_no_thread(fake):
+    fake.add_window(0x100, "Editor")
+    backend = _backend(fake)
+    assert backend.process_dpi_awareness == backend.dpi_awareness == "per_monitor_v2"
+    fake.cursor = (700, 400)
+    assert _watchdog_poll(fake, backend) == ((700, 400), (700, 400), "per_monitor_v2")
+    assert "SetThreadDpiAwarenessContext" not in fake.calls
+
+
+def test_a_second_backend_on_a_corrected_thread_keeps_the_watchdog_in_step(fake):
+    """The thread is per-monitor aware already when the next backend starts on it; the process is not."""
+    fake.dpi, fake.dpi_frozen = "unaware", True
+    fake.unaware_scale = 1.5
+    _backend(fake).close()
+    second = _backend(fake)
+    assert second.dpi_awareness == "per_monitor_v2"
+    fake.cursor = (1800, 1000)
+    assert _watchdog_poll(fake, second) == ((1200, 667), (1800, 1000), "unaware")
+
+
+def test_is_elevated_reports_the_token_the_process_started_with(fake):
+    assert _backend(fake).is_elevated() is False
+    fake.processes[fake.own_pid].elevated = True  # 「管理者として実行」
+    elevated = _backend(fake)
+    calls = len(fake.calls)
+    assert elevated.is_elevated() is True
+    seen: list[bool] = []
+    thread = threading.Thread(target=lambda: seen.append(elevated.is_elevated()))  # any thread may ask
+    thread.start()
+    thread.join(5)
+    assert seen == [True] and len(fake.calls) == calls  # answered from what the constructor found
+    assert DesktopBackend.is_elevated(elevated) is False  # the default of backends that cannot tell
+    fake.processes[fake.own_pid].deny_token = True  # Windows does not describe the token
+    assert _backend(fake).is_elevated() is False
 
 
 @pytest.mark.parametrize("build, supported", [(19040, False), (19041, True), (22631, True)])
@@ -1787,6 +1927,72 @@ def test_click_on_the_lock_screen_is_refused(fake, backend):
     fake.cursor = (5, 5)  # bare desktop: no window to refuse
     backend.mouse_down()
     backend.mouse_up()
+
+
+def test_a_click_waits_for_the_user_to_release_modifiers(fake, backend):
+    """Ctrl+Alt+Space, held while the user speaks the next request, must not make the agent's click a Ctrl+Alt+click."""
+    fake.user_down |= {win32.VK_CONTROL, win32.VK_MENU}
+    fake.clock.after(0.4, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.mouse_down()
+    assert 0.4 <= fake.clock.now - started < 0.5
+    backend.mouse_up()
+    assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP]
+
+
+@pytest.mark.parametrize("held", [win32.VK_CONTROL, win32.VK_SHIFT, win32.VK_MENU, win32.VK_LWIN, win32.VK_RWIN])
+def test_a_click_gives_up_while_the_user_keeps_a_modifier_down(fake, backend, held):
+    fake.user_down.add(held)
+    started = fake.clock.now
+    with pytest.raises(BackendError, match="user is holding a modifier key; nothing was clicked"):
+        backend.mouse_down("right")
+    assert 1.5 <= fake.clock.now - started < 1.6
+    assert fake.mouse() == []
+    started = fake.clock.now
+    backend.move(300, 300)  # moves and releases never wait: a release must always happen
+    backend.mouse_up("right")
+    assert fake.clock.now == started
+    assert [event[1] for event in fake.mouse()] == [ABSOLUTE_MOVE, win32.MOUSEEVENTF_RIGHTUP]
+
+
+def test_a_scroll_waits_for_the_user_to_release_modifiers(fake, backend):
+    """With Ctrl down the wheel zooms, with Shift it scrolls sideways."""
+    fake.user_down.add(win32.VK_CONTROL)
+    fake.clock.after(0.3, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.scroll(0, 2)
+    assert 0.3 <= fake.clock.now - started < 0.4
+    fake.user_down.add(win32.VK_SHIFT)
+    with pytest.raises(BackendError, match="user is holding a modifier key; nothing was scrolled"):
+        backend.scroll(0, 1)
+    assert [event[1:] for event in fake.mouse()] == [(win32.MOUSEEVENTF_WHEEL, 0, 0, (-2 * 120) & 0xFFFFFFFF)]
+
+
+def test_clicks_and_scrolls_with_modifiers_the_agent_holds_do_not_wait(fake, backend):
+    started = fake.clock.now
+    backend.key_down("ctrl")
+    backend.key_down("shift")
+    backend.mouse_down()
+    backend.mouse_up()
+    backend.scroll(0, 1)
+    backend.key_up("shift")
+    backend.key_up("ctrl")
+    assert fake.clock.now == started
+    assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP, win32.MOUSEEVENTF_WHEEL]
+
+
+def test_the_modifiers_are_looked_at_after_the_ime_is_switched_off(fake, backend, ime):
+    """Switching an IME off takes a moment: a modifier the user presses meanwhile must still hold the click back."""
+    fake.clock.after(0.05, lambda: fake.user_down.add(win32.VK_CONTROL))  # while the IME settles (0.2 s)
+    fake.clock.after(0.6, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.mouse_down()
+    backend.mouse_up()
+    assert fake.clock.now - started >= 0.6
+    assert [event[:2] for event in fake.timeline] == [
+        ("ime", "off"), ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("mouse", win32.MOUSEEVENTF_LEFTUP),
+    ]  # fmt: skip
+    backend.restore_input()
 
 
 # --------------------------------------------------------------------------- keyboard
@@ -3611,7 +3817,7 @@ def test_uia_is_unavailable_on_a_single_threaded_apartment_thread(fake, backend,
     uia.by_handle[0x100] = save_dialog()
     assert backend.element_at(1, 1) is None
     assert backend.focused_element() is None
-    assert backend.access_key_controls() == []
+    assert backend.access_key_controls() is None  # not known, unlike a search that found no control
     assert fake.calls.count("CoInitializeEx") == 1  # not tried again on every click
     assert "comtypes.client" not in sys.modules
 
@@ -3621,7 +3827,7 @@ def test_uia_is_unavailable_without_comtypes(fake, backend, monkeypatch):
     with _as_windows():
         assert backend.element_at(1, 1) is None
         assert backend.focused_element() is None
-        assert backend.access_key_controls() == []
+        assert backend.access_key_controls() is None
     fake.apartments.clear()
 
 
@@ -4174,9 +4380,9 @@ def test_access_keys_of_a_menu_are_found_above_its_groups_and_entries_or_none_ar
     tree(FakeElement(50011, "ズーム"), broken).parent = OSError("UIA_E_ELEMENTNOTAVAILABLE")  # the step to the menu fails
     for focused in (too_deep, broken):
         uia.focused, searches = focused, len(uia.searches)
-        assert backend.access_key_controls() == []
+        assert backend.access_key_controls() is None  # not known: the policy asks
         assert len(uia.searches) == searches and uia.from_handle == []
-    assert caplog.text.count("the focus lies in a menu that was not found; reporting none") == 2
+    assert caplog.text.count("the focus lies in a menu that was not found; not known") == 2
     # Outside a menu the window's controls stay the answer, also through groups and when a step fails
     applied = FakeElement(50000, "適用(A)")
     _nested(applied, FakeElement(50026, "オプション"), FakeElement(50032, "メモ帳"))
@@ -4201,10 +4407,10 @@ def test_access_keys_are_given_up_on_after_the_budget_and_searches_do_not_pile_u
     uia.find_gate = threading.Event()
     try:
         started = time.monotonic()
-        assert backend.access_key_controls() == []
+        assert backend.access_key_controls() is None
         assert win_uia.ACCESS_KEY_BUDGET_S - 0.01 <= time.monotonic() - started < 2.0
         started = time.monotonic()
-        assert backend.access_key_controls() == []  # the first search still runs: no second one beside it
+        assert backend.access_key_controls() is None  # the first search still runs: no second one beside it
         assert time.monotonic() - started < win_uia.ACCESS_KEY_BUDGET_S and len(uia.searches) == 1
     finally:
         uia.find_gate.set()
@@ -4228,7 +4434,7 @@ def test_access_keys_are_all_or_none_when_the_budget_runs_out_while_they_are_rea
     finally:
         gate.set()
     _join_access_key_searches()
-    assert controls == [] and "longer than 0.15 s; reporting none" in caplog.text
+    assert controls is None and "longer than 0.15 s; not known" in caplog.text
     uia.element_gate = None
     assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
 
@@ -4239,28 +4445,54 @@ def test_access_keys_are_not_asked_of_a_process_that_ui_automation_skips(fake, b
     uia.delay = 1.5
     assert backend.focused_element() is None
     assert backend.focused_element() is None  # timed out twice in a row: left alone for a minute
-    assert backend.access_key_controls() == []
+    assert backend.access_key_controls() is None
     assert (uia.searches, uia.from_handle, uia.focus_queries) == ([], [], 0)
     fake.clock.sleep(61)
     assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
 
 
-def test_access_keys_are_none_when_ui_automation_fails(fake, backend, uia, caplog):
+def test_access_keys_are_not_known_when_ui_automation_fails(fake, backend, uia, caplog):
     caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
     for failure in (OSError("element not available"), None):  # the window closed meanwhile
         uia.by_handle[0x100] = failure
-        assert backend.access_key_controls() == []
+        assert backend.access_key_controls() is None
     window = uia.by_handle[0x100] = save_dialog()
-    for failure in (OSError("UIA_E_TIMEOUT"), RuntimeError("COM error"), "null"):  # "null": no matches, no array
+    for failure in (OSError("UIA_E_TIMEOUT"), RuntimeError("COM error")):
         uia.search_result = failure
-        assert backend.access_key_controls() == []
+        assert backend.access_key_controls() is None
     uia.search_result = None
     window.first_child.next_sibling.first_child.access_key = OSError("property not supported")  # 保存する(S)
-    assert backend.access_key_controls() == []  # the others alone would pass for all of them
+    assert backend.access_key_controls() is None  # the others alone would pass for all of them
     assert {record.levelname for record in caplog.records} == {"DEBUG"}
+    assert "保存" not in caplog.text and "process 4000" in caplog.text
     assert list(fake.apartments) == [threading.get_ident()]
     window.first_child.next_sibling.first_child.access_key = "Alt+S"
     assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
+
+
+def test_access_keys_of_a_window_without_such_controls_are_an_empty_list(fake, backend, uia):
+    """A search that ran to its end and found nothing is complete: no letter presses anything there."""
+    uia.by_handle[0x100] = tree(FakeElement(50032, "画像ビューアー"), FakeElement(50020, "写真.jpg"), FakeElement(50004, "コメント"))
+    assert backend.access_key_controls() == []
+    uia.search_result = "null"  # no match can also come back as no array at all
+    assert backend.access_key_controls() == []
+    assert len(uia.searches) == 2
+
+
+def test_the_search_for_access_keys_sees_the_screen_as_the_backends_thread_does(fake, backend, uia, monkeypatch):
+    """Its helper thread starts with the process's DPI awareness: where a compatibility setting
+    holds the process below per-monitor, it borrows the backend's for the boxes it reads."""
+    uia.by_handle[0x100] = tree(FakeElement(50032, "App"), FakeElement(50000, "保存", access_key="Alt+S"))
+    seen: list[str] = []
+    search = uia.find_all
+    monkeypatch.setattr(uia, "find_all", lambda *args: seen.append(fake.awareness()) or search(*args))
+    assert [control.name for control in backend.access_key_controls()] == ["保存"]
+    assert seen == ["per_monitor_v2"] and fake.timeline == []  # a per-monitor aware process: nothing to borrow
+    fake.dpi, fake.dpi_frozen = "unaware", True
+    corrected = _backend(fake)  # this thread is made per-monitor aware; a new one is not
+    assert [control.name for control in corrected.access_key_controls()] == ["保存"]
+    assert seen[1:] == ["per_monitor_v2"]
+    assert fake.awareness() == "per_monitor_v2"
 
 
 def test_access_keys_and_names_are_trimmed_and_cut(fake, backend, uia, monkeypatch, caplog):
@@ -4280,16 +4512,16 @@ def test_access_keys_and_names_are_trimmed_and_cut(fake, backend, uia, monkeypat
     assert len(backend.access_key_controls()) == 300
     monkeypatch.setattr(win_uia, "ACCESS_KEY_LIMIT", 300)
     assert [control.name for control in backend.access_key_controls()][-1] == "ボタン 299"
-    assert "reporting none" not in caplog.text
-    monkeypatch.setattr(win_uia, "ACCESS_KEY_LIMIT", 299)  # more than are read: all or none, so none
-    assert backend.access_key_controls() == []
-    assert "process 4000 has more than 299 such controls; reporting none" in caplog.text
+    assert "not known" not in caplog.text
+    monkeypatch.setattr(win_uia, "ACCESS_KEY_LIMIT", 299)  # more than are read: all or none, so not known
+    assert backend.access_key_controls() is None
+    assert "process 4000 has more than 299 such controls; not known" in caplog.text
 
 
 def test_access_keys_need_a_window(fake, backend, uia):
     uia.by_handle[0x100] = save_dialog()
-    fake.foreground = 0  # e.g. while the lock screen is up
-    assert backend.access_key_controls() == [] and uia.searches == []
+    fake.foreground = 0  # e.g. while the lock screen is up, or between two windows
+    assert backend.access_key_controls() is None and uia.searches == []
 
 
 # -------------------------------------------------------------------------- lifecycle
@@ -4303,7 +4535,7 @@ def test_close_releases_keys_and_resources_and_can_be_repeated(fake, backend, gr
     backend.close()
     assert not fake.injected_down and grabbed.closed
     assert backend.element_at(1, 1) is None
-    assert backend.access_key_controls() == []
+    assert backend.access_key_controls() is None  # nothing is asked any more: not known
     events = len(fake.timeline)
     backend.close()
     assert len(fake.timeline) == events

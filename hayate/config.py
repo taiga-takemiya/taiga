@@ -24,6 +24,11 @@ PANEL_ANCHORS = ("tl", "tr", "bl", "br")
 #: Window-title fragments the agent must never look at or operate (case-insensitive).
 DEFAULT_BLOCKED_WINDOWS = ["1Password", "Bitwarden", "KeePass", "LastPass", "Dashlane", "Keeper"]
 
+#: Written into the settings file. Version 1 (files without it) had Ctrl+Alt+V as the default
+#: hold-to-talk key; since version 2 the summon key is held to talk and the talk key is empty.
+SETTINGS_VERSION = 2
+_OLD_TALK_DEFAULT = ("alt", "ctrl", "v")
+
 
 def app_dir() -> Path:
     """Per-user directory for settings, logs, speech models and the agent's work dir."""
@@ -54,8 +59,8 @@ class Settings:
     show_pointer_effects: bool = True
     show_screen_border: bool = False  # thin frame around the monitor being operated
     # --- hotkeys
-    hotkey_summon: str = "ctrl+alt+space"
-    hotkey_talk: str = "ctrl+alt+v"  # hold to talk
+    hotkey_summon: str = "ctrl+alt+space"  # tap: show or hide the panel; hold: talk while it is down
+    hotkey_talk: str = ""  # an extra key that is held to talk; "" = none
     # --- voice
     voice_enabled: bool = True
     voice_auto_send: bool = True
@@ -65,6 +70,8 @@ class Settings:
     panel_anchor: str = "br"  # the corner of the panel that stays put when it changes size
     panel_pos: list[int] | None = None  # physical px [x, y] of that corner; None = near the screen corner
     first_run_done: bool = False
+    # --- file
+    settings_version: int = SETTINGS_VERSION  # see SettingsStore._load
 
     def validated(self) -> "Settings":
         """Return a copy in which every value of the wrong type or out of range is replaced by its default.
@@ -99,6 +106,7 @@ class Settings:
         check("panel_pos", out.panel_pos is None or (
             isinstance(out.panel_pos, list) and len(out.panel_pos) == 2 and all(_is_int(v) for v in out.panel_pos)
         ))
+        check("settings_version", _is_int(out.settings_version) and out.settings_version >= 1)
         for name in ("hotkey_summon", "hotkey_talk", "voice_device"):
             check(name, isinstance(getattr(out, name), str))
         for name in (
@@ -130,6 +138,26 @@ def _monitor_value(value: Any) -> str | None:
     return None
 
 
+def _up_to_date(values: dict[str, Any]) -> dict[str, Any]:
+    """The fields of a settings file, brought up to ``SETTINGS_VERSION``.
+
+    Version 1 registered Ctrl+Alt+V as the hold-to-talk key by default. Version 2 talks
+    while the summon key is held, and a file that still holds that old default would keep
+    the key away from every other program for no use: it becomes empty. A key the user chose
+    instead is kept, and so is Ctrl+Alt+V chosen again later (the file is version 2 then).
+    Nothing is written here: the next change of a setting stores the new version.
+    """
+    version = values.get("settings_version")
+    if _is_int(version) and version >= SETTINGS_VERSION:
+        return values  # up to date, or written by a newer Hayate: left as it is
+    out = {**values, "settings_version": SETTINGS_VERSION}
+    talk = values.get("hotkey_talk")
+    if isinstance(talk, str) and tuple(sorted(part.strip().lower() for part in talk.split("+"))) == _OLD_TALK_DEFAULT:
+        out["hotkey_talk"] = ""
+        log.info("settings: the old default talk key was switched off (the summon key is held to talk now)")
+    return out
+
+
 class SettingsStore:
     """Loads and saves ``Settings``; safe to read from any thread."""
 
@@ -146,8 +174,9 @@ class SettingsStore:
         if not isinstance(raw, dict):
             return Settings()
         known = {f.name for f in fields(Settings)}
+        values = _up_to_date({k: v for k, v in raw.items() if k in known})
         try:
-            return Settings(**{k: v for k, v in raw.items() if k in known}).validated()
+            return Settings(**values).validated()
         except TypeError:
             return Settings()
 

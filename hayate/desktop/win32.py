@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import unicodedata
+from contextlib import contextmanager
 from pathlib import PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, Iterable, Iterator, Sequence
@@ -116,6 +117,7 @@ SM_CYVIRTUALSCREEN = 79
 
 MONITORINFOF_PRIMARY = 0x1
 MDT_EFFECTIVE_DPI = 0
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = -3
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 PROCESS_PER_MONITOR_DPI_AWARE = 2
 
@@ -721,6 +723,7 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "EnumDisplayMonitors": (BOOL, (HANDLE, ctypes.POINTER(RECT), MONITORENUMPROC, LPARAM)),
         "GetMonitorInfoW": (BOOL, (HANDLE, ctypes.POINTER(MONITORINFOEXW))),
         "SetProcessDpiAwarenessContext": (BOOL, (HANDLE,)),
+        "SetThreadDpiAwarenessContext": (HANDLE, (HANDLE,)),
         "GetThreadDpiAwarenessContext": (HANDLE, ()),
         "AreDpiAwarenessContextsEqual": (BOOL, (HANDLE, HANDLE)),
         "GetAwarenessFromDpiAwarenessContext": (INT, (HANDLE,)),
@@ -849,14 +852,19 @@ def ole32() -> Any:
 # --------------------------------------------------------------------------------- DPI
 _DPI_AWARENESS_NAMES = {0: "unaware", 1: "system", 2: "per_monitor"}
 
+#: The awareness names under which coordinates are physical pixels on every monitor.
+PER_MONITOR_AWARENESS = frozenset({"per_monitor_v2", "per_monitor"})
+
 
 def ensure_dpi_awareness() -> str:
     """Make the process per-monitor DPI aware and report what it ended up as.
 
-    Returns "per_monitor_v2", "per_monitor", "system" or "unaware". Without per-monitor
-    awareness Windows virtualises coordinates on scaled monitors and every click is off, so
-    callers should refuse to continue on anything else. The awareness can be set once per
-    process and before any window exists; later calls only report. Never raises.
+    Returns "per_monitor_v2", "per_monitor", "system" or "unaware", as the calling thread has
+    it. Without per-monitor awareness Windows virtualises coordinates on scaled monitors and
+    every click is off, so callers must not go on with anything else as it is: they make their
+    own thread per-monitor aware (``raise_thread_dpi_awareness``) or refuse. The awareness can
+    be set once per process and before any window exists, and a compatibility setting of the
+    program can force it; later calls only report. Never raises.
     """
     if sys.platform != "win32":
         return "unaware"
@@ -882,6 +890,64 @@ def _raise_dpi_awareness() -> None:
     except (OSError, AttributeError):  # before Windows 8.1
         pass
     user32().SetProcessDPIAware()
+
+
+def raise_thread_dpi_awareness() -> str:
+    """Make the calling thread per-monitor DPI aware for itself and report what it is then.
+
+    For a process that is not per-monitor aware and cannot be made so any more (see
+    ``ensure_dpi_awareness``). Since Windows 10 1607 a thread can have an awareness of its own
+    (SetThreadDpiAwarenessContext), and the coordinates of the APIs it calls (pointer position,
+    window and monitor rectangles, screen metrics) are scaled, or not, by that one. Version 2
+    is tried first, then version 1, which is all that Windows 10 before 1703 knows. Returns
+    the awareness as ``ensure_dpi_awareness`` names it; never raises.
+    """
+    if sys.platform != "win32":
+        return "unaware"
+    try:
+        try:
+            set_context = user32().SetThreadDpiAwarenessContext
+        except AttributeError:  # before Windows 10 1607: a thread has the awareness of its process
+            set_context = None
+        if set_context is not None:
+            for value in (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE):
+                if set_context(pointer_value(value)):  # the previous context; NULL for one it refuses
+                    break
+        return _dpi_awareness()
+    except Exception:  # like ensure_dpi_awareness: the caller decides what an unaware thread means
+        return "unaware"
+
+
+def thread_dpi_context() -> int | None:
+    """The DPI awareness context of the calling thread, to give another thread the same one with
+    SetThreadDpiAwarenessContext; None before Windows 10 1607, which has no such contexts."""
+    if sys.platform != "win32":
+        return None
+    try:
+        return user32().GetThreadDpiAwarenessContext()
+    except Exception:
+        return None
+
+
+@contextmanager
+def borrowed_dpi_awareness(context: int | None) -> Iterator[None]:
+    """Give the calling thread the DPI awareness context ``context`` (another thread's
+    ``thread_dpi_context``) for the time of the block, and its own back afterwards.
+
+    A thread's awareness decides whether the coordinates it gets are scaled. A thread can be
+    per-monitor aware in a process that is not (``raise_thread_dpi_awareness``), and the
+    threads that it hands work to, or that call into its objects, start with the process's.
+    Nothing changes where the two already agree, nor for None (Windows before 10 1607).
+    """
+    if context is None or user32().AreDpiAwarenessContextsEqual(user32().GetThreadDpiAwarenessContext(), context):
+        yield
+        return
+    previous = user32().SetThreadDpiAwarenessContext(context)
+    try:
+        yield
+    finally:
+        if previous:
+            user32().SetThreadDpiAwarenessContext(previous)
 
 
 def _dpi_awareness() -> str:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import hashlib
 import logging
 import os
 import re
@@ -67,6 +68,8 @@ _REGRAB_TIMEOUT = 3.0  # s a window manager gets at most to take in keyboard map
 _CLICK_TIMEOUT = 0.3  # s a window manager gets to pass a click on to the application
 _SELECTION_TIMEOUT = 0.5  # s a clipboard owner gets to answer
 _HELPER_TIMEOUT = 10.0  # s the clipboard child gets for one command
+_HAND_OVER_TIMEOUT = 1.0  # s a clipboard manager gets to take the text over from the leaving helper
+_REPLACED_KEEP = 16  # private or owned texts the backend replaced whose privacy it remembers (as on Windows)
 _CLOSE_TIMEOUT = 2.0  # s close() waits for a call that is still running on another thread
 _WHOLE_PROPERTY = 0x1FFFFFFF  # GetProperty length (in 4-byte units) that always covers the value
 _ALL_DESKTOPS = 0xFFFFFFFF  # _NET_WM_DESKTOP of a window shown on every desktop
@@ -813,17 +816,20 @@ class _ClipboardProcess:
     def set_text(self, text: str) -> None:
         self._request(b"S", text.encode("utf-8", "replace"))
 
-    def examine(self) -> tuple[bool, int]:
+    def examine(self) -> tuple[bool, int, bool]:
         """See ``_Clipboard.examine``."""
         kind, body = self._request(b"P")
-        return (True, 0) if kind == b"Y" else (False, struct.unpack(">I", body)[0])
+        if kind == b"O":
+            return False, 0, True
+        return (True, 0, False) if kind == b"Y" else (False, struct.unpack(">I", body)[0], False)
 
     def close(self) -> None:
         for pipe in (self._process.stdin, self._process.stdout):
             with contextlib.suppress(OSError):
                 pipe.close()  # type: ignore[union-attr]
         try:
-            self._process.wait(timeout=1.0)  # it leaves by itself when the command pipe closes
+            # It leaves by itself when the command pipe closes, after a clipboard manager took its text.
+            self._process.wait(timeout=_HAND_OVER_TIMEOUT + 1.0)
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
@@ -892,10 +898,14 @@ class _Clipboard:
         self._timestamp = atom("TIMESTAMP")
         self._incr = atom("INCR")
         self._utf8 = atom("UTF8_STRING")
+        self._multiple = atom("MULTIPLE")
         self._secret_hint = atom(_SECRET_HINT)
         self._any_text = atom("TEXT")  # the owner chooses the encoding
         self._text_kinds = (self._utf8, atom("text/plain;charset=utf-8"), self._any_text, Xatom.STRING)
         self._scratch = atom("_HAYATE_CLIPBOARD")  # property on our window that receives the text we ask for
+        self._manager = atom("CLIPBOARD_MANAGER")
+        self._save_targets = atom("SAVE_TARGETS")
+        self._to_save = atom("_HAYATE_SAVE_TARGETS")  # property on our window: what a clipboard manager is to keep
         self._clock = atom("_HAYATE_CLOCK")  # property on our window that we touch to learn the server time
         self._piece = self._d.display.info.max_request_length * 4 - 100  # most bytes one request carries
         self._text: bytes | None = None  # UTF-8; None while somebody else owns the selection
@@ -945,25 +955,59 @@ class _Clipboard:
                 return text if encoding == "utf-8" else text.decode(encoding).encode("utf-8")
         return None
 
-    def examine(self) -> tuple[bool, int]:
-        """Whether the text must not be handed on, and the window that owns it (0: nobody or we do).
+    def examine(self) -> tuple[bool, int, bool]:
+        """Whether the text must not be handed on, the window that owns it (0: nobody or we do),
+        and whether we do.
 
         The text must not be handed on when its owner marks it as a secret, and when the owner
-        does not answer in time: then it cannot show that the text is none.
+        does not answer in time: then it cannot show that the text is none. Our own text carries
+        the mark for another reason (``_deliver``) and is not judged here: the backend knows
+        how private it is.
         """
         owner = self._d.get_selection_owner(self._selection)
         if owner == X.NONE or owner == self._window:
-            return False, 0
+            return False, 0, owner == self._window
         deadline = time.monotonic() + _SELECTION_TIMEOUT
         try:
             offered = self._convert(self._targets, deadline)
             if offered is None or offered[0] != 32 or self._secret_hint not in offered[1]:
-                return False, owner.id
+                return False, owner.id, False
             hint = self._convert(self._secret_hint, deadline)
         except TimeoutError:
-            return True, owner.id
+            return True, owner.id, False
         # An owner that offers the mark and then withholds it is taken at its first word.
-        return hint is None or hint[0] != 8 or bytes(hint[1]).strip() == b"secret", owner.id
+        return hint is None or hint[0] != 8 or bytes(hint[1]).strip() == b"secret", owner.id, False
+
+    def hand_over(self) -> None:
+        """Give the text we still own to a clipboard manager, as the helper leaves.
+
+        Otherwise the text would go with the helper when Hayate quits, also the user's text that
+        it put back after a paste, which the program they copied it from would have kept. This
+        is freedesktop's ClipboardManager convention, which Qt and GTK programs follow on exit:
+        the owner of CLIPBOARD_MANAGER is asked to convert it to SAVE_TARGETS (the targets to keep
+        listed in our property), fetches the text from us, owns the clipboard from then on and
+        replies. The managers that descend from GNOME's settings daemon (MATE's, Cinnamon's,
+        Xfce's) fetch everything with one MULTIPLE request (``_deliver_several``); Klipper takes
+        no part and keeps its own history instead. Without a manager, or without a reply within
+        ``_HAND_OVER_TIMEOUT``, the text goes, as with any program that quits. Never raises: the
+        helper is leaving anyway.
+        """
+        try:
+            if self._text is None or self._d.get_selection_owner(self._selection) != self._window:
+                return
+            if self._d.get_selection_owner(self._manager) == X.NONE:
+                return
+            stamp = self._server_time()
+            kept = [self._utf8, self._text_kinds[1], Xatom.STRING, self._secret_hint]  # the mark goes along
+            self._window.change_property(self._to_save, Xatom.ATOM, 32, kept)
+            self._window.convert_selection(self._manager, self._save_targets, self._to_save, stamp)
+            self._d.sync()
+            self._await(  # its requests for the text are answered meanwhile
+                lambda event: event.type == X.SelectionNotify and event.selection == self._manager,
+                time.monotonic() + _HAND_OVER_TIMEOUT,
+            )
+        except Exception:  # X errors, a server that went away: nothing is left to do
+            pass
 
     # ---------------------------------------------------------------- events
     def _handle(self, event: Any) -> None:
@@ -1019,12 +1063,23 @@ class _Clipboard:
         )
 
     def _deliver(self, requestor: Any, kind: int, where: int) -> bool:
-        """Put the text, converted to ``kind``, into the requestor's property ``where``."""
+        """Put the text, converted to ``kind``, into the requestor's property ``where``.
+
+        Every text of ours carries the mark of a secret (``_SECRET_HINT``): clipboard managers
+        such as Klipper and CopyQ then keep it out of their history, as Windows keeps the
+        assistant's text out of clipboard history. That is the assistant's text and the user's
+        text put back after a paste, which a manager recorded when the user copied it.
+        """
         assert self._text is not None
         if kind == self._targets:
-            requestor.change_property(where, Xatom.ATOM, 32, [self._targets, self._timestamp, *self._text_kinds])
+            offered = [self._targets, self._timestamp, self._multiple, self._secret_hint, *self._text_kinds]
+            requestor.change_property(where, Xatom.ATOM, 32, offered)
         elif kind == self._timestamp:
             requestor.change_property(where, Xatom.INTEGER, 32, [self._owned_since])
+        elif kind == self._secret_hint:  # typed like the mark KeePassXC's Qt puts there
+            requestor.change_property(where, self._secret_hint, 8, b"secret")
+        elif kind == self._multiple:
+            return self._deliver_several(requestor, where)
         elif kind in self._text_kinds:
             data = self._text
             if kind == Xatom.STRING:
@@ -1040,6 +1095,21 @@ class _Clipboard:
                 self._outgoing[(requestor.id, where)] = _Transfer(requestor, kind, data, time.monotonic())
         else:
             return False
+        return True
+
+    def _deliver_several(self, requestor: Any, where: int) -> bool:
+        """ICCCM MULTIPLE: ``where`` holds pairs of a target and a property to put it into; a pair
+        whose target cannot be delivered gets None as its property. Clipboard managers ask for
+        everything at once this way when they take over the text (``hand_over``)."""
+        pairs = requestor.get_property(where, X.AnyPropertyType, 0, _WHOLE_PROPERTY)
+        if pairs is None or pairs.format != 32 or len(pairs.value) % 2:
+            return False
+        values = [int(value) for value in pairs.value]
+        for index in range(0, len(values), 2):
+            target, into = values[index], values[index + 1]
+            if target == self._multiple or into == X.NONE or not self._deliver(requestor, target, into):
+                values[index + 1] = X.NONE
+        requestor.change_property(where, pairs.property_type, 32, values)
         return True
 
     def _continue_transfer(self, window: int, where: int) -> None:
@@ -1140,15 +1210,18 @@ def _serve_clipboard() -> None:
             continue
         header = read(_FRAME.size)
         body = read(_FRAME.unpack(header)[1]) if header is not None else None
-        if header is None or body is None:
+        if header is None or body is None:  # the backend closed, or its process is gone
+            clipboard.hand_over()
             return
         try:
             if header[:1] == b"S":
                 clipboard.set_text(body)
                 reply(b"K")
             elif header[:1] == b"P":
-                private, owner = clipboard.examine()
-                if private:
+                private, owner, ours = clipboard.examine()
+                if ours:
+                    reply(b"O")
+                elif private:
                     reply(b"Y")
                 else:
                     reply(b"N", struct.pack(">I", owner))
@@ -1319,6 +1392,11 @@ class X11Backend(DesktopBackend):
         self._atom_names: dict[int, str] = {}
         self._screenshots: Any = None
         self._clipboard: _ClipboardProcess | None = None
+        # How private the texts were that set_clipboard_text replaced (keyed hash -> privacy), and
+        # how private the text is that the helper offers now; see set_clipboard_text.
+        self._replaced: dict[bytes, tuple[bool, tuple[WindowInfo, ...]]] = {}
+        self._digest_key = os.urandom(16)
+        self._own_privacy: tuple[bool, tuple[WindowInfo, ...]] = (False, ())
         self._input_methods = _InputMethods(self._display_name)
         self._buttons_down: dict[str, int] = {}  # button name -> physical button we pressed for it
         # The takeover watchdog polls from its own thread, so it gets its own connection.
@@ -1568,7 +1646,48 @@ class X11Backend(DesktopBackend):
 
     @_operation
     def set_clipboard_text(self, text: str) -> None:
-        self._clipboard_process().set_text(text)
+        """Put ``text`` on the clipboard, marked so that clipboard managers keep it out of their
+        history (``_Clipboard._deliver``).
+
+        A text this backend replaced earlier comes back exactly as private as it was then, as on
+        Windows: that is how the executor puts the user's text back after a paste, and a password
+        must not stop being one, nor text from a protected program stop being protected.
+        """
+        helper = self._clipboard_process()
+        self._note_replaced(helper)
+        helper.set_text(text)
+        self._own_privacy = self._replaced.get(self._digest(text), (False, ()))
+
+    def _note_replaced(self, helper: _ClipboardProcess) -> None:
+        """Remember how private the text on the clipboard is, which is about to be replaced.
+
+        Kept is a keyed hash of the text, never the text, and only for text that was private or
+        had an owner: the assistant's own text needs no entry, so a long run of pastes does not
+        push the user's text out. An owner that cannot be looked at any more makes the text count
+        as private: a protected program's text must not come back unprotected.
+        """
+        text = helper.get_text()
+        if text is None:
+            return
+        private, owner, ours = helper.examine()
+        if ours:
+            privacy = self._own_privacy
+        else:
+            try:
+                windows = tuple(self._owner_windows(owner)) if owner else ()
+            except xerror.XError:  # the owner went away meanwhile
+                private, windows = True, ()
+            privacy = (private, windows)
+        digest = self._digest(text)
+        self._replaced.pop(digest, None)  # a later copy of the same text decides
+        if privacy[0] or privacy[1]:
+            self._replaced[digest] = privacy
+            while len(self._replaced) > _REPLACED_KEEP:
+                del self._replaced[next(iter(self._replaced))]
+
+    def _digest(self, text: str) -> bytes:
+        """A hash of clipboard text, keyed per process so that it cannot be looked up in a table of common passwords."""
+        return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), key=self._digest_key, digest_size=16).digest()
 
     def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
         """Whether the clipboard content must not be handed to the model; never raises.
@@ -1578,7 +1697,9 @@ class X11Backend(DesktopBackend):
         process with a window ``is_protected`` calls protected. The owner is often an invisible
         window of the program that copied, without a process id of its own (Qt's); X-Resource
         tells its process. Content that cannot be examined, because the owner does not answer
-        in time or the helper fails, counts as private. The backend's own text never does.
+        in time or the helper fails, counts as private. The backend's own text does not, although
+        it carries the mark; a text it put back is as private as it was when it replaced it
+        (``set_clipboard_text``).
         """
         try:
             return self._clipboard_is_private(is_protected)
@@ -1588,17 +1709,22 @@ class X11Backend(DesktopBackend):
 
     @_operation
     def _clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None) -> bool:
-        marked, owner = self._clipboard_process().examine()
-        if marked:
-            return True
-        if is_protected is None or not owner:
-            return False
+        marked, owner, ours = self._clipboard_process().examine()
+        if ours:  # the helper's text: as private as set_clipboard_text found it
+            marked, windows = self._own_privacy
+        elif marked or is_protected is None or not owner:
+            return marked
+        else:
+            windows = tuple(self._owner_windows(owner))
+        return marked or (is_protected is not None and any(is_protected(info) for info in windows))
+
+    def _owner_windows(self, owner: int) -> list[WindowInfo]:
+        """The window that owns the clipboard and the windows of its process, for ``is_protected``."""
         window = self._display.create_resource_object("window", owner)
         pid = self._window_pid(window)
         classes = _text(_read_property(window, Xatom.WM_CLASS)).rstrip("\0")
         named = WindowInfo(owner, "", self._app_name(pid, classes), Rect(0, 0, 0, 0), pid=pid, class_name=classes)
-        windows = [named, *(info for info in self._windows(everything=True) if pid and info.pid == pid)]
-        return any(is_protected(info) for info in windows)
+        return [named, *(info for info in self._windows(everything=True) if pid and info.pid == pid)]
 
     def _clipboard_process(self) -> _ClipboardProcess:
         if self._clipboard is None or not self._clipboard.running:

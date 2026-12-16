@@ -195,6 +195,29 @@ def allow_set_foreground() -> None:
         log.debug("AllowSetForegroundWindow failed (error %d)", _last_error())
 
 
+def is_elevated() -> bool:
+    """Does this process run with raised rights (「管理者として実行」)? False off Windows or when unknown.
+
+    The fallback for when no desktop backend can say (``DesktopBackend.is_elevated`` reads the
+    token's elevation). While UAC is on, ``IsUserAnAdmin`` is true only for an elevated token:
+    an administrator's normal token holds the Administrators group for deny only. With UAC
+    off every program of an administrator has full rights, and it is true as well. The
+    prototype is set here, not in ``_api``: should the function ever be missing, only this
+    check goes, not every other call of this module.
+    """
+    api = _api()
+    if api is None:
+        return False
+    try:
+        function = api.shell32.IsUserAnAdmin
+        function.restype = wintypes.BOOL
+        function.argtypes = []
+        return bool(function())
+    except (AttributeError, OSError):
+        log.debug("IsUserAnAdmin could not be asked", exc_info=True)
+        return False
+
+
 def key_is_down(vk: int) -> bool:
     """Is the key with this virtual-key code physically held right now?"""
     api = _api()

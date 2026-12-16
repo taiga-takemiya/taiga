@@ -232,8 +232,10 @@ def _show_practice_windows() -> int:
             close_extras()
         elif do == "clear_clipboard":
             QApplication.clipboard().clear()
-        elif do == "clipboard":
-            return {"text": QApplication.clipboard().text()}
+        elif do == "clipboard":  # also what a clipboard manager looks at before it records the text
+            mime = QApplication.clipboard().mimeData()
+            hint = bytes(mime.data("x-kde-passwordManagerHint").data()).decode("latin-1") if mime is not None else ""
+            return {"text": QApplication.clipboard().text(), "hint": hint}
         elif do == "window":
             getattr(windows[command["name"]], command["call"])()  # showMinimized, showMaximized, showNormal
         elif do == "deaf":  # stop answering pings, whose atom the command carries
@@ -280,6 +282,7 @@ if not os.environ.get("DISPLAY"):
 from Xlib import XK, X, Xatom, Xutil  # noqa: E402
 from Xlib import display as xdisplay  # noqa: E402
 from Xlib import error as xerror  # noqa: E402
+from Xlib.protocol import event as xevent  # noqa: E402
 from Xlib.ext import xinput  # noqa: E402
 
 from hayate.desktop import x11  # noqa: E402
@@ -305,6 +308,20 @@ def wait_until(condition, timeout: float = 2.0, what: str = "the condition"):
         if time.monotonic() >= deadline:
             raise AssertionError(f"timed out waiting for {what}")
         time.sleep(0.01)
+
+
+def wait_for_event(d, wanted, timeout: float):
+    """The first event on the connection ``d`` that ``wanted`` accepts."""
+    deadline = time.monotonic() + timeout
+    while True:
+        while d.pending_events():
+            event = d.next_event()
+            if wanted(event):
+                return event
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("timed out waiting for an X event")
+        select.select([d.fileno()], [], [], remaining)
 
 
 @contextlib.contextmanager
@@ -1221,6 +1238,181 @@ def test_a_secret_or_text_from_a_protected_application_on_the_clipboard_is_priva
     assert backend.clipboard_is_private() is True
     assert time.monotonic() - started < 1.5
     bench.state()  # awake again
+
+
+def test_the_assistants_clipboard_text_is_kept_out_of_clipboard_managers_history(backend, bench):
+    """Klipper and CopyQ do not record text marked the way KeePassXC marks a password; Windows
+    keeps the same text out of clipboard history. The mark does not make it private for the model."""
+    backend.set_clipboard_text("住所: 東京都千代田区 1-1\n口座 1234567")
+    assert bench.ask("clipboard") == {"text": "住所: 東京都千代田区 1-1\n口座 1234567", "hint": "secret"}
+    assert backend.clipboard_is_private() is False
+    assert backend.clipboard_is_private(lambda window: True) is False
+    bench.ask("copy", text="アプリのテキスト")
+    assert bench.ask("clipboard")["hint"] == ""  # another program's text is left as it is
+
+
+def test_several_targets_are_delivered_at_once(backend, server):
+    """ICCCM MULTIPLE, the way clipboard managers fetch everything when they take the text over."""
+    backend.set_clipboard_text("まとめて渡す ✓")
+    d = xdisplay.Display(server.name)
+    atom = d.get_atom
+    window = d.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+    try:
+        wanted = [("UTF8_STRING", "_TEST_A"), (x11._SECRET_HINT, "_TEST_B"), ("image/png", "_TEST_C")]
+        pairs = [value for target, into in wanted for value in (atom(target), atom(into))]
+        window.change_property(atom("_TEST_PAIRS"), atom("ATOM_PAIR"), 32, pairs)
+        window.convert_selection(atom("CLIPBOARD"), atom("MULTIPLE"), atom("_TEST_PAIRS"), X.CurrentTime)
+        d.flush()
+        notice = wait_for_event(d, lambda event: event.type == X.SelectionNotify, timeout=5)
+        assert notice.property == atom("_TEST_PAIRS")
+        answered = window.get_property(atom("_TEST_PAIRS"), X.AnyPropertyType, 0, 100).value
+        assert list(answered) == [*pairs[:4], atom("image/png"), X.NONE]  # a target it cannot deliver gets no property
+        assert window.get_property(atom("_TEST_A"), X.AnyPropertyType, 0, 100).value.decode() == "まとめて渡す ✓"
+        assert window.get_property(atom("_TEST_B"), X.AnyPropertyType, 0, 100).value == b"secret"
+    finally:
+        d.close()
+
+
+def test_a_text_put_back_after_a_paste_is_as_private_as_it_was(backend, bench, monkeypatch):
+    """The executor's paste reads the user's text, puts its own on the clipboard and writes the
+    user's back: a password stays a secret, text of a protected program stays protected, and an
+    ordinary text stays ordinary. A new copy of the same text decides afresh."""
+
+    def paste_and_put_back(own: str) -> str:
+        saved = backend.get_clipboard_text()
+        backend.set_clipboard_text(own)
+        assert backend.clipboard_is_private(lambda window: True) is False  # the assistant's own text
+        backend.set_clipboard_text(saved)
+        assert backend.get_clipboard_text() == saved
+        return saved
+
+    def protected(window) -> bool:
+        return window.title == TITLE_A
+
+    bench.ask("copy_secret", text="PW-SECRET-777")
+    paste_and_put_back("Hayate の下書き\n二行目")
+    assert backend.clipboard_is_private() is True
+    paste_and_put_back("もう一度の下書き")  # put back from our own text: still the user's secret
+    assert backend.clipboard_is_private() is True
+    assert bench.ask("clipboard") == {"text": "PW-SECRET-777", "hint": "secret"}
+
+    bench.ask("copy", text="保護されたアプリの文")
+    paste_and_put_back("貼り付ける文")
+    assert backend.clipboard_is_private(protected) is True
+    assert backend.clipboard_is_private() is False  # not marked: private where its program is protected
+
+    bench.ask("copy", text="PW-SECRET-777")  # the same text copied again, now unmarked
+    paste_and_put_back("別の下書き")
+    assert backend.clipboard_is_private() is False
+
+    monkeypatch.setattr(x11, "_REPLACED_KEEP", 2)  # only the latest ones are remembered
+    for number in range(3):
+        bench.ask("copy_secret", text=f"秘密 {number}")
+        backend.set_clipboard_text("下書き")
+    backend.set_clipboard_text("秘密 0")  # forgotten: nothing tells that it was a secret
+    assert backend.clipboard_is_private() is False
+    backend.set_clipboard_text("秘密 2")
+    assert backend.clipboard_is_private() is True
+
+
+class ClipboardManager:
+    """A clipboard manager as those of MATE, Cinnamon and Xfce (and GNOME's before mutter) take
+    over the text of a program that quits: it owns CLIPBOARD_MANAGER, and on a SAVE_TARGETS
+    request fetches the targets listed there with MULTIPLE, owns CLIPBOARD and replies."""
+
+    def __init__(self, name: str, answers: bool = True, patience: float = 10.0) -> None:
+        self.d = xdisplay.Display(name)
+        self.atom = self.d.get_atom
+        self.window = self.d.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+        self.window.set_selection_owner(self.atom("CLIPBOARD_MANAGER"), X.CurrentTime)
+        self.d.sync()
+        self.saved: dict[str, bytes] = {}
+        self.asked = threading.Event()
+        self.thread = threading.Thread(target=self._serve, args=(answers, patience), daemon=True)
+        self.thread.start()
+
+    def _serve(self, answers: bool, patience: float) -> None:
+        save = self.atom("SAVE_TARGETS")
+        try:
+            request = wait_for_event(self.d, lambda event: event.type == X.SelectionRequest and event.target == save, timeout=patience)
+        except AssertionError:  # nobody asked
+            return
+        self.asked.set()
+        if not answers:
+            return
+        listed = request.requestor.get_property(request.property, Xatom.ATOM, 0, 100)
+        targets = list(listed.value) if listed is not None else []
+        multiple = self.atom("MULTIPLE")
+        self.window.change_property(multiple, self.atom("ATOM_PAIR"), 32, [atom for target in targets for atom in (target, target)])
+        self.window.convert_selection(self.atom("CLIPBOARD"), multiple, multiple, request.time)
+        self.d.flush()
+        notice = wait_for_event(self.d, lambda event: event.type == X.SelectionNotify and event.target == multiple, timeout=5)
+        if notice.property != X.NONE:
+            answered = list(self.window.get_property(multiple, X.AnyPropertyType, 0, 100).value)
+            for target, where in zip(answered[::2], answered[1::2]):
+                if where != X.NONE:
+                    self.saved[self.d.get_atom_name(target)] = bytes(self.window.get_property(where, X.AnyPropertyType, 0, 100000).value)
+        self.window.set_selection_owner(self.atom("CLIPBOARD"), request.time)  # the text is the manager's now
+        request.requestor.send_event(
+            xevent.SelectionNotify(
+                time=request.time, requestor=request.requestor, selection=request.selection,
+                target=request.target, property=request.property,
+            )
+        )  # fmt: skip
+        self.d.flush()
+
+    def close(self) -> None:
+        self.thread.join(5)
+        self.d.close()
+
+
+def test_the_clipboard_helper_hands_its_text_to_a_clipboard_manager_as_it_leaves(server):
+    """Otherwise the text, also the user's text put back after a paste, goes with Hayate."""
+    manager = ClipboardManager(server.name)
+    try:
+        helper = x11._ClipboardProcess(server.name)
+        helper.set_text("https://example.com/report?id=42 ✓")
+        started = time.monotonic()
+        helper.close()
+        took = time.monotonic() - started
+        manager.thread.join(5)
+        text = "https://example.com/report?id=42 ✓".encode()
+        assert manager.saved == {
+            "UTF8_STRING": text, "text/plain;charset=utf-8": text, "STRING": "https://example.com/report?id=42 ?".encode(),
+            x11._SECRET_HINT: b"secret",  # it keeps the mark that keeps the text out of histories
+        }  # fmt: skip
+        assert server.d.get_selection_owner(server.d.get_atom("CLIPBOARD")).id == manager.window.id
+        assert helper._process.returncode == 0 and took < 1.5  # it left by itself, once the manager had the text
+    finally:
+        manager.close()
+
+
+def test_the_clipboard_helper_leaves_without_a_manager_or_its_answer(server, bench):
+    """No manager: the helper leaves at once. A manager that never answers is not waited for
+    longer than _HAND_OVER_TIMEOUT. A text that is no longer ours is not handed over at all."""
+    for answers, limit in ((None, 0.5), (False, x11._HAND_OVER_TIMEOUT + 0.8)):
+        manager = ClipboardManager(server.name, answers=False) if answers is False else None
+        try:
+            helper = x11._ClipboardProcess(server.name)
+            helper.set_text("置いていくテキスト")
+            started = time.monotonic()
+            helper.close()
+            took = time.monotonic() - started
+            assert helper._process.returncode == 0 and took < limit, (answers, took)
+            assert manager is None or manager.asked.is_set()
+        finally:
+            if manager is not None:
+                manager.close()
+    manager = ClipboardManager(server.name, patience=1.0)
+    try:
+        helper = x11._ClipboardProcess(server.name)
+        helper.set_text("すぐに置き換わるテキスト")
+        bench.ask("copy", text="アプリのテキスト")  # another program owns the clipboard now
+        helper.close()
+    finally:
+        manager.close()
+    assert not manager.asked.is_set() and manager.saved == {}
+    assert bench.ask("clipboard")["text"] == "アプリのテキスト"
 
 
 def test_long_clipboard_text_is_transferred_in_pieces(backend, bench):

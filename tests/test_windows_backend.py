@@ -12,6 +12,7 @@ event loop turning: a widget only receives input while events are processed.
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import subprocess
@@ -40,6 +41,7 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("HAYATE_DESKTOP_TESTS") != "1", reason="moves the real pointer; set HAYATE_DESKTOP_TESTS=1"),
 ]
 
+ROOT = Path(__file__).resolve().parents[1]
 WM_CLOSE = 0x0010
 BUTTONS = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right", Qt.MouseButton.MiddleButton: "middle"}
 PRIVACY_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
@@ -349,8 +351,113 @@ def new_notepads(backend: Any, worker: Worker) -> Iterator[Callable[[], list[Win
 # ------------------------------------------------------------------------------ screen
 def test_the_process_is_per_monitor_dpi_aware(backend, worker):
     assert backend.dpi_awareness in ("per_monitor_v2", "per_monitor")
+    assert backend.process_dpi_awareness == backend.dpi_awareness  # no compatibility setting: nothing to correct
     assert worker.call(win32.ensure_dpi_awareness) == backend.dpi_awareness  # asking again changes nothing
     assert backend.name == "windows"
+
+
+#: A process of its own whose DPI awareness is set below per-monitor before anything else, as
+#: the high-DPI compatibility setting of python(w).exe does. Reports what its backend sees as JSON.
+DPI_CHILD = """
+import ctypes
+import json
+import os
+import threading
+
+check = json.loads(os.environ["HAYATE_DPI_CHECK"])
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.SetProcessDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
+user32.SetProcessDpiAwarenessContext.restype = ctypes.c_int
+user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+user32.GetSystemMetrics.restype = ctypes.c_int
+locked = bool(user32.SetProcessDpiAwarenessContext(check["context"]))  # before any window exists
+report = {"locked": locked, "error": ctypes.get_last_error(), "scaled": [user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)]}
+
+from hayate.desktop.base import Rect
+from hayate.desktop.windows import WindowsBackend
+
+
+def box(rect):
+    return None if rect is None else [rect.left, rect.top, rect.width, rect.height]
+
+
+backend = WindowsBackend()
+try:
+    report["awareness"] = [backend.process_dpi_awareness, backend.dpi_awareness]
+    report["monitors"] = [[box(monitor.rect), monitor.scale] for monitor in backend.monitors()]
+    report["virtual"] = box(backend.virtual_rect())
+    report["cursor"] = list(backend.cursor_pos())
+    seen = []
+    watchdog = threading.Thread(target=lambda: seen.append(backend.poll_user_input()))  # the process's awareness
+    watchdog.start()
+    watchdog.join(10)
+    report["polled"] = list(seen[0].cursor) if seen else None
+    element = backend.element_at(*check["button"])
+    report["element"] = None if element is None else [element.role, element.name, box(element.rect)]
+    x, y = check["block"]
+    report["colour"] = list(backend.capture(Rect(x - 4, y - 4, 8, 8)).getpixel((4, 4)))
+    backend.move(*check["target"])
+    report["moved"] = list(backend.cursor_pos())
+finally:
+    backend.close()
+print(json.dumps(report))
+"""
+
+
+@pytest.mark.parametrize("context, locked_as", [(-1, "unaware"), (-2, "system")])
+def test_a_process_below_per_monitor_dpi_awareness_still_works_in_physical_pixels(backend, worker, make_window, tmp_path, context, locked_as):
+    """The backend of a process held below per-monitor awareness makes its own thread per-monitor
+    aware: monitors, pointer, the takeover watchdog's look at it, UI Automation and capture all in
+    the physical pixels of this (per-monitor aware) process. On a scaled monitor every one of
+    them would be off without that; at 100 % the check only shows that the correction works."""
+    button, block = QPushButton("拡大率の確認"), Colour((255, 0, 128))
+    make_window(button, block, position=(500, 300))  # far enough from (0, 0) that scaled points miss it
+    area = worker.call(backend.primary_monitor).rect
+    spot = (area.left + area.width * 3 // 4, area.top + area.height * 3 // 4)  # beyond a scaled-down screen
+    target = (area.left + area.width // 4 + 7, area.top + area.height * 3 // 4 - 5)
+    before = worker.call(backend.cursor_pos)
+    worker.call(backend.move, *spot)
+    check = {"context": context, "button": screen_rect(button).center, "block": screen_rect(block).center, "target": target}
+    output, errors = tmp_path / "report.json", tmp_path / "errors.txt"
+    environment = dict(os.environ, HAYATE_DPI_CHECK=json.dumps(check), PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")])))
+    script = tmp_path / "dpi_child.py"
+    script.write_text(DPI_CHILD, encoding="utf-8")
+    try:
+        with output.open("w", encoding="utf-8") as out, errors.open("w", encoding="utf-8") as err:
+            child = subprocess.Popen([sys.executable, str(script)], cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            deadline = time.monotonic() + 60
+            while child.poll() is None:  # this process answers the child's UI Automation questions meanwhile
+                if time.monotonic() > deadline:
+                    child.kill()
+                    pytest.fail("the process with a lower DPI awareness did not finish")
+                pump(0.05)
+        assert child.returncode == 0, errors.read_text(encoding="utf-8")
+        report = json.loads(output.read_text(encoding="utf-8").strip().splitlines()[-1])  # comtypes may print before it
+        moved_to = worker.call(backend.cursor_pos)
+    finally:
+        worker.call(backend.move, *before)
+    if not report["locked"] or report["awareness"][0] in win32.PER_MONITOR_AWARENESS:
+        pytest.skip(f"the DPI awareness of a new process could not be set to {locked_as} (error {report['error']}): {report['awareness']}")
+    note(
+        f"A process locked to DPI {locked_as} sees a primary screen of {report['scaled'][0]}x{report['scaled'][1]} "
+        f"(physically {area.width}x{area.height}); its backend reports {report['awareness']} (process, thread)"
+    )
+    assert report["awareness"][1] in win32.PER_MONITOR_AWARENESS
+    monitors = worker.call(backend.monitors)
+    assert report["monitors"] == [[[m.rect.left, m.rect.top, m.rect.width, m.rect.height], m.scale] for m in monitors]
+    whole = worker.call(backend.virtual_rect)
+    assert report["virtual"] == [whole.left, whole.top, whole.width, whole.height]
+    assert tuple(report["cursor"]) == spot
+    assert report["polled"] is not None and tuple(report["polled"]) == spot  # no false takeover from a scaled look
+    assert all(abs(channel - wanted) <= 2 for channel, wanted in zip(report["colour"], (255, 0, 128))), report["colour"]
+    assert tuple(report["moved"]) == target and moved_to == target
+    # What the safety checks see before a click: the control under the very point that is clicked.
+    if report["element"] is None and worker.call(backend.element_at, *screen_rect(button).center) is None:
+        pytest.skip("UI Automation gave no answer on this machine")
+    assert report["element"] is not None, "UI Automation gave no answer in the process with a lower DPI awareness"
+    role, name, rect = report["element"]
+    assert (role, name) == ("Button", "拡大率の確認"), report["element"]
+    assert rect is not None and Rect(*rect).contains(*screen_rect(button).center), (rect, screen_rect(button))
 
 
 def test_monitors_match_the_screens_qt_reports(backend, worker, app):
@@ -1033,12 +1140,13 @@ def test_ui_automation_reads_a_field_but_never_a_password(backend, worker, make_
     assert (focused.role, focused.name) == ("Edit", "宛先")
 
 
-def timed_access_key_search(backend: Any, worker: Worker, took: list[float]) -> list[tuple[str, str, str]]:
-    """(role, name, access key) of what ``access_key_controls`` reports; the time it took goes to ``took``."""
+def timed_access_key_search(backend: Any, worker: Worker, took: list[float]) -> list[tuple[str, str, str]] | None:
+    """(role, name, access key) of what ``access_key_controls`` reports, None for "not known"; the
+    time it took goes to ``took``."""
     started = time.monotonic()
     found = worker.call(backend.access_key_controls)
     took.append(round(time.monotonic() - started, 3))
-    return [(control.role, control.name, control.access_key) for control in found]
+    return None if found is None else [(control.role, control.name, control.access_key) for control in found]
 
 
 def let_access_key_searches_finish() -> None:
@@ -1068,7 +1176,7 @@ def test_access_key_controls_of_a_dialog_come_in_time(backend, worker):
         controls: list[tuple[str, str, str]] = []
         deadline = time.monotonic() + 10
         while not any(key for _role, _name, key in controls) and time.monotonic() < deadline:
-            controls = timed_access_key_search(backend, worker, took)
+            controls = timed_access_key_search(backend, worker, took) or []  # None: not known yet, ask again
             pump(0.2)
         note(f"Access keys of a message box: {controls}; the searches took {took} s")
         keys = {key[-1:].casefold() for role, _name, key in controls if role == "Button" and key}
@@ -1132,7 +1240,7 @@ def test_access_key_controls_of_a_browser_page_come_in_time(backend, worker, tmp
         controls: list[tuple[str, str, str]] = []
         deadline = time.monotonic() + 20
         while not any(name == "保存しない" for _role, name, _key in controls) and time.monotonic() < deadline:
-            controls = timed_access_key_search(backend, worker, took)  # the first look makes Chromium build its tree
+            controls = timed_access_key_search(backend, worker, took) or []  # the first look makes Chromium build its tree
             pump(0.3)
         note(f"{browser}, access keys of a small page: {controls}; the searches took {took} s")
         assert {("Button", "保存"), ("Button", "保存しない"), ("Button", "キャンセル")} <= {(role, name) for role, name, _key in controls}
@@ -1144,9 +1252,10 @@ def test_access_key_controls_of_a_browser_page_come_in_time(backend, worker, tmp
         pump(1.0)
         took, counts = [], []
         for _ in range(8):
-            counts.append(len(timed_access_key_search(backend, worker, took)))
+            found = timed_access_key_search(backend, worker, took)
+            counts.append(None if found is None else len(found))
             pump(0.5)
-        note(f"{browser}, a page with 3000 buttons: {counts} controls reported by searches that took {took} s")
+        note(f"{browser}, a page with 3000 buttons: {counts} controls reported (None: not known) by searches that took {took} s")
         assert max(took) < 1.0  # given up on after the budget, never waited for
     finally:
         for started in (process, second):
@@ -1305,6 +1414,8 @@ def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp
 def test_the_backend_knows_its_privileges_and_its_desktop(backend, worker):
     is_admin = bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
     assert backend._elevated is is_admin
+    assert backend.is_elevated() is is_admin  # from this thread, not the backend's: what the UI asks
+    assert worker.call(backend.is_elevated) is is_admin
     assert worker.call(backend._process_elevated, os.getpid()) is is_admin
     assert worker.call(backend._process_name, os.getpid()).lower().endswith(".exe")
     assert worker.call(backend._on_default_desktop) is True  # not the lock screen, not a UAC prompt
@@ -1329,6 +1440,6 @@ def test_close_releases_held_keys_and_can_be_repeated(app, make_window):
         wait_until(lambda: not shift_down(), "Shift to be released by close()")
         own_worker.call(backend.close)
         assert own_worker.call(backend.element_at, 10, 10) is None
-        assert own_worker.call(backend.access_key_controls) == []
+        assert own_worker.call(backend.access_key_controls) is None  # not known: no accessibility layer any more
     finally:
         own_worker.close()

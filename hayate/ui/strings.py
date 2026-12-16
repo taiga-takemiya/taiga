@@ -59,7 +59,8 @@ PLACEHOLDER_QUESTION_SHORTER = ("ここにも答えを入力",)
 PLACEHOLDER_LISTENING = "聞いています…"
 PLACEHOLDER_TRANSCRIBING = "文字にしています…"
 HOTKEY_HINT_SUMMON = "呼び出し {keys}"
-HOTKEY_HINT_TALK = "押している間 音声入力 {keys}"
+HOTKEY_HINT_HOLD = "長押しで音声入力"  # under HOTKEY_HINT_SUMMON: holding that key talks
+HOTKEY_HINT_TALK = "押している間 音声入力 {keys}"  # the extra talk key, when one is set
 
 # ---- feed --------------------------------------------------------------------------
 OUTCOME_LABEL = {
@@ -214,11 +215,23 @@ def usage_text(limit_type: str, utilization: float | None, status: str) -> str:
     return ""
 
 
-def reset_tip(resets_at: int | None, now: _dt.datetime | None = None) -> str:
-    if not resets_at:
+def reset_tip(resets_at: object, now: _dt.datetime | None = None) -> str:
+    """"14:05 にリセットされます" for a Unix time; "" when there is no such time to show.
+
+    The number comes from Claude Code's rate-limit event as it was sent: anything that is no
+    usable time (not finite, not after 1970, beyond what the platform's clock functions take,
+    such as 10**18 or 2**63, or no number at all) shows no reset time instead of raising in
+    the middle of updating the status line.
+    """
+    if isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)):
+        return ""
+    try:
+        if not resets_at > 0:  # also NaN
+            return ""
+        when = _dt.datetime.fromtimestamp(resets_at)
+    except (OverflowError, OSError, ValueError):
         return ""
     now = now or _dt.datetime.now()
-    when = _dt.datetime.fromtimestamp(resets_at)
     text = f"{when:%H:%M}" if when.date() == now.date() else f"{when.month}/{when.day} {when:%H:%M}"
     return USAGE_RESET_TIP.format(time=text)
 

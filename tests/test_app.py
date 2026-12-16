@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 import hayate.__main__ as cli
 from hayate import __version__, logsetup
 from hayate import app as app_module
+from hayate.agent.session import AgentController
 from hayate.app import HayateApp, Parts, instance_lock
 from hayate.config import Settings, SettingsStore
 from hayate.desktop.fake import FakeBackend
@@ -34,11 +36,15 @@ from hayate.events import (
     TaskFinished,
     TaskStarted,
 )
-from hayate.ui import native
+from hayate.ui import autostart, native
 from hayate.ui import settings_dialog as sd
 from hayate.ui import shell_strings as T
 from hayate.ui.bridge import ExclusionProbe
+from hayate.ui.effects import PointerEffects, ScreenBorder
 from hayate.ui.hotkeys import HotkeyManager, parse_hotkey
+from hayate.ui.panel import Panel, PanelActions
+from hayate.voice.controller import VoiceInput
+from support.standins import assert_satisfies, assert_stands_in_for, differences
 
 on_windows = sys.platform == "win32"
 
@@ -56,6 +62,7 @@ class FakePanel(QWidget):
         self.events: list[object] = []
         self.calls: list[object] = []
         self.is_busy = False
+        self.front = False  # what in_front says (offscreen, no window is really active)
 
     def handle_event(self, event):
         self.events.append(event)
@@ -66,6 +73,17 @@ class FakePanel(QWidget):
 
     def toggle(self):
         self.calls.append("toggle")
+
+    @property
+    def in_front(self):
+        return self.front
+
+    def can_talk(self):  # as the real panel decides it
+        voice = self.voice
+        return (
+            voice is not None and self.store.get().voice_enabled
+            and voice.state not in ("off", "needs_model", "downloading")
+        )
 
     def avoid(self, points):
         self.calls.append(("avoid", list(points)))
@@ -153,15 +171,25 @@ class FakeController:
             self.on_start()
 
     def __getattr__(self, name):
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return lambda *args: self.calls.append((name, *args) if args else name)
+        # Only the methods AgentController has, taking what it takes (M1): a call the real
+        # controller would refuse fails the test instead of being recorded.
+        real = None if name.startswith("_") else inspect.getattr_static(AgentController, name, None)
+        if not callable(real):
+            raise AttributeError(f"AgentController has no method {name!r}")
+        signature = inspect.signature(real)
+
+        def call(*args, **kwargs):
+            signature.bind(self, *args, **kwargs)  # TypeError, as from the real method
+            self.calls.append((name, *args, *([kwargs] if kwargs else [])) if args or kwargs else name)
+
+        return call
 
 
 class FakeSystem:
     def __init__(self):
         self.registered: dict[int, tuple[int, int]] = {}
         self.refuse_all = False
+        self.held: set[int] = set()  # virtual keys the user holds down
 
     def register(self, hotkey_id, modifiers, vk):
         if self.refuse_all or (modifiers, vk) in self.registered.values():
@@ -173,7 +201,7 @@ class FakeSystem:
         self.registered.pop(hotkey_id, None)
 
     def key_is_down(self, vk):
-        return False
+        return vk in self.held
 
 
 class World:
@@ -192,6 +220,8 @@ class World:
         self.effects_class = FakeEffects
         self.parts_panel = FakePanel  # app_module._make_panel for the real one
         self.parts_border = FakeEffects  # app_module._make_border for the real one
+        self.elevated = False  # as if started 「管理者として実行」 (the CI runners are, for real)
+        self.autostart_checks = 0  # never the real registry: a developer's own autostart stays as it is
         self.shells: list[HayateApp] = []
 
     def parts(self) -> Parts:
@@ -199,8 +229,13 @@ class World:
             panel=self.parts_panel, effects=lambda store: self.effects_class(store), border=self.parts_border,
             voice=self._voice, controller=FakeController, backend=lambda: self.backend,
             hotkeys=lambda parent: HotkeyManager(parent, system=self.system),
-            foreground=lambda: self.foreground, open_path=self._open,
+            foreground=lambda: self.foreground, open_path=self._open, elevated=lambda backend: self.elevated,
+            autostart=self._autostart,
         )
+
+    def _autostart(self) -> bool:
+        self.autostart_checks += 1
+        return False
 
     def _voice(self, store, parent):
         if self.voice_mode == "missing":
@@ -254,10 +289,122 @@ def notices(panel: FakePanel) -> list[Notice]:
     return [event for event in panel.events if isinstance(event, Notice)]
 
 
+# =================================================================== stand-ins
+def test_the_stand_ins_are_shaped_like_the_real_parts():
+    """TQ-01: a method renamed in Panel, VoiceInput or AgentController fails here, not only in use."""
+    assert_stands_in_for(FakePanel, Panel, base=QWidget)
+    assert_stands_in_for(FakeVoice, VoiceInput, base=QObject)
+    assert_stands_in_for(FakeController, AgentController)
+    for effects in (PointerEffects, ScreenBorder):
+        assert_stands_in_for(FakeEffects, effects)
+    # What the panel calls reaches the controller under the same names.
+    assert_satisfies(app_module._Actions, PanelActions)
+    assert_satisfies(AgentController, PanelActions)
+
+
+def test_the_app_builds_its_controller_the_way_agent_controller_takes_it(world):
+    built = []
+
+    def controller(*args, **kwargs):
+        built.append((args, kwargs))
+        return FakeController(*args, **kwargs)
+
+    parts = world.parts()
+    parts.controller = controller
+    world.shells.append(HayateApp(QApplication.instance(), world.store, parts=parts))
+    ((args, kwargs),) = built
+    inspect.signature(AgentController).bind(*args, **kwargs)  # TypeError if the real one would refuse it
+
+
+def test_what_the_app_sets_on_the_panel_is_what_the_real_panel_reads(world, qtbot):
+    """Setting an attribute never fails, so the name is checked on the real panel."""
+    fresh = Panel(world.store, app_module._Actions())
+    qtbot.addWidget(fresh)
+    assert "hotkey_in_use" in vars(fresh)  # declared (None) by the panel, read for its hot key hints
+    world.parts_panel = app_module._make_panel
+    shell = world.build(first_run_done=True)
+    assert shell.panel.hotkey_in_use == shell.hotkey_registered
+
+
+def test_the_fake_controller_refuses_what_agent_controller_has_not(world):
+    """M1: the stand-in records only calls the real controller would take."""
+    controller = world.started().controller
+    controller.answer_confirm(7, True)
+    assert controller.calls[-1] == ("answer_confirm", 7, True)
+    with pytest.raises(AttributeError, match="no method 'confirm'"):
+        controller.confirm(7, True)  # as if answer_confirm had been renamed
+    with pytest.raises(AttributeError):
+        controller.phase()  # a property of the real one, not a method
+    with pytest.raises(TypeError):
+        controller.submit()  # the text is missing
+    with pytest.raises(TypeError):
+        controller.shutdown(timeout=1.0, force=True)
+    controller.shutdown(timeout=1.0)
+    assert controller.calls[-1] == ("shutdown", {"timeout": 1.0})
+
+
+def test_a_renamed_or_changed_member_is_found():
+    """The checker itself: each kind of drift is named."""
+    class Real(QObject):
+        said = Signal(str)
+
+        def start(self, *, auto_stop: bool = False) -> None: ...
+
+        @property
+        def state(self) -> str:
+            return ""
+
+    class Renamed(QObject):
+        def begin(self) -> None: ...
+
+    class OtherSignal(QObject):
+        said = Signal(float)
+
+    class OtherCall(QObject):
+        def start(self, auto_stop: bool = False) -> None: ...  # not keyword-only
+
+    class MethodForProperty(QObject):
+        def state(self) -> str:
+            return ""
+
+    class Helper(QObject):
+        def set(self, state: str) -> None: ...  # the stand-in's own control
+
+    assert differences(Renamed, Real, base=QObject) == ["begin: Real has no such member"]
+    assert differences(OtherSignal, Real, base=QObject) == ["signal said(double): Real has said(QString)"]
+    (problem,) = differences(OtherCall, Real, base=QObject)
+    assert problem.startswith("start(self, auto_stop") and "Real has start(self, *, auto_stop" in problem
+    assert differences(MethodForProperty, Real, base=QObject) == ["state: a method here, not in Real"]
+    assert differences(Helper, Real, base=QObject, helpers=["set"]) == []
+    with pytest.raises(AssertionError, match="no longer stands in for Real"):
+        assert_stands_in_for(Renamed, Real, base=QObject)
+
+
 def take_hotkey(system: FakeSystem, combo: str) -> None:
     """Another program holds ``combo``."""
     hotkey = parse_hotkey(combo)
     system.registered[1000 + len(system.registered)] = (hotkey.modifiers, hotkey.vk)
+
+
+def press(world: World, shell: HayateApp, name: str) -> None:
+    """The user presses the hot key registered as ``name`` and keeps it down (Windows posts WM_HOTKEY)."""
+    hotkey = parse_hotkey(shell.hotkeys.registered(name))
+    world.system.held.add(hotkey.vk)
+    (hotkey_id,) = [i for i, keys in world.system.registered.items() if keys == (hotkey.modifiers, hotkey.vk)]
+    assert shell.hotkeys.dispatch(hotkey_id)
+
+
+def let_go(world: World, qtbot, shell: HayateApp, name: str) -> None:
+    """The key comes up: the hot key manager finds it so by polling, as on Windows."""
+    hotkey = parse_hotkey(shell.hotkeys.registered(name))
+    with qtbot.waitSignal(shell.hotkeys.released, timeout=2000, check_params_cb=lambda released: released == name):
+        world.system.held.discard(hotkey.vk)
+
+
+def hold_long(qtbot, shell: HayateApp) -> None:
+    """The summon key stays down past LONG_PRESS_MS."""
+    assert shell._hold_timer.isActive() and shell._hold_timer.interval() == app_module.LONG_PRESS_MS == 400
+    qtbot.waitUntil(lambda: not shell._hold_timer.isActive(), timeout=2000)
 
 
 class FakeTrayIcon:
@@ -317,7 +464,7 @@ def test_start_wires_the_agent_and_shows_the_panel_on_first_run(world):
     assert shell.panel.voice is world.voices[0]
     assert world.voices[0].calls == ["prepare"]
     assert shell.hotkeys.registered("summon") == "ctrl+alt+space"
-    assert shell.hotkeys.registered("talk") == "ctrl+alt+v"
+    assert shell.hotkeys.registered("talk") is None  # no extra talk key: the summon key is held to talk
     assert shell._focus_timer.isActive() and shell._focus_timer.interval() == 300
     shell.start()  # a second call changes nothing
     assert controller.calls == ["start"]
@@ -437,17 +584,100 @@ def test_actions_before_the_controller_exists_are_dropped(caplog):
 
 
 # ==================================================================== hot keys
-def test_hot_keys_drive_the_panel(world):
-    shell = world.started()
-    summon_id, talk_id = sorted(world.system.registered)
-    shell.hotkeys.dispatch(summon_id)
-    assert shell.panel.calls[-1] == "toggle"
-    shell.hotkeys.dispatch(talk_id)
+def test_a_tap_of_the_summon_key_brings_the_panel_at_once(world, qtbot):
+    """wi-11: the panel comes when the key goes down; Windows lets the app take the foreground only then."""
+    shell = world.started(first_run_done=True)
+    panel = shell.panel
+    press(world, shell, "summon")
+    assert panel.calls[-1] == "summon"
+    let_go(world, qtbot, shell, "summon")  # a tap
+    assert panel.calls[-1] == "summon" and not shell._hold_timer.isActive()
+    qtbot.wait(app_module.LONG_PRESS_MS + 100)
+    assert "start_talk" not in panel.calls and "toggle" not in panel.calls
+
+
+def test_a_tap_of_the_summon_key_hides_the_panel_in_front(world, qtbot):
+    shell = world.started(first_run_done=True)
+    panel = shell.panel
+    panel.front = True
+    before = len(panel.calls)
+    press(world, shell, "summon")
+    assert len(panel.calls) == before  # not yet: a long press over the panel talks instead
+    let_go(world, qtbot, shell, "summon")
+    assert panel.calls[before:] == ["toggle"]  # the panel's own rule: hidden (never while a request runs)
+
+
+def test_holding_the_summon_key_talks_until_it_comes_up(world, qtbot):
+    """wi-11: held for 0.4 s it listens; letting go ends the listening as the talk key did."""
+    shell = world.started(first_run_done=True)
+    panel = shell.panel
+    press(world, shell, "summon")
+    assert panel.calls[-1] == "summon"
+    hold_long(qtbot, shell)
+    assert panel.calls[-1] == "start_talk"
+    let_go(world, qtbot, shell, "summon")
+    assert panel.calls[-1] == "end_talk" and "toggle" not in panel.calls
+
+
+def test_holding_the_summon_key_over_the_panel_in_front_talks_instead_of_hiding_it(world, qtbot):
+    shell = world.started(first_run_done=True)
+    panel = shell.panel
+    panel.front = True
+    before = len(panel.calls)
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
+    let_go(world, qtbot, shell, "summon")
+    assert panel.calls[before:] == ["start_talk", "end_talk"]
+
+
+@pytest.mark.parametrize("voice", ["missing", "switched off", "no model yet", "downloading the model"])
+def test_without_voice_input_that_listens_a_long_press_only_shows_the_panel(world, qtbot, voice):
+    if voice == "missing":
+        world.voice_mode = "missing"
+    shell = world.started(first_run_done=True, voice_enabled=voice != "switched off")
+    if voice in ("no model yet", "downloading the model"):
+        shell.voice.state = "needs_model" if voice == "no model yet" else "downloading"
+    panel = shell.panel
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
+    let_go(world, qtbot, shell, "summon")
+    assert panel.calls[-1] == "summon"  # shown, and nothing else: no nagging about the speech model
+    assert not {"start_talk", "end_talk", "toggle"} & {call for call in panel.calls if isinstance(call, str)}
+
+    panel.front = True  # in front: a long press leaves it there (it is not hidden either)
+    before = len(panel.calls)
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
+    let_go(world, qtbot, shell, "summon")
+    assert panel.calls[before:] == []
+
+
+def test_an_extra_talk_key_still_talks_while_it_is_held(world, qtbot):
+    """A talk key of one's own stays possible (empty by default)."""
+    shell = world.started(first_run_done=True, hotkey_talk="ctrl+alt+v")
+    assert shell.hotkeys.registered("talk") == "ctrl+alt+v"
+    panel = shell.panel
+    press(world, shell, "talk")
+    assert panel.calls[-1] == "start_talk"  # at once: this key does nothing else
+    let_go(world, qtbot, shell, "talk")
+    assert panel.calls[-1] == "end_talk" and "summon" not in panel.calls
+
+
+def test_a_held_summon_key_at_shutdown_ends_quietly(world, qtbot):
+    shell = world.started(first_run_done=True)
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
     assert shell.panel.calls[-1] == "start_talk"
-    shell.hotkeys.released.emit("talk")
-    assert shell.panel.calls[-1] == "end_talk"
-    shell.hotkeys.released.emit("summon")  # nothing to do on release
-    assert shell.panel.calls[-1] == "end_talk"
+    shell.shutdown()  # releases the hot keys: the manager reports the key as up
+    assert not shell._hold_timer.isActive()
+    assert "end_talk" not in shell.panel.calls  # the app is closing: nothing more goes to the panel
+
+    other = world.started(first_run_done=True)
+    press(world, other, "summon")
+    other.shutdown()  # before the long press: the timer must not fire into a closed app
+    assert not other._hold_timer.isActive()
+    qtbot.wait(app_module.LONG_PRESS_MS + 100)
+    assert "start_talk" not in other.panel.calls
 
 
 def test_a_taken_hot_key_is_announced_once_at_start(world):
@@ -455,7 +685,14 @@ def test_a_taken_hot_key_is_announced_once_at_start(world):
     shell = world.started()
     (notice,) = notices(shell.panel)
     assert notice.level == "warn"
-    assert "Ctrl+Alt+Space" in notice.message and "Ctrl+Alt+V" in notice.message
+    assert "Ctrl+Alt+Space" in notice.message and "Ctrl+Alt+V" not in notice.message  # no talk key by default
+
+
+def test_a_taken_extra_talk_key_is_announced_with_the_summon_key(world):
+    world.system.refuse_all = True
+    shell = world.started(hotkey_talk="ctrl+alt+t")
+    (notice,) = notices(shell.panel)
+    assert "Ctrl+Alt+Space" in notice.message and "Ctrl+Alt+T" in notice.message
 
 
 def test_a_taken_hot_key_at_a_hidden_start_is_told_by_the_tray(world, monkeypatch):
@@ -467,7 +704,7 @@ def test_a_taken_hot_key_at_a_hidden_start_is_told_by_the_tray(world, monkeypatc
     assert not shell.panel.isVisible()  # the tray icon is the way in
     ((title, text, kind),) = icon.messages
     assert title == T.APP_TITLE and kind == QSystemTrayIcon.MessageIcon.Warning
-    assert "Ctrl+Alt+Space" in text and "Ctrl+Alt+V" in text
+    assert "Ctrl+Alt+Space" in text
     assert [n.message for n in notices(shell.panel)] == [text]  # it also waits in the panel
     shell.tray.message_clicked.emit()  # a click on the balloon opens the panel
     assert shell.panel.isVisible() and shell.panel.calls[-1] == "summon"
@@ -495,7 +732,7 @@ def test_agent_warnings_reach_the_user_while_the_panel_is_hidden(world, monkeypa
 
 def test_without_a_tray_a_warning_shows_the_hidden_panel(world, monkeypatch):
     take_hotkey(world.system, "ctrl+alt+v")  # the summon key works, so the panel starts hidden
-    shell = world.build(hidden=True, first_run_done=True)
+    shell = world.build(hidden=True, first_run_done=True, hotkey_talk="ctrl+alt+v")
     monkeypatch.setattr(shell.tray, "_icon", None)  # a desktop without a notification area
     shell.start()
     assert shell.hotkeys.registered("summon") is not None and shell.hotkeys.registered("talk") is None
@@ -505,8 +742,15 @@ def test_without_a_tray_a_warning_shows_the_hidden_panel(world, monkeypatch):
     assert "summon" not in shell.panel.calls  # ... without taking the keyboard
 
 
-def test_turning_voice_on_tells_when_the_talk_key_is_taken(world):
+def test_turning_voice_on_without_an_extra_talk_key_takes_no_key(world):
     shell = world.started(voice_enabled=False, first_run_done=True)
+    shell.apply_settings(voice_enabled=True)
+    assert shell.voice is not None and shell.hotkeys.registered("talk") is None
+    assert notices(shell.panel) == []
+
+
+def test_turning_voice_on_tells_when_the_talk_key_is_taken(world):
+    shell = world.started(voice_enabled=False, first_run_done=True, hotkey_talk="ctrl+alt+v")
     shell.apply_settings(voice_enabled=True)
     assert shell.hotkeys.registered("talk") == "ctrl+alt+v"
     assert notices(shell.panel) == []  # free: nothing to say
@@ -536,8 +780,26 @@ def test_changing_a_hot_key_registers_and_stores_it(world):
 
     assert shell.set_hotkey("hotkey_talk", "Alt+Space") is False  # same as the other key
     assert shell.set_hotkey("hotkey_summon", "space") is False  # not a hot key
+    assert shell.set_hotkey("hotkey_summon", "") is False  # the summon key cannot go
     assert shell.set_hotkey("panel_pos", "ctrl+alt+p") is False  # not a hot key setting
-    assert world.store.get().hotkey_talk == "ctrl+alt+v"
+    assert world.store.get().hotkey_talk == ""
+    assert world.store.get().hotkey_summon == "alt+space"
+
+
+def test_an_extra_talk_key_can_be_set_and_removed_again(world):
+    shell = world.started()
+    assert shell.set_hotkey("hotkey_talk", "ctrl+alt+t") is True
+    assert world.store.get().hotkey_talk == "ctrl+alt+t" and shell.hotkeys.registered("talk") == "ctrl+alt+t"
+    assert shell.hotkey_registered("hotkey_talk")
+    shell.panel.calls.clear()
+    assert shell.set_hotkey("hotkey_talk", "") is True  # なしにする
+    assert world.store.get().hotkey_talk == "" and shell.hotkeys.registered("talk") is None
+    assert not shell.hotkey_registered("hotkey_talk")  # the panel's hint stops naming it
+    assert shell.panel.calls == ["refresh_settings"]
+    assert shell.set_hotkey("hotkey_talk", "") is True  # none already: still fine
+    shell.apply_settings(voice_enabled=False)
+    shell.apply_settings(voice_enabled=True)
+    assert shell.hotkeys.registered("talk") is None  # voice on again: still no extra key
 
 
 def test_talk_key_is_left_alone_without_voice_input(world):
@@ -582,7 +844,7 @@ def test_unchanged_settings_do_nothing(world):
 
 
 def test_voice_can_be_switched_off_and_on(world):
-    shell = world.started()
+    shell = world.started(hotkey_talk="ctrl+alt+v")
     first = world.voices[0]
     shell.apply_settings(voice_enabled=False)
     assert shell.voice is None and shell.current_voice() is None
@@ -642,6 +904,8 @@ def test_voice_that_is_installed_but_does_not_load_is_told(world):
 
 def test_the_settings_window_can_ask_which_hot_keys_are_held(world):
     shell = world.started()
+    assert shell.hotkey_registered("hotkey_summon") and not shell.hotkey_registered("hotkey_talk")  # none set
+    shell.set_hotkey("hotkey_talk", "ctrl+alt+v")
     assert shell.hotkey_registered("hotkey_summon") and shell.hotkey_registered("hotkey_talk")
     shell.apply_settings(voice_enabled=False)
     assert shell.hotkey_registered("hotkey_summon") and not shell.hotkey_registered("hotkey_talk")
@@ -762,6 +1026,63 @@ def test_letting_go_of_the_talk_key_while_a_cut_recording_is_decoded_sends_nothi
     assert voice.state == "transcribing"
 
 
+def test_holding_the_summon_key_sends_a_spoken_request_when_it_comes_up(world, qtbot, monkeypatch):
+    """wi-11 with the real panel and voice input: Ctrl+Alt+Space held is what the talk key was."""
+    shell = talking_shell(world, monkeypatch, SaysDelete)
+    voice, panel = shell.voice, shell.panel
+    qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
+    assert panel.can_talk()
+    press(world, shell, "summon")
+    assert panel.isVisible() and voice.state == "ready"  # shown at once; not listening yet
+    hold_long(qtbot, shell)
+    assert voice.state == "listening"
+    qtbot.wait(100)
+    let_go(world, qtbot, shell, "summon")
+    qtbot.waitUntil(lambda: submitted(shell) == ["フォルダーの古いファイルを全部削除して"], timeout=5000)
+    assert panel.isVisible()
+
+
+def test_a_tap_of_the_summon_key_never_listens(world, qtbot, monkeypatch):
+    shell = talking_shell(world, monkeypatch, SaysDelete)
+    voice = shell.voice
+    qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
+    press(world, shell, "summon")
+    let_go(world, qtbot, shell, "summon")
+    qtbot.wait(app_module.LONG_PRESS_MS + 100)
+    assert voice.state == "ready" and submitted(shell) == []
+
+
+def test_with_auto_send_off_a_long_press_leaves_the_words_in_the_field(world, qtbot, monkeypatch):
+    world.store.update(voice_auto_send=False)
+    shell = talking_shell(world, monkeypatch, SaysDelete)
+    voice, panel = shell.voice, shell.panel
+    qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
+    qtbot.wait(100)
+    let_go(world, qtbot, shell, "summon")
+    qtbot.waitUntil(lambda: panel._edit.text() == "フォルダーの古いファイルを全部削除して", timeout=5000)
+    assert submitted(shell) == []  # it waits for Enter, as with the talk key
+
+
+def test_letting_go_of_the_summon_key_while_a_cut_recording_is_decoded_sends_nothing(world, qtbot, monkeypatch):
+    """V-SVR03-RACE for the long press: the release during the decode of a cut recording ends nothing."""
+    from hayate.voice.controller import MSG_CUT
+
+    shell = talking_shell(world, monkeypatch, SlowlySaysDelete, limit=0.3)
+    voice, panel = shell.voice, shell.panel
+    qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
+    qtbot.waitUntil(lambda: voice.state == "transcribing", timeout=5000)  # cut at the limit, decoding
+    qtbot.wait(150)
+    let_go(world, qtbot, shell, "summon")
+    qtbot.waitUntil(lambda: panel._notice.message() == MSG_CUT.format(seconds="0.3"), timeout=5000)
+    qtbot.wait(100)
+    assert submitted(shell) == []  # the sentence was cut: it waits for the user
+    assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"
+
+
 class EndlessDownload:
     """A speech model download that goes on until it is cancelled."""
 
@@ -866,6 +1187,44 @@ def test_wrong_types_in_the_settings_file_fall_back_field_by_field(tmp_path, cap
         assert name in caplog.text, name  # each fallback is logged by name ...
     assert "銀行" not in caplog.text and "yes" not in caplog.text  # ... never with the value
     assert "model" not in caplog.text
+
+
+@pytest.mark.parametrize(("stored", "loaded"), [
+    ("ctrl+alt+v", ""), ("Ctrl+Alt+V", ""), ("alt + ctrl + v", ""),  # the old default, however it was written
+    ("ctrl+alt+t", "ctrl+alt+t"), ("ctrl+shift+v", "ctrl+shift+v"), ("", ""),  # the user's own choice stays
+])
+def test_settings_from_before_the_long_press_lose_the_old_default_talk_key(tmp_path, caplog, stored, loaded):
+    """wi-11: version 1 files held Ctrl+Alt+V as the talk key by default; now holding the summon key talks."""
+    path = tmp_path / "settings.json"
+    write_settings(path, hotkey_talk=stored, hotkey_summon="ctrl+alt+h", first_run_done=True)  # no settings_version
+    with caplog.at_level(logging.INFO, logger="hayate.config"):
+        store = SettingsStore(path)
+    settings = store.get()
+    assert settings.hotkey_talk == loaded and settings.settings_version == 2
+    assert (settings.hotkey_summon, settings.first_run_done) == ("ctrl+alt+h", True)  # nothing else changes
+    assert ("talk key" in caplog.text) is (loaded != stored)
+    store.update(model="opus")  # the next change stores the new version with it
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["settings_version"] == 2 and raw["hotkey_talk"] == loaded
+
+
+def test_ctrl_alt_v_chosen_again_after_the_change_is_kept(tmp_path):
+    path = tmp_path / "settings.json"
+    write_settings(path, hotkey_talk="ctrl+alt+v", settings_version=2)
+    assert SettingsStore(path).get().hotkey_talk == "ctrl+alt+v"
+    write_settings(path, hotkey_talk="ctrl+alt+v", settings_version=3)  # a newer Hayate's file: left as it is
+    settings = SettingsStore(path).get()
+    assert (settings.hotkey_talk, settings.settings_version) == ("ctrl+alt+v", 3)
+    for broken in ("2", True, 0, None):  # not a version: treated as an old file
+        write_settings(path, hotkey_talk="ctrl+alt+v", settings_version=broken)
+        settings = SettingsStore(path).get()
+        assert (settings.hotkey_talk, settings.settings_version) == ("", 2), broken
+
+
+def test_a_new_settings_file_has_no_talk_key_and_the_current_version(tmp_path):
+    settings = SettingsStore(tmp_path / "settings.json").get()
+    assert settings.hotkey_summon == "ctrl+alt+space" and settings.hotkey_talk == ""
+    assert settings.settings_version == 2
 
 
 @pytest.mark.parametrize(("stored", "loaded"), [
@@ -1049,9 +1408,16 @@ def test_self_test_from_the_tray_shows_the_report(world, qtbot, monkeypatch):
     assert seen["gui"] is shell.calls and seen["store"] is world.store
     assert seen["thread"] != threading.get_ident()  # not on the GUI thread
     assert seen["start_audio"] is False  # that short-lived thread never starts the sound system
-    assert seen["hotkeys_active"] == {"hotkey_summon": True, "hotkey_talk": True}
+    assert seen["hotkeys_active"] == {"hotkey_summon": True}  # no extra talk key: nothing to check for it
     # UX-10: the report is worded for the settings window (no command-line flags), and it never moves the pointer.
     assert seen["in_app"] is True and seen["input_test"] is False
+
+    seen.clear()
+    shell.set_hotkey("hotkey_talk", "ctrl+alt+v")
+    qtbot.waitUntil(lambda: not shell._selftest_thread.is_alive(), timeout=5000)
+    shell.run_selftest()
+    qtbot.waitUntil(lambda: "hotkeys_active" in seen, timeout=5000)
+    assert seen["hotkeys_active"] == {"hotkey_summon": True, "hotkey_talk": True}
 
 
 def test_a_crashing_self_test_still_reports(world, qtbot, monkeypatch):
@@ -1206,6 +1572,109 @@ def test_the_executor_bridge_moves_the_panel_out_of_the_way(world, qtbot):
     shell = world.started()
     in_background(qtbot, lambda: shell.controller.bridge.clear_points([(50, 60)]))
     assert ("avoid", [(50, 60)]) in shell.panel.calls
+
+
+# ============================================================ raised rights
+def elevation_notices(panel) -> list[Notice]:
+    return [n for n in notices(panel) if n.message == T.ELEVATED_NOTICE]
+
+
+def test_a_start_with_raised_rights_is_warned_once(world, qtbot):
+    """wi-10: started 「管理者として実行」, what Hayate opens gets those rights too: say so, and what to do."""
+    world.elevated = True
+    shell = world.started(first_run_done=True)
+    assert elevation_notices(shell.panel) == []  # known once the agent has made its desktop backend
+    seen = []
+    shell._parts.elevated = lambda backend: seen.append((backend, threading.get_ident())) or True
+    backend = in_background(qtbot, shell.controller.backend_factory)
+    qtbot.waitUntil(lambda: len(elevation_notices(shell.panel)) == 1, timeout=2000)
+    (notice,) = elevation_notices(shell.panel)
+    assert notice.level == "warn"  # stays until closed
+    assert "管理者として実行" in notice.message and "起動し直してください" in notice.message
+    assert seen == [(backend, seen[0][1])] and seen[0][1] != threading.get_ident()  # asked on the worker thread
+    in_background(qtbot, shell.controller.backend_factory)  # a new backend later in the run
+    qtbot.wait(50)
+    assert len(elevation_notices(shell.panel)) == 1  # said once
+
+
+def test_no_warning_without_raised_rights(world, qtbot):
+    shell = world.started(first_run_done=True)
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.wait(50)
+    assert elevation_notices(shell.panel) == [] and notices(shell.panel) == []
+
+
+def test_the_raised_rights_warning_reaches_a_hidden_start_by_the_tray(world, qtbot, monkeypatch):
+    world.elevated = True
+    shell = world.build(hidden=True, first_run_done=True)
+    icon = with_tray_icon(shell, monkeypatch)
+    shell.start()
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.waitUntil(lambda: icon.messages != [], timeout=2000)
+    ((_title, text, kind),) = icon.messages
+    assert text == T.ELEVATED_NOTICE and kind == QSystemTrayIcon.MessageIcon.Warning
+    assert not shell.panel.isVisible()
+
+
+def test_a_failing_elevation_check_never_stops_the_backend(world, qtbot, caplog):
+    shell = world.started(first_run_done=True)
+
+    def broken(backend):
+        raise OSError("token unreadable")
+
+    shell._parts.elevated = broken
+    assert in_background(qtbot, shell.controller.backend_factory) is world.backend
+    assert "raised rights" in caplog.text and notices(shell.panel) == []
+
+
+def test_the_warning_after_shutdown_is_dropped(world, qtbot):
+    world.elevated = True
+    shell = world.started(first_run_done=True)
+    shell.shutdown()
+    shell._warn_elevated()
+    assert elevation_notices(shell.panel) == []
+
+
+def test_elevation_is_read_from_the_backend_and_else_asked_of_windows(monkeypatch):
+    assert Parts().elevated is app_module._process_elevated
+
+    class Elevated(FakeBackend):
+        def is_elevated(self):
+            return True
+
+    monkeypatch.setattr(native, "is_elevated", lambda: pytest.fail("the backend knows"))
+    assert app_module._process_elevated(Elevated()) is True
+    assert app_module._process_elevated(FakeBackend()) is False  # the base class: not elevated
+    monkeypatch.setattr(native, "is_elevated", lambda: True)
+    assert app_module._process_elevated(SimpleNamespace()) is True  # a backend without the hook: Windows is asked
+
+
+# =================================================================== autostart
+def test_each_start_points_the_sign_in_start_at_this_copy(world):
+    """wi-01: updated into a new folder, Windows would still start the old copy (or nothing)."""
+    shell = world.build(first_run_done=True)
+    assert world.autostart_checks == 0
+    shell.start()
+    assert world.autostart_checks == 1
+    shell.start()  # started already: not again
+    assert world.autostart_checks == 1
+
+
+def test_a_failing_autostart_check_never_stops_a_start(world, caplog):
+    def broken():
+        raise RuntimeError("registry trouble")
+
+    shell = world.build(first_run_done=True)
+    shell._parts.autostart = broken
+    shell.start()
+    assert shell.controller.calls == ["start"] and shell.panel.isVisible()
+    assert "autostart entry could not be checked" in caplog.text
+
+
+def test_the_start_check_is_autostarts_own(monkeypatch):
+    assert Parts().autostart is app_module._refresh_autostart
+    monkeypatch.setattr(autostart, "refresh", lambda: True)
+    assert app_module._refresh_autostart() is True
 
 
 # ======================================================================== quit

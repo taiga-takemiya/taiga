@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import math
 import sys
 
@@ -11,6 +12,8 @@ from PySide6.QtGui import QColor, QEnterEvent, QFocusEvent, QFontMetricsF, QHelp
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
 from hayate import strings as S_CORE
+from hayate.agent.session import AgentController
+from hayate.app import HayateApp
 from hayate.config import SettingsStore
 from hayate.events import (
     AssistantDelta, AssistantText, ConfirmRequested, Notice, Phase, PhaseChanged, PointerFeedback, QuestionAsked,
@@ -19,10 +22,13 @@ from hayate.events import (
 from hayate.ui import coords, feed, panel as panel_module, strings as S, theme
 from hayate.ui.coords import ScreenBox
 from hayate.ui.feed import FeedModel
-from hayate.ui.panel import Panel
+from hayate.ui.panel import Panel, PanelActions
+from hayate.ui.settings_dialog import SettingsHost
 from hayate.ui.widgets import (
     ConfirmCard, ErrorCard, NoticeBanner, QuestionCard, SignInCard, TextBlock, WelcomeCard, plain_tip,
 )
+from hayate.voice.controller import VoiceInput
+from support.standins import assert_satisfies, assert_stands_in_for
 
 FULL_HD = ScreenBox(0, 0, 1920, 1080, 1.0, (0, 0, 1920, 1040), True)
 LAPTOP = ScreenBox(0, 0, 1366, 768, 1.0, (0, 0, 1366, 728), True)
@@ -104,6 +110,16 @@ class FakeVoice(QObject):
     def cancel(self) -> None:
         self.calls.append(("cancel",))
         self.set("ready")
+
+
+def test_the_stand_ins_are_shaped_like_the_real_parts():
+    """TQ-01: a renamed method of VoiceInput, the controller or the app fails here, not only in use."""
+    for voice in (FakeVoice, _NoMicVoice, _DeviceVoice):
+        assert_stands_in_for(voice, VoiceInput, base=QObject, helpers=["set"])
+    assert_satisfies(FakeActions, PanelActions)
+    assert_stands_in_for(FakeActions, AgentController)  # what the app forwards the actions to
+    assert_satisfies(_SettingsHost, SettingsHost)
+    assert_stands_in_for(_SettingsHost, HayateApp)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -968,11 +984,15 @@ def test_the_empty_field_names_the_users_hot_keys(make, monkeypatch):
     voice = FakeVoice("ready")
     panel, _actions, store = make(voice=voice)
     idle(panel)
-    hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n押している間 音声入力 Ctrl+Alt+V"  # one hot key per line
+    hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n長押しで音声入力"  # one line each; holding that key talks
     assert panel._edit.placeholderText() == hint
     settle()
     hint_lines = panel._edit._placeholder_lines()
     assert hint_lines >= 3 and panel._edit.height() == editor_height(panel, hint_lines)  # all of the hint is seen
+
+    store.update(hotkey_talk="ctrl+alt+v")  # an extra talk key of the user's own is named as well
+    panel.refresh_settings()
+    assert panel._edit.placeholderText() == f"{hint}\n押している間 音声入力 Ctrl+Alt+V"
 
     store.update(hotkey_summon="ctrl+shift+h", voice_enabled=False)
     panel.refresh_settings()
@@ -986,9 +1006,10 @@ def test_the_empty_field_names_the_users_hot_keys(make, monkeypatch):
 
 def test_only_hot_keys_that_work_are_named(make, monkeypatch):
     monkeypatch.setattr(Panel, "hotkeys_shown", True)
-    panel, _actions, _store = make(voice=FakeVoice("ready"))
+    panel, _actions, _store = make(voice=FakeVoice("ready"), hotkey_talk="ctrl+alt+v")
     panel.hotkey_in_use = lambda field: field == "hotkey_talk"  # the summon key is taken by another program
     idle(panel)
+    # (and no "長押しで音声入力" either: it is the summon key that would be held)
     assert panel._edit.placeholderText() == f"{S.PLACEHOLDER}\n押している間 音声入力 Ctrl+Alt+V"
     panel.hotkey_in_use = lambda field: False
     panel.refresh_settings()
@@ -1012,7 +1033,7 @@ def test_on_a_narrow_panel_the_hint_in_the_empty_field_gives_way_before_the_answ
     top = row.mapTo(panel._feed.viewport(), QPoint(0, 0)).y()
     assert 0 <= top < panel._feed.viewport().height()  # ... from its first line
     edit = panel._edit
-    full_hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n押している間 音声入力 Ctrl+Alt+V"
+    full_hint = f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n長押しで音声入力"
     assert edit.shown_lines() < edit._hint_lines(full_hint)  # the hint gave way ...
     assert edit._placeholder_lines() <= edit.shown_lines()  # ... to a shorter form of it, shown whole
     assert edit.height() == editor_height(panel, edit.shown_lines())
@@ -1022,10 +1043,11 @@ def test_on_a_narrow_panel_the_hint_in_the_empty_field_gives_way_before_the_answ
 @pytest.mark.parametrize(
     "keys, named",
     [
-        ({}, ["呼び出し Ctrl+Alt+Space", "押している間 音声入力 Ctrl+Alt+V"]),
+        ({}, ["呼び出し Ctrl+Alt+Space", "長押しで音声入力"]),
+        ({"hotkey_talk": "ctrl+alt+v"}, ["呼び出し Ctrl+Alt+Space"]),
         ({"hotkey_summon": "ctrl+shift+alt+f12", "hotkey_talk": "ctrl+alt+pagedown"}, ["呼び出し Ctrl+Shift+Alt+F12"]),
     ],
-    ids=["usual keys", "long keys"],
+    ids=["usual keys", "extra talk key", "long keys"],
 )
 def test_on_a_narrow_panel_the_hint_is_never_cut_off(make, screens, monkeypatch, keys, named):
     monkeypatch.setattr(Panel, "hotkeys_shown", True)
@@ -1825,6 +1847,33 @@ def test_status_line_usage(make, event, text, tone):
     assert not any(ch.isdigit() for ch in usage.text()) or event.utilization is not None
 
 
+@pytest.mark.parametrize(
+    "resets_at",
+    [10**18, 2**63, 2**1000, float("inf"), float("-inf"), float("nan"), 1e300, -1, -1.5, 0, None, True, "1700000000", [1]],
+    ids=lambda value: repr(value)[:16],
+)
+def test_a_reset_time_that_is_no_time_shows_none(resets_at):
+    """C1: the number is what Claude Code sent; one that no clock function takes must not raise."""
+    assert S.reset_tip(resets_at) == ""
+
+
+def test_the_reset_time_is_shown_as_a_time_of_day_or_with_its_date():
+    now = datetime.datetime(2026, 12, 16, 9, 0)
+    today = datetime.datetime(2026, 12, 16, 14, 5).timestamp()
+    assert S.reset_tip(int(today), now=now) == "14:05 にリセットされます"
+    assert S.reset_tip(today + 0.5, now=now) == "14:05 にリセットされます"  # a float as well
+    later = datetime.datetime(2026, 12, 18, 7, 30).timestamp()
+    assert S.reset_tip(int(later), now=now) == "12/18 07:30 にリセットされます"
+
+
+def test_a_usage_event_with_an_impossible_reset_time_still_shows_the_usage(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    panel.handle_event(UsageChanged("allowed_warning", "five_hour", 0.91, 10**18))
+    usage = panel._status_line.usage
+    assert usage.text() == "5時間枠 91%" and usage.toolTip() == ""
+
+
 def test_status_line_says_one_honest_state_while_extra_usage_is_paid_for(make):
     panel, _actions, _store = make()
     idle(panel)
@@ -2058,6 +2107,55 @@ def test_toggle_never_hides_while_a_request_runs(make, monkeypatch):
     start(panel)
     panel.toggle()
     assert panel.isVisible() and panel._view == "full"
+
+
+def test_in_front_is_what_a_tap_of_the_summon_key_hides(make, monkeypatch):
+    """wi-11: the app asks before the key comes up whether a tap would hide the panel."""
+    panel, _actions, _store = make()
+    idle(panel)
+    active = [True]
+    monkeypatch.setattr(panel, "isActiveWindow", lambda: active[0])
+    assert panel.in_front
+    active[0] = False
+    assert not panel.in_front  # visible behind another window: a tap brings it up
+    active[0] = True
+    start(panel)
+    assert not panel.in_front  # never hidden while a request runs
+    finish(panel)
+    panel.hide()
+    assert not panel.in_front
+
+
+@pytest.mark.parametrize(
+    "state, talks",
+    [
+        ("ready", True), ("listening", True), ("loading", True), ("transcribing", True), ("error", True),
+        ("off", False), ("needs_model", False), ("downloading", False),
+    ],
+)
+def test_holding_the_summon_key_talks_only_once_voice_input_is_set_up(make, monkeypatch, state, talks):
+    """Before the speech model is there a long press only shows the panel (no notice about the model)."""
+    monkeypatch.setattr(Panel, "hotkeys_shown", True)
+    panel, _actions, store = make(voice=FakeVoice(state))
+    idle(panel)
+    assert panel.can_talk() is talks
+    if state not in ("listening", "transcribing"):  # (those show "聞いています…" / "文字にしています…")
+        assert (S.HOTKEY_HINT_HOLD in panel._edit.placeholderText().split("\n")) is talks  # the hint says what works
+    store.update(voice_enabled=False)
+    panel.refresh_settings()
+    assert not panel.can_talk() and S.HOTKEY_HINT_HOLD not in panel._edit.placeholderText()
+
+
+def test_the_long_press_hint_follows_the_voice_input(make, monkeypatch):
+    monkeypatch.setattr(Panel, "hotkeys_shown", True)
+    voice = FakeVoice("needs_model")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    assert panel._edit.placeholderText() == f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space"
+    voice.set("ready")  # the model was downloaded and loaded
+    assert panel._edit.placeholderText() == f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space\n長押しで音声入力"
+    panel.set_voice(None)
+    assert not panel.can_talk() and panel._edit.placeholderText() == f"{S.PLACEHOLDER}\n呼び出し Ctrl+Alt+Space"
 
 
 def test_escape_hides_the_panel_only_while_idle(make, qtbot):
@@ -3908,7 +4006,8 @@ def test_a_hot_key_is_set_by_pressing_it(settings_window, qtbot):
     from hayate.ui import shell_strings as T
 
     build, host, store = settings_window
-    host.voice = _DeviceVoice("ready")  # with voice input on, the talk key is in use too
+    store.update(hotkey_talk="ctrl+alt+v")  # an extra talk key ...
+    host.voice = _DeviceVoice("ready")  # ... and with voice input on, that one is in use too
     window = build()
     edit, note = window.hotkey_edits["hotkey_summon"], window.hotkey_notes["hotkey_summon"]
     focus_change(edit, True)
@@ -4010,7 +4109,7 @@ def test_a_refused_key_note_goes_when_the_field_is_left(settings_window, qtbot):
     qtbot.keyClick(edit, Qt.Key.Key_W, CTRL)
     assert note.property("tone") == "warn"
     focus_change(edit, False)
-    assert note.text() == T.HOTKEY_EXAMPLE and note.property("tone") != "warn" and edit.text() == "Ctrl+Alt+Space"
+    assert note.text() == T.HOTKEY_SUMMON_NOTE and note.property("tone") != "warn" and edit.text() == "Ctrl+Alt+Space"
 
 
 def test_enter_before_any_key_keeps_the_key_without_a_warning(settings_window, qtbot):
@@ -4029,6 +4128,7 @@ def test_leaving_the_hot_key_field_without_a_key_keeps_the_key(settings_window, 
     from hayate.ui import shell_strings as T
 
     build, host, store = settings_window
+    store.update(hotkey_talk="ctrl+alt+v")
     window = build()  # no voice input: the talk key is not registered
     talk, note = window.hotkey_edits["hotkey_talk"], window.hotkey_notes["hotkey_talk"]
     focus_change(talk, True)
@@ -4038,8 +4138,27 @@ def test_leaving_the_hot_key_field_without_a_key_keeps_the_key(settings_window, 
     assert host.hotkey_requests == []
 
 
+def test_leaving_the_empty_talk_key_field_without_a_key_keeps_none(settings_window, qtbot):
+    from hayate.ui import shell_strings as T
+
+    build, host, store = settings_window
+    host.voice = _DeviceVoice("ready")
+    window = build()  # no extra talk key (the default)
+    talk, note = window.hotkey_edits["hotkey_talk"], window.hotkey_notes["hotkey_talk"]
+    assert talk.text() == "" and talk.placeholderText() == T.HOTKEY_NONE
+    focus_change(talk, True)
+    assert talk.placeholderText() == S.HOTKEY_CAPTURE and note.text() == S.HOTKEY_CAPTURE_NOTE
+    qtbot.keyClick(talk, Qt.Key.Key_Return)  # Enter before any key: nothing is tried
+    assert host.hotkey_requests == [] and note.property("tone") != "warn"
+    focus_change(talk, False)
+    assert talk.text() == "" and talk.placeholderText() == T.HOTKEY_NONE and note.text() == T.HOTKEY_TALK_NOTE
+    qtbot.keyClick(talk, Qt.Key.Key_T, CTRL | ALT)  # pressed: it becomes the extra talk key
+    assert host.hotkey_requests == [("hotkey_talk", "ctrl+alt+t")] and store.get().hotkey_talk == "ctrl+alt+t"
+
+
 def test_a_host_that_knows_which_hot_keys_it_holds_is_asked(settings_window):
     build, host, store = settings_window
+    store.update(hotkey_talk="ctrl+alt+v")
     host.hotkey_registered = lambda field: field == "hotkey_talk"
     window = build()
     window._capture_started("hotkey_summon")

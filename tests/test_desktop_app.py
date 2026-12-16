@@ -30,6 +30,7 @@ from hayate.config import SettingsStore
 from hayate.desktop.base import Rect
 from hayate.events import ConfirmRequested, EventLog, Phase, TaskFinished
 from hayate.ui import coords, native, theme
+from hayate.ui import shell_strings as T
 from hayate.ui.bridge import _native_rect
 from hayate.ui.panel import Panel
 from hayate.ui.widgets import ConfirmCard
@@ -47,7 +48,7 @@ LONG_ANSWER = "一覧を確認しました。" + "不要な行をまとめて消
 class AppRig(Rig):
     """The whole app with a scripted Claude. The test thread is the GUI thread and keeps it alive."""
 
-    def __init__(self, tmp_path, target: Target, **settings):  # replaces Rig.__init__: the app builds the controller
+    def __init__(self, tmp_path, target: Target, *, elevated: bool = False, **settings):  # replaces Rig.__init__
         self.target = target
         self.confirms: list[ConfirmRequested] = []
         self.outs: list[str] = []
@@ -71,7 +72,11 @@ class AppRig(Rig):
             self.hub.controller = made
             return made
 
-        self.shell = HayateApp(QApplication.instance(), self.store, parts=Parts(controller=controller))
+        # (the app builds the controller.) The CI runners run the tests with raised rights: the
+        # warning about that would wait in every panel here, so whether it shows is the test's choice.
+        # The sign-in start is never pointed at the test's interpreter (a developer's own stays).
+        parts = Parts(controller=controller, elevated=lambda backend: elevated, autostart=lambda: False)
+        self.shell = HayateApp(QApplication.instance(), self.store, parts=parts)
         self.controller = self.shell.controller
         self.panel: Panel = self.shell.panel
         self.shell.start()
@@ -240,7 +245,7 @@ def make_app(qapp, tmp_path, target, monkeypatch):
     made: list[AppRig] = []
 
     def make(**settings) -> AppRig:
-        made.append(AppRig(tmp_path, target, **settings))
+        made.append(AppRig(tmp_path, target, **settings))  # elevated=True: as if started 「管理者として実行」
         return made[-1]
 
     yield make
@@ -261,7 +266,21 @@ def test_at_rest_the_panel_is_a_small_window_in_a_corner_and_leaves_the_keyboard
     assert rect.bottom <= available.bottom + 1, "the panel must not sit on the task bar"
     state = rig.state(lambda s: True)
     assert state["active"], "starting the app took the keyboard away from the window in front"
+    # Not elevated (the rig's choice): nothing about raised rights. (A billing variable in this
+    # machine's environment may have its own notice.)
+    assert T.ELEVATED_NOTICE not in [text for _level, text in rig.panel._notice.messages()]
     rig.user_view("at rest")
+
+
+def test_a_start_with_raised_rights_is_warned_in_the_panel(make_app, target):
+    """wi-10: started 「管理者として実行」, the panel says so and how to start Hayate normally."""
+    rig = make_app(elevated=True)
+    rig.wait(lambda: ("warn", T.ELEVATED_NOTICE) in rig.panel._notice.messages(), what="the warning about raised rights")
+    rig.settle(0.3)
+    assert rig.panel.isVisible() and rig.panel._notice.isVisible()
+    rig.within_limits()
+    assert rig.state(lambda s: True)["active"], "the warning took the keyboard away from the window in front"
+    rig.user_view("started with raised rights")
 
 
 # ---- a request, from the user's hand to the result ------------------------------------------
@@ -338,7 +357,7 @@ def test_the_panel_is_not_in_the_pictures_claude_gets(make_app, target):
 
     image = rig.images[-1]
     seen = image.getpixel(tuple(rig.executor.last_observation.viewport.to_image(*point)))
-    excluded = rig.shell.ui_bridge.capture_excluded
+    excluded = capture_exclusion(rig)
     note(f"panel in Claude's picture: capture exclusion {'on' if excluded else 'off'}; at the Stop button Claude sees {seen} (the button is {red})")
     assert not colour_close(seen, red, 60), "the Stop button is in the picture Claude got"
     if not excluded:
@@ -351,6 +370,18 @@ def test_the_panel_is_not_in_the_pictures_claude_gets(make_app, target):
         rig.settle(0.3)
         behind = rig.on_desktop(rig.backend.capture, Rect(point[0] - 1, point[1] - 1, 3, 3)).convert("RGB").getpixel((1, 1))
         assert colour_close(seen, behind, 40), (seen, behind)
+
+
+def capture_exclusion(rig: AppRig) -> bool:
+    """Is the panel kept out of Claude's pictures? Where Windows can do that, it must be (TQ-03).
+
+    Otherwise a regression would only send these checks down their other branch, which
+    passes too: the panel painted out of the pictures, a click under it refused.
+    """
+    excluded = rig.shell.ui_bridge.capture_excluded
+    if sys.platform == "win32" and native.windows_build() >= native.MIN_BUILD_CAPTURE_EXCLUSION:
+        assert excluded is True, f"Windows {native.windows_build()} can keep the panel out of screenshots, but it is not kept out"
+    return excluded
 
 
 # ---- getting out of the way -------------------------------------------------------------------
@@ -372,7 +403,7 @@ def test_a_click_underneath_the_panel(make_app, target):
 
     count = rig.submit(script)
     rig.at_gate("clicked")
-    if rig.shell.ui_bridge.capture_excluded:
+    if capture_exclusion(rig):
         assert not rig.panel_rect().contains(*aim), ("the panel was still on the spot", rig.outs)
         assert rig.state(lambda s: s["saved"] == saved + 1, what="the 保存 button to be pressed")
     else:
@@ -452,3 +483,23 @@ def test_the_hot_key_brings_the_panel_with_the_keyboard_in_the_request_field(mak
     rig.wait(lambda: rig.panel.isActiveWindow() and QApplication.focusWidget() is rig.panel._edit, timeout=6,
              what="the hot key to bring the panel with the keyboard in the request field")
     rig.within_limits()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="global hot keys exist on Windows only")
+def test_a_tap_hides_the_panel_in_front_and_a_long_press_without_voice_input_brings_it(make_app, target):
+    """wi-11 on a real keyboard. Voice input is off in these checks: holding the key only shows the panel."""
+    rig = make_app()
+    if rig.shell.hotkeys.registered(SUMMON) is None:
+        pytest.skip("the hot key is taken on this machine")
+
+    def pause(seconds):
+        QTest.qWait(int(seconds * 1000))
+
+    user_keys(0x11, 0x12, 0x20, pause=pause)
+    rig.wait(lambda: rig.panel.in_front, timeout=6, what="a tap to bring the panel forward")
+    user_keys(0x11, 0x12, 0x20, pause=pause)  # tapped again while the panel is in front
+    rig.wait(lambda: not rig.panel.isVisible(), timeout=6, what="a tap to hide the panel in front")
+    user_keys(0x11, 0x12, 0x20, pause=pause, hold=0.8)  # twice as long as a long press
+    rig.wait(lambda: rig.panel.in_front, timeout=6, what="a long press to bring the panel")
+    rig.settle(0.5)
+    assert rig.panel.isVisible() and QApplication.focusWidget() is rig.panel._edit

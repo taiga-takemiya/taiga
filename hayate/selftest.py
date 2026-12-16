@@ -212,11 +212,11 @@ def _check_cli(ctx: _Context) -> list[Check]:
     cli = find_cli()
     if cli is None:
         # On an Arm Python on Windows the SDK brings no Claude Code: installing again would not help.
-        hint = S.CLI_NOT_FOR_THIS_PC if no_cli_for_this_cpu() else T.HINT_CLI
-        return [
-            Check(T.CHECK_CLI, "fail", T.DETAIL_CLI_MISSING, hint),
-            Check(T.CHECK_LOGIN, "skip", T.DETAIL_NEEDS_CLI),
-        ]
+        if no_cli_for_this_cpu():
+            missing = Check(T.CHECK_CLI, "fail", T.DETAIL_CLI_NOT_FOR_THIS_PC, S.CLI_NOT_FOR_THIS_PC)
+        else:
+            missing = Check(T.CHECK_CLI, "fail", T.DETAIL_CLI_MISSING, T.HINT_CLI)
+        return [missing, Check(T.CHECK_LOGIN, "skip", T.DETAIL_NEEDS_CLI)]
     version = _cli_version(cli)
     found = Check(T.CHECK_CLI, "ok", version or T.DETAIL_CLI_FOUND)
 
@@ -265,6 +265,26 @@ def _check_backend(ctx: _Context) -> Check:
     except Exception as e:
         return Check(T.CHECK_BACKEND, "fail", T.DETAIL_ERROR.format(error=_brief(e)), T.HINT_BACKEND)
     return Check(T.CHECK_BACKEND, "ok", T.DETAIL_BACKEND.format(name=ctx.backend.name))
+
+
+def _check_elevation(ctx: _Context) -> Check:
+    """Started with raised rights (「管理者として実行」)? Then what Hayate opens gets them too, without a prompt.
+
+    The backend knows (it read its token when it was made; ``is_elevated`` may be asked from
+    any thread and never raises); without one, Windows is asked directly.
+    """
+    if sys.platform != "win32":
+        return Check(T.CHECK_ELEVATION, "skip", T.DETAIL_WINDOWS_ONLY)
+    hook = getattr(ctx.backend, "is_elevated", None)
+    if callable(hook):
+        elevated = bool(hook())
+    else:
+        from .ui import native
+
+        elevated = native.is_elevated()
+    if elevated:
+        return Check(T.CHECK_ELEVATION, "warn", T.DETAIL_ELEVATED, T.HINT_ELEVATED_APP if ctx.in_app else T.HINT_ELEVATED)
+    return Check(T.CHECK_ELEVATION, "ok", T.DETAIL_NOT_ELEVATED)
 
 
 def _check_monitors(ctx: _Context) -> Check:
@@ -379,6 +399,8 @@ def _check_hotkeys(ctx: _Context) -> Check:
     worst: Status = "ok"
     for field_name in HOTKEY_FIELDS:
         text = getattr(ctx.settings, field_name)
+        if field_name == "hotkey_talk" and not text.strip():
+            continue  # no extra talk key (the default): holding the summon key talks
         try:
             hotkey = parse_hotkey(text)
         except HotkeyError:
@@ -576,6 +598,7 @@ _CHECKS: tuple[tuple[str, Callable[[_Context], "Check | list[Check]"]], ...] = (
     (T.CHECK_CLI, _check_cli),
     (T.CHECK_BILLING_ENV, _check_billing_env),
     (T.CHECK_BACKEND, _check_backend),
+    (T.CHECK_ELEVATION, _check_elevation),
     (T.CHECK_MONITORS, _check_monitors),
     (T.CHECK_CAPTURE, _check_capture),
     (T.CHECK_WINDOWS, _check_windows),

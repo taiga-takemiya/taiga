@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import logging
 import os
 import subprocess
@@ -18,6 +19,7 @@ from PySide6.QtCore import QObject, QRect, Qt, Signal
 from PySide6.QtWidgets import QDialog, QSystemTrayIcon, QWidget
 
 from hayate import logsetup
+from hayate.app import HayateApp
 from hayate.config import SettingsStore
 from hayate.desktop.base import Rect
 from hayate.desktop.keys import NAMED_KEYS
@@ -25,9 +27,12 @@ from hayate.events import Phase, PhaseChanged, SessionReady, TaskStarted
 from hayate.ui import autostart, native
 from hayate.ui import settings_dialog as sd
 from hayate.ui import shell_strings as T
+from hayate.ui import strings as S
 from hayate.ui.hotkeys import HotkeyError, HotkeyManager, _MessageFilter, parse_hotkey, vk_for
-from hayate.ui.settings_dialog import SettingsDialog
+from hayate.ui.settings_dialog import SettingsDialog, SettingsHost
 from hayate.ui.tray import Tray
+from hayate.voice.controller import VoiceInput
+from support.standins import assert_satisfies, assert_stands_in_for, call_shape
 
 on_windows = sys.platform == "win32"
 windows_only = [pytest.mark.windows, pytest.mark.skipif(not on_windows, reason="needs a real Windows desktop")]
@@ -53,6 +58,7 @@ def test_native_is_harmless_off_windows():
     assert native.register_hotkey(1, native.MOD_CONTROL, 0x41) is False
     assert native.unregister_hotkey(1) is None
     assert native.allow_set_foreground() is None
+    assert native.is_elevated() is False
 
 
 class FakeApi:
@@ -145,6 +151,27 @@ def test_exclude_from_capture_sets_the_display_affinity(api, monkeypatch):
     monkeypatch.setattr(native, "windows_build", lambda: 18363)  # Windows 10 1909: would show a black box
     assert native.exclude_from_capture(0x1234) is False
     assert api.calls == []
+
+
+def test_is_elevated_asks_windows_and_never_raises(api):
+    """wi-10: the fallback when no desktop backend can tell whether Hayate runs 「管理者として実行」."""
+    assert native.is_elevated() is False  # shell32 without IsUserAnAdmin: not known, so not elevated
+    api.shell32.IsUserAnAdmin = lambda: 1
+    assert native.is_elevated() is True
+    assert api.shell32.IsUserAnAdmin.argtypes == [] and api.shell32.IsUserAnAdmin.restype is wintypes.BOOL
+    api.shell32.IsUserAnAdmin = lambda: 0
+    assert native.is_elevated() is False
+
+    def broken():
+        raise OSError("access denied")
+
+    api.shell32.IsUserAnAdmin = broken
+    assert native.is_elevated() is False
+
+
+@real_windows
+def test_is_elevated_answers_on_windows():
+    assert native.is_elevated() in (True, False)
 
 
 def test_round_corners_asks_for_rounded_corners(api):
@@ -571,37 +598,280 @@ def test_autostart_command_must_fit_the_registry_limit(tmp_path):
 
 
 @pytest.mark.skipif(on_windows, reason="checks the behaviour off Windows")
-def test_autostart_is_a_no_op_off_windows():
+def test_autostart_is_a_no_op_off_windows(monkeypatch):
+    monkeypatch.setattr(autostart, "_registry", lambda: pytest.fail("off Windows nothing reads the registry"))
+    assert autostart.supported() is False
     assert autostart.is_enabled() is False
     autostart.set_enabled(True)
     assert autostart.is_enabled() is False
     autostart.set_enabled(False)
+    assert autostart.switched_off_in_windows() is False
+    assert autostart.refresh() is False
+
+
+OFF = bytes([0x03]) + bytes(11)  # what Windows writes when Hayate is switched off in スタートアップ アプリ
+ON = bytes([0x02]) + bytes(11)
+
+
+class FakeKey:
+    def __init__(self, path: str):
+        self.path = path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeWinreg:
+    """Stands in for ``winreg`` (Windows only): HKEY_CURRENT_USER, and the calls autostart makes."""
+
+    HKEY_CURRENT_USER = 0x80000001
+    KEY_SET_VALUE = 0x0002
+    REG_SZ = 1
+    REG_BINARY = 3
+
+    def __init__(self):
+        self.values: dict[tuple[str, str], tuple[object, int]] = {}
+        self.writes: list[tuple] = []
+        self.refuse_reads = False
+        self.refuse_writes = False
+
+    # ---- what the tests set up and look at
+    def put(self, path: str, value, kind: int | None = None) -> None:
+        if kind is None:
+            kind = self.REG_SZ if isinstance(value, str) else self.REG_BINARY
+        self.values[(path, autostart.VALUE_NAME)] = (value, kind)
+
+    def get(self, path: str):
+        entry = self.values.get((path, autostart.VALUE_NAME))
+        return None if entry is None else entry[0]
+
+    # ---- winreg
+    def OpenKey(self, root, path, reserved=0, access=0x20019):
+        assert root == self.HKEY_CURRENT_USER
+        if self.refuse_reads:
+            raise PermissionError(13, "Access is denied")
+        if not any(key == path for key, _ in self.values):
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return FakeKey(path)
+
+    def CreateKeyEx(self, root, path, reserved=0, access=0x20019):
+        assert root == self.HKEY_CURRENT_USER and access & self.KEY_SET_VALUE
+        if self.refuse_writes:
+            raise PermissionError(13, "Access is denied")
+        return FakeKey(path)
+
+    def QueryValueEx(self, key, name):
+        try:
+            return self.values[(key.path, name)]
+        except KeyError:
+            raise FileNotFoundError(2, "The system cannot find the file specified") from None
+
+    def SetValueEx(self, key, name, reserved, kind, value):
+        self.values[(key.path, name)] = (value, kind)
+        self.writes.append(("set", key.path, value))
+
+    def DeleteValue(self, key, name):
+        if self.values.pop((key.path, name), None) is None:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        self.writes.append(("delete", key.path))
+
+
+@pytest.fixture
+def here(tmp_path, monkeypatch):
+    """This copy of Hayate: an installed folder with its launcher (the interpreter is said to be there)."""
+    scripts = tmp_path / "Hayate" / ".venv" / "Scripts"
+    scripts.mkdir(parents=True)
+    for name in ("python.exe", "pythonw.exe", "hayatew.exe"):
+        (scripts / name).write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
+    return scripts
+
+
+@pytest.fixture
+def registry(here, monkeypatch):
+    fake = FakeWinreg()
+    monkeypatch.setattr(autostart, "_registry", lambda: fake)
+    monkeypatch.setattr(autostart, "supported", lambda: True)
+    return fake
+
+
+def other_copy(tmp_path, *, exists: bool) -> Path:
+    """The launcher of a copy in another folder (the browser's ZIP extracted again: 「taiga-main (1)」)."""
+    launcher = tmp_path / "taiga-main (1)" / ".venv" / "Scripts" / "hayatew.exe"
+    if exists:
+        launcher.parent.mkdir(parents=True)
+        launcher.write_bytes(b"")
+    return launcher
+
+
+@pytest.mark.parametrize(
+    ("command", "program"),
+    [
+        (r'"C:\Users\ユーザー 名\Hayate\.venv\Scripts\hayatew.exe" --hidden', r"C:\Users\ユーザー 名\Hayate\.venv\Scripts\hayatew.exe"),
+        (r"C:\Hayate\.venv\Scripts\hayatew.exe --hidden", r"C:\Hayate\.venv\Scripts\hayatew.exe"),
+        (r'  "C:\Hayate\pythonw.exe" -m hayate --hidden  ', r"C:\Hayate\pythonw.exe"),
+        (r'"C:\Hayate\hayatew.exe', r"C:\Hayate\hayatew.exe"),  # no closing quote: the rest
+        (r"C:\Hayate\hayatew.exe", r"C:\Hayate\hayatew.exe"),
+        ("", ""),
+    ],
+)
+def test_the_program_of_a_start_command_is_read_as_the_installer_reads_it(command, program):
+    assert autostart.command_program(command) == program
+
+
+def test_autostart_is_on_only_when_it_starts_this_copy(registry, here, tmp_path):
+    assert autostart.is_enabled() is False  # no entry
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    assert autostart.command_line() == f'"{here / "hayatew.exe"}" --hidden'
+    assert autostart.is_enabled() is True
+    registry.put(autostart.RUN_KEY, f'"{here / "pythonw.exe"}" -m hayate --hidden')  # written before the launcher existed
+    assert autostart.is_enabled() is True
+    registry.put(autostart.RUN_KEY, f'"{other_copy(tmp_path, exists=True)}" --hidden')
+    assert autostart.is_enabled() is False  # Windows starts the other copy
+    registry.put(autostart.RUN_KEY, f'"{tmp_path / "deleted" / "hayatew.exe"}" --hidden')
+    assert autostart.is_enabled() is False  # nothing would start
+    registry.put(autostart.RUN_KEY, "   ")
+    assert autostart.is_enabled() is False
+    registry.put(autostart.RUN_KEY, b"\x00\x01")  # not a command at all
+    assert autostart.is_enabled() is False
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    (here / "hayatew.exe").unlink()  # this folder's launcher was deleted
+    assert autostart.is_enabled() is False
+    if on_windows:  # Windows compares paths without case, either slash
+        (here / "hayatew.exe").write_bytes(b"")
+        registry.put(autostart.RUN_KEY, f'"{str(here / "hayatew.exe").upper().replace(chr(92), "/")}" --hidden')
+        assert autostart.is_enabled() is True
+    registry.refuse_reads = True
+    assert autostart.is_enabled() is False  # never raises
+
+
+@pytest.mark.parametrize(
+    ("switch", "on"),
+    [
+        (None, True),  # never switched: on
+        (ON, True),
+        (bytes([0x06]) + bytes(11), True),
+        (OFF, False),
+        (bytes([0x07]) + bytes(11), False),
+        (b"", True),
+        ("03", True),  # not what Windows writes: not a switch
+    ],
+)
+def test_windows_own_startup_switch_is_honoured(registry, switch, on):
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    if switch is not None:
+        registry.put(autostart.APPROVED_KEY, switch)
+    assert autostart.is_enabled() is on
+    assert autostart.switched_off_in_windows() is (not on)
+    registry.values.pop((autostart.RUN_KEY, autostart.VALUE_NAME))
+    assert autostart.switched_off_in_windows() is False  # nothing listed, nothing switched off
+    registry.refuse_reads = True
+    assert autostart.switched_off_in_windows() is False
+
+
+def test_ticking_autostart_also_switches_it_back_on_in_windows(registry):
+    registry.put(autostart.APPROVED_KEY, OFF)
+    autostart.set_enabled(True)
+    assert registry.get(autostart.RUN_KEY) == autostart.command_line()
+    assert registry.get(autostart.APPROVED_KEY) is None  # a missing switch is on
+    assert autostart.is_enabled() is True
+
+    registry.put(autostart.APPROVED_KEY, OFF)
+    autostart.set_enabled(False)
+    assert registry.get(autostart.RUN_KEY) is None and not autostart.is_enabled()
+    assert registry.get(autostart.APPROVED_KEY) == OFF  # turning off leaves Windows' switch alone
+    autostart.set_enabled(False)  # removing what is not there is fine
+
+    registry.put(autostart.APPROVED_KEY, ON)
+    registry.writes.clear()
+    autostart.set_enabled(True)
+    assert registry.writes == [("set", autostart.RUN_KEY, autostart.command_line())]  # the switch was on: untouched
+
+
+def test_autostart_that_cannot_be_written_raises_for_the_settings_to_show(registry):
+    registry.refuse_writes = True
+    with pytest.raises(OSError):
+        autostart.set_enabled(True)
+    with pytest.raises(OSError):
+        autostart.set_enabled(False)
+
+
+def test_a_start_takes_over_an_entry_of_a_moved_or_deleted_copy(registry, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="hayate.autostart")
+    for program in (tmp_path / "deleted" / "hayatew.exe", other_copy(tmp_path, exists=True)):
+        registry.put(autostart.RUN_KEY, f'"{program}" --hidden')
+        registry.put(autostart.APPROVED_KEY, OFF)
+        assert autostart.refresh() is True
+        assert registry.get(autostart.RUN_KEY) == autostart.command_line()
+        assert registry.get(autostart.APPROVED_KEY) == OFF  # the user's choice in Windows stays
+    assert "now starts this copy" in caplog.text
+
+    registry.writes.clear()
+    assert autostart.refresh() is False  # already this copy
+    registry.values.clear()
+    assert autostart.refresh() is False  # autostart is off: it stays off
+    assert registry.writes == []
+
+
+def test_taking_over_the_entry_never_stops_a_start(registry, tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="hayate.autostart")
+    stale = f'"{tmp_path / "deleted" / "hayatew.exe"}" --hidden'
+    registry.put(autostart.RUN_KEY, stale)
+    registry.refuse_writes = True
+    assert autostart.refresh() is False
+    assert registry.get(autostart.RUN_KEY) == stale
+    assert "could not be pointed at this copy (PermissionError)" in caplog.text
+    registry.refuse_writes = False
+
+    def too_long(executable=None):
+        raise ValueError("the start command is longer than 260 characters")
+
+    monkeypatch.setattr(autostart, "command_line", too_long)
+    assert autostart.refresh() is False and registry.get(autostart.RUN_KEY) == stale
+    registry.refuse_reads = True
+    assert autostart.refresh() is False
 
 
 @real_windows
 def test_autostart_round_trip_in_the_registry():
     import winreg
 
-    def stored():
+    def stored(path):
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, autostart.RUN_KEY) as key:
-                return winreg.QueryValueEx(key, autostart.VALUE_NAME)[0]
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                return winreg.QueryValueEx(key, autostart.VALUE_NAME)
         except OSError:
             return None
 
-    before = stored()
+    def restore(path, entry):
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+            if entry is None:
+                try:
+                    winreg.DeleteValue(key, autostart.VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+            else:
+                winreg.SetValueEx(key, autostart.VALUE_NAME, 0, entry[1], entry[0])
+
+    before, switch_before = stored(autostart.RUN_KEY), stored(autostart.APPROVED_KEY)
     try:
         autostart.set_enabled(True)
         assert autostart.is_enabled()
-        assert stored() == autostart.command_line()
-        assert "--hidden" in stored()
+        assert stored(autostart.RUN_KEY)[0] == autostart.command_line()
+        assert "--hidden" in stored(autostart.RUN_KEY)[0]
+        restore(autostart.APPROVED_KEY, (OFF, winreg.REG_BINARY))  # switched off in スタートアップ アプリ
+        assert autostart.switched_off_in_windows() and not autostart.is_enabled()
+        autostart.set_enabled(True)
+        assert autostart.is_enabled() and stored(autostart.APPROVED_KEY) is None
         autostart.set_enabled(False)
         assert not autostart.is_enabled()
         autostart.set_enabled(False)  # removing what is not there is fine
-    finally:
-        if before is not None:  # leave the machine as it was
-            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, autostart.RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, autostart.VALUE_NAME, 0, winreg.REG_SZ, before)
+    finally:  # leave the machine as it was
+        restore(autostart.RUN_KEY, before)
+        restore(autostart.APPROVED_KEY, switch_before)
 
 
 # ============================================================= settings window
@@ -680,6 +950,17 @@ class FakeHost:
 
     def open_log(self):
         self.calls.append("open_log")
+
+
+def test_the_settings_stand_ins_are_shaped_like_the_real_parts():
+    """TQ-01: the window is tested against what the app and the voice input really offer."""
+    assert_stands_in_for(FakeVoice, VoiceInput, base=QObject, helpers=["set_state"])
+    assert_satisfies(FakeHost, SettingsHost)
+    assert_stands_in_for(FakeHost, HayateApp)
+    assert_satisfies(HayateApp, SettingsHost)
+    # The optional ones the window looks up with getattr: the app has them, taking what the window passes.
+    assert call_shape(HayateApp.hotkey_registered) == [("field", inspect.Parameter.POSITIONAL_OR_KEYWORD, False)]
+    assert call_shape(HayateApp.voice_problem) == []
 
 
 @pytest.fixture
@@ -854,7 +1135,17 @@ def test_hot_keys_typed_full_width_are_understood(dialog, host, store):
     assert store.get().hotkey_talk == "ctrl+alt+t"
 
 
-def test_a_refused_hot_key_keeps_the_old_one(dialog, host, store):
+@pytest.fixture
+def talk_dialog(store, host, qtbot):
+    """The settings window of someone who has set an extra talk key."""
+    store.update(hotkey_talk="ctrl+alt+v")
+    window = SettingsDialog(store, host)
+    qtbot.addWidget(window)
+    return window
+
+
+def test_a_refused_hot_key_keeps_the_old_one(talk_dialog, host, store):
+    dialog = talk_dialog
     edit, note = dialog.hotkey_edits["hotkey_talk"], dialog.hotkey_notes["hotkey_talk"]
     host.hotkeys_usable = False  # Windows says: taken
     edit.setText("ctrl+alt+x")
@@ -866,8 +1157,9 @@ def test_a_refused_hot_key_keeps_the_old_one(dialog, host, store):
     assert store.get().hotkey_talk == "ctrl+alt+v"
 
 
-@pytest.mark.parametrize("typed, reason", [("v", T.HOTKEY_UNUSABLE_FORMAT), ("ctrl+v", T.HOTKEY_UNUSABLE_RESERVED), ("", T.HOTKEY_UNUSABLE_FORMAT)])
-def test_an_invalid_hot_key_never_reaches_the_host(dialog, host, typed, reason):
+@pytest.mark.parametrize("typed, reason", [("v", T.HOTKEY_UNUSABLE_FORMAT), ("ctrl+v", T.HOTKEY_UNUSABLE_RESERVED)])
+def test_an_invalid_hot_key_never_reaches_the_host(talk_dialog, host, typed, reason):
+    dialog = talk_dialog
     edit, note = dialog.hotkey_edits["hotkey_talk"], dialog.hotkey_notes["hotkey_talk"]
     edit.setText(typed)
     edit.returnPressed.emit()
@@ -876,13 +1168,72 @@ def test_an_invalid_hot_key_never_reaches_the_host(dialog, host, typed, reason):
     assert edit.text() == "Ctrl+Alt+V"
 
 
-def test_the_two_hot_keys_must_differ(dialog, host, store):
+def test_the_two_hot_keys_must_differ(talk_dialog, host, store):
+    dialog = talk_dialog
     edit, note = dialog.hotkey_edits["hotkey_talk"], dialog.hotkey_notes["hotkey_talk"]
     edit.setText(dialog.hotkey_edits["hotkey_summon"].text().lower())  # the summon key, typed differently
     edit.returnPressed.emit()
     assert host.hotkey_requests == []
     assert T.HOTKEY_UNUSABLE_SAME in note.text()
     assert edit.text() == "Ctrl+Alt+V" and store.get().hotkey_talk == "ctrl+alt+v"
+
+
+def test_the_controls_tab_explains_the_long_press_and_the_optional_talk_key(dialog):
+    """wi-11: holding the summon key talks; the extra talk key is empty ("なし") by default."""
+    summon, talk = dialog.hotkey_edits["hotkey_summon"], dialog.hotkey_edits["hotkey_talk"]
+    assert summon.text() == "Ctrl+Alt+Space"
+    assert dialog.hotkey_notes["hotkey_summon"].text() == T.HOTKEY_SUMMON_NOTE and "長押し" in T.HOTKEY_SUMMON_NOTE
+    assert talk.text() == "" and talk.placeholderText() == T.HOTKEY_NONE == "なし"
+    assert dialog.hotkey_notes["hotkey_talk"].text() == T.HOTKEY_TALK_NOTE
+    assert "任意" in T.HOTKEY_TALK and "長押し" in T.HOTKEY_TALK_NOTE
+    assert not dialog.hotkey_clear.isEnabled()  # nothing to remove
+    assert "Alt+V" not in T.HOTKEY_TALK_NOTE + T.HOTKEY_SUMMON_NOTE
+
+
+def test_apply_next_to_the_empty_talk_field_waits_for_a_key(dialog, host, qtbot):
+    edit, note = dialog.hotkey_edits["hotkey_talk"], dialog.hotkey_notes["hotkey_talk"]
+    dialog.show()
+    dialog.tabs.setCurrentIndex(3)
+    dialog._apply_hotkey("hotkey_talk")  # 変更 with nothing in the field
+    assert host.hotkey_requests == [] and note.property("tone") != "warn"  # no "この組み合わせは使えません"
+    qtbot.waitUntil(edit.hasFocus, timeout=2000)
+    assert edit.capturing and edit.placeholderText() == S.HOTKEY_CAPTURE  # "キーを押してください"
+    dialog.tabs.setFocus()  # left without a key: still none
+    qtbot.waitUntil(lambda: not edit.hasFocus(), timeout=2000)
+    assert edit.text() == "" and edit.placeholderText() == T.HOTKEY_NONE
+    assert note.text() == T.HOTKEY_TALK_NOTE
+    dialog.hide()
+
+
+def test_setting_an_extra_talk_key_offers_to_remove_it(dialog, host, store):
+    edit = dialog.hotkey_edits["hotkey_talk"]
+    edit.setText("ctrl+alt+t")
+    edit.returnPressed.emit()
+    assert store.get().hotkey_talk == "ctrl+alt+t" and dialog.hotkey_clear.isEnabled()
+
+
+def test_the_extra_talk_key_can_be_removed(talk_dialog, host, store):
+    dialog = talk_dialog
+    edit, note = dialog.hotkey_edits["hotkey_talk"], dialog.hotkey_notes["hotkey_talk"]
+    assert edit.text() == "Ctrl+Alt+V" and dialog.hotkey_clear.isEnabled()
+    host.hotkeys_usable = False  # (the host refuses: nothing changes)
+    dialog.hotkey_clear.click()
+    assert edit.text() == "Ctrl+Alt+V" and dialog.hotkey_clear.isEnabled()
+    host.hotkeys_usable = True
+    dialog.hotkey_clear.click()
+    assert host.hotkey_requests[-1] == ("hotkey_talk", "")
+    assert store.get().hotkey_talk == ""
+    assert edit.text() == "" and edit.placeholderText() == T.HOTKEY_NONE
+    assert note.text() == T.HOTKEY_CLEARED and note.property("tone") == "ok"
+    assert not dialog.hotkey_clear.isEnabled()
+
+
+def test_a_host_without_hotkey_registered_never_counts_an_empty_talk_key(dialog, host):
+    host.voice = FakeVoice()
+    assert dialog._hotkey_registered("hotkey_summon") is True
+    assert dialog._hotkey_registered("hotkey_talk") is False  # none set, although voice input is on
+    dialog._capture_started("hotkey_talk")
+    assert dialog.hotkey_notes["hotkey_talk"].text() == S.HOTKEY_CAPTURE_NOTE  # not "いまのキー（）は使用中"
 
 
 def test_hot_keys_are_explained_where_they_cannot_work(store, host, qtbot):
@@ -907,6 +1258,34 @@ def test_autostart_failure_is_shown_and_undone(dialog, monkeypatch):
     assert "access denied" in dialog.autostart_note.text()
 
 
+def test_the_autostart_box_shows_what_windows_will_do_at_sign_in(store, host, qtbot, registry, tmp_path):
+    """wi-01/wi-09: ticked only when Windows will start this copy; Windows' own switch is told and undone."""
+    def window() -> SettingsDialog:
+        made = SettingsDialog(store, host)
+        qtbot.addWidget(made)
+        return made
+
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    first = window()
+    assert first.autostart.isEnabled() and first.autostart.isChecked()
+    assert not shown(first.autostart_note)
+
+    registry.put(autostart.RUN_KEY, f'"{other_copy(tmp_path, exists=True)}" --hidden')
+    assert not window().autostart.isChecked()  # Windows starts another copy
+
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    registry.put(autostart.APPROVED_KEY, OFF)  # switched off in Windows' スタートアップ アプリ
+    dialog = window()
+    assert not dialog.autostart.isChecked()
+    assert shown(dialog.autostart_note) and dialog.autostart_note.text() == T.AUTOSTART_OFF_IN_WINDOWS
+    assert "チェックを入れると" in T.AUTOSTART_OFF_IN_WINDOWS  # what to do
+    dialog.autostart.click()  # ticked: on again, in Windows too
+    assert dialog.autostart.isChecked() and not shown(dialog.autostart_note)
+    assert registry.get(autostart.APPROVED_KEY) is None and autostart.is_enabled()
+    dialog.autostart.click()
+    assert registry.get(autostart.RUN_KEY) is None and not dialog.autostart.isChecked()
+
+
 def test_voice_tab_without_the_optional_packages(store, host, qtbot, monkeypatch):
     monkeypatch.setattr(sd, "missing_voice_packages", lambda: ["sounddevice", "sherpa_onnx"])
     window = SettingsDialog(store, host)
@@ -924,6 +1303,7 @@ def test_texts_never_ask_the_user_to_type_a_command():
     for name in (
         "VOICE_MISSING", "VOICE_CANNOT_LOAD_PACKAGE", "VOICE_UNAVAILABLE_NOTICE", "HINT_CLI", "HINT_VOICE_PACKAGES",
         "HINT_VOICE_PACKAGES_BROKEN", "HINT_VOICE_IMPORT_HUNG", "HINT_HOTKEYS_APP", "DETAIL_INPUT_SKIPPED_APP",
+        "ELEVATED_NOTICE", "HINT_ELEVATED_APP", "HINT_ELEVATED",
     ):
         text = getattr(T, name)
         for word in ("uv ", "コマンド", "ターミナル", "--", "PowerShell"):

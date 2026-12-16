@@ -67,6 +67,11 @@ HOTKEY_FAILED = (
     "ショートカットキー（{keys}）を登録できませんでした。ほかのアプリが使っている可能性があります。"
     "設定の「操作」で変更できます。"
 )
+#: Started with raised rights: everything Hayate opens runs with them too (and without a UAC prompt).
+ELEVATED_NOTICE = (
+    "ハヤテが管理者として実行されています。このままでは、ハヤテが開くアプリも管理者の権限で動きます。"
+    "ハヤテを終了して、デスクトップの「Hayate」をダブルクリックして起動し直してください（「管理者として実行」は使わないでください）。"
+)
 SETTINGS_WHILE_BUSY = "操作中は設定を開けません。停止してからもう一度お試しください。"
 LOG_OPEN_FAILED = "ログを開けませんでした: {path}"
 VOICE_UNAVAILABLE_NOTICE = "音声入力の部品を読み込めないため、音声入力を使えません。くわしくは設定の「音声」をご覧ください。"
@@ -126,11 +131,14 @@ BLOCKED_WINDOWS_NOTE = "タイトルの一部を1行に1つ書きます。該当
 
 # controls
 HOTKEY_SUMMON = "呼び出しキー"
-HOTKEY_TALK = "音声入力キー"
-HOTKEY_TALK_NOTE = "押している間だけ聞き取ります。"
-HOTKEY_EXAMPLE = "例: Ctrl+Alt+Space"
+HOTKEY_SUMMON_NOTE = "押すとパネルを表示・非表示にします。長押しすると、押している間だけ音声で入力できます。"
+HOTKEY_TALK = "音声入力専用キー（任意）"
+HOTKEY_TALK_NOTE = "設定すると、押している間だけ聞き取ります。ふだんは呼び出しキーの長押しで足ります。"
+HOTKEY_NONE = "なし"  # the extra talk key's field while none is set
 HOTKEY_APPLY = "変更"
+HOTKEY_CLEAR = "なしにする"
 HOTKEY_OK = "変更しました"
+HOTKEY_CLEARED = "なしにしました。呼び出しキーの長押しで音声入力できます。"
 HOTKEY_UNUSABLE_FORMAT = "この組み合わせは使えません（Ctrl か Alt と、文字・数字・F キーなどを組み合わせてください）"
 HOTKEY_UNUSABLE_TAKEN = "この組み合わせは使えません（ほかのアプリが使用中です）"
 HOTKEY_UNUSABLE_RESERVED = "この組み合わせは使えません（Windows や多くのアプリで使われています）"
@@ -138,6 +146,7 @@ HOTKEY_UNUSABLE_SAME = "この組み合わせは使えません（ハヤテの�
 HOTKEY_WINDOWS_ONLY = "ショートカットキーは Windows でのみ使えます。"
 AUTOSTART = "Windows の起動時にハヤテを起動する"
 AUTOSTART_WINDOWS_ONLY = "Windows でのみ使えます。"
+AUTOSTART_OFF_IN_WINDOWS = "Windows の「スタートアップ アプリ」でオフになっています。チェックを入れると、オンに戻ります。"
 AUTOSTART_FAILED = "自動起動を設定できませんでした: {message}"
 STOP_HINT = "操作を止めるには、Esc キーを押すか、マウスを動かします。"
 
@@ -208,6 +217,7 @@ CHECK_CLI = "Claude Code"
 CHECK_LOGIN = "サインイン"
 CHECK_BILLING_ENV = "課金に関わる環境変数"
 CHECK_BACKEND = "画面操作の準備"
+CHECK_ELEVATION = "実行の権限"
 CHECK_MONITORS = "モニター"
 CHECK_CAPTURE = "画面の取得"
 CHECK_WINDOWS = "ウィンドウ一覧"
@@ -226,6 +236,7 @@ DETAIL_OS_OTHER = "{system}（開発用。製品版は Windows で動作しま�
 DETAIL_PYTHON = "{version}"
 DETAIL_CLI_FOUND = "見つかりました"
 DETAIL_CLI_MISSING = "見つかりません"
+DETAIL_CLI_NOT_FOR_THIS_PC = "この PC で動くものは、ハヤテに含まれていません"
 DETAIL_LOGIN_PLAN = "プランのサインイン（{method}）"
 DETAIL_LOGIN_PLAN_NAMED = "プランのサインイン（{method}・{plan}）"
 DETAIL_LOGIN_EXPIRES = "{base}、有効期限まであと{days}日"
@@ -235,6 +246,8 @@ DETAIL_LOGIN_UNKNOWN = "確認できませんでした（{error}）"
 DETAIL_ENV_NONE = "なし"
 DETAIL_ENV_FOUND = "設定されています: {names}（「プラン内のみ」がオンなら起動時に無効化されます）"
 DETAIL_BACKEND = "{name}"
+DETAIL_ELEVATED = "管理者として実行されています（ハヤテが開くアプリも管理者の権限で動きます）"
+DETAIL_NOT_ELEVATED = "通常の権限"
 DETAIL_MONITORS = "{count}台: {items}"
 DETAIL_MONITOR_ITEM = "{width}×{height}（{scale}%）"
 DETAIL_CAPTURE = "{width}×{height}"
@@ -286,6 +299,14 @@ HINT_NOT_PLAN = "設定の「アカウント」で「サインインし直す」
 HINT_LOGIN_EXPIRING = "設定の「アカウント」で「サインインし直す」を押すと更新できます。"
 HINT_BILLING_ENV = "プランの利用枠だけで使う場合は、これらの環境変数を Windows の設定から削除してください。"
 HINT_BACKEND = "PCを再起動してからもう一度お試しください。解決しない場合はログを確認してください。"
+HINT_ELEVATED_APP = (
+    "ハヤテを終了して、デスクトップの「Hayate」をダブルクリックして起動し直してください（「管理者として実行」は使わないでください）。"
+    "それでも管理者として実行される場合は、Windows のユーザーアカウント制御（UAC）がオフになっていないか確認してください。"
+)
+HINT_ELEVATED = (  # outside the app: the window it was started from may itself run as administrator
+    "管理者として開いたウィンドウから起動すると、管理者として実行されます。ハヤテは、デスクトップの「Hayate」を"
+    "ダブルクリックして起動してください。Windows のユーザーアカウント制御（UAC）がオフだと、いつも管理者として実行されます。"
+)
 HINT_CAPTURE_BLACK = "画面がロックされていないか、リモート接続が切れていないかを確認してください。"
 HINT_FOREGROUND = "アプリのウィンドウを1つ開いた状態で、もう一度お試しください。"
 HINT_ACCESSIBILITY = "読み取りが遅いアプリでは、ボタン名の確認を省略して動作します。そのままでも使えます。"

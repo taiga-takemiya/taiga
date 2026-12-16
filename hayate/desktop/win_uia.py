@@ -226,7 +226,9 @@ class UiaClient:
         is where that one is if it belongs to a Chromium-based program."""
         return self._query(pid, lambda: self._automation.GetFocusedElement(), chromium_window, at_point=False)
 
-    def access_key_controls(self, window: int, pid: int, *, menu: bool = False) -> list[ElementInfo]:
+    def access_key_controls(
+        self, window: int, pid: int, *, menu: bool = False, dpi_context: int | None = None
+    ) -> list[ElementInfo] | None:
         """The enabled buttons, split buttons, check boxes and menu items in ``window``, each with
         its access key (UIA AccessKey, "Alt+N" or "N"), name, role and box.
 
@@ -235,9 +237,11 @@ class UiaClient:
         the menus of WinUI, Chromium and Office programs are no "#32768" windows, and neither
         is the menu bar of a classic program after Alt. The menu is looked for above the focus
         through menu entries and groups, a few levels up (``_menu_of_focus``); where the focus
-        lies in a menu entry but that menu is not reached, the answer is [] rather than the
+        lies in a menu entry but that menu is not reached, the answer is None rather than the
         window's controls, which would pass for the menu's. ``pid`` owns ``window``; a process
-        that answers UI Automation slowly (see the class) is not asked.
+        that answers UI Automation slowly (see the class) is not asked. ``dpi_context``: the
+        caller's DPI awareness (``win32.thread_dpi_context``), which the helper thread below
+        borrows so that the boxes come in the caller's pixels.
 
         One FindAll with a cache request finds the controls and fetches their properties in a
         single call to the program, AccessKey included. A browser can have thousands of
@@ -246,17 +250,20 @@ class UiaClient:
         when the next one is asked for is not joined by a second one.
 
         All of them or none: a list that misses a control would pass for the whole one, and a
-        letter whose control is missing would seem to press nothing. So [] ("not known", as
-        without UI Automation) when the search takes longer than the budget, fails, cannot read
-        one of the controls, or finds more than ``ACCESS_KEY_LIMIT``; the first and the last
-        are logged.
+        letter whose control is missing would seem to press nothing. A list is therefore always
+        complete, [] when the search ran to its end and found no such control. None means "not
+        known" (the caller asks before a key that may choose one): the process is skipped, an
+        earlier search still runs, the search takes longer than the budget, fails (the window
+        has gone, a control cannot be read), finds more than ``ACCESS_KEY_LIMIT``, or the menu
+        that has the focus is not reached. The process id and the reason are logged, never a
+        control's name.
         """
         automation = self._automation
         if automation is None or self._skip_until.get(pid, 0.0) > time.monotonic():
-            return []
+            return None
         if self._key_search is not None and self._key_search.is_alive():
-            log.info("Access keys: the previous search in process %d is still running; reporting none", pid)
-            return []
+            log.info("Access keys: the previous search in process %d is still running; not known", pid)
+            return None
         whole: list[list[ElementInfo]] = []  # the controls, put there in one piece once all are read
         walker = self._walker
 
@@ -264,13 +271,12 @@ class UiaClient:
             ole32 = win32.ole32()
             initialised = ole32.CoInitializeEx(None, win32.COINIT_MULTITHREADED) >= 0  # this worker's apartment
             try:
-                controls = _find_access_key_controls(automation, walker, window, menu)
-                if controls is None:
-                    log.info("Access keys: process %d has more than %d such controls; reporting none", pid, ACCESS_KEY_LIMIT)
-                else:
+                with win32.borrowed_dpi_awareness(dpi_context):  # a new thread has the process's awareness
+                    controls = _find_access_key_controls(automation, walker, window, menu, pid)
+                if controls is not None:
                     whole.append(controls)
             except Exception:  # COM errors, timeouts, windows that closed: all mean "no answer"
-                log.debug("The search for access keys failed", exc_info=True)
+                log.debug("The search for access keys failed; not known", exc_info=True)
             finally:
                 if initialised:
                     ole32.CoUninitialize()
@@ -279,9 +285,9 @@ class UiaClient:
         thread.start()
         thread.join(ACCESS_KEY_BUDGET_S)
         if thread.is_alive():
-            log.info("Access keys: the search in process %d took longer than %.2f s; reporting none", pid, ACCESS_KEY_BUDGET_S)
-            return []
-        return whole[0] if whole else []
+            log.info("Access keys: the search in process %d took longer than %.2f s; not known", pid, ACCESS_KEY_BUDGET_S)
+            return None
+        return whole[0] if whole else None
 
     def close(self) -> None:
         """Let go of the COM objects. COM itself stays initialised: the thread may still use it."""
@@ -413,11 +419,12 @@ def _read(element: Any) -> ElementInfo:
     )
 
 
-def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: bool) -> list[ElementInfo] | None:
+def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: bool, pid: int) -> list[ElementInfo] | None:
     """The search of ``UiaClient.access_key_controls``, on its helper thread: every control it
-    finds, None for more than ``ACCESS_KEY_LIMIT`` of them, and an exception when one of them
-    cannot be read; never a part of them. The COM objects are let go of when this returns, on
-    the thread that used them.
+    finds ([] for none), None when what the keys can press is not known (the menu that has the
+    focus is not reached, the window has gone, more than ``ACCESS_KEY_LIMIT`` controls), and an
+    exception when one of them cannot be read; never a part of them. The COM objects are let
+    go of when this returns, on the thread that used them.
     """
     root = None
     if not menu:
@@ -426,12 +433,13 @@ def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: b
         except Exception:  # no focus to be found: the window it is
             log.debug("The focus could not be looked at for an open menu", exc_info=True)
         if root is _UNKNOWN_MENU:  # the window's controls would pass for the menu's
-            log.debug("Access keys: the focus lies in a menu that was not found; reporting none")
-            return []
+            log.debug("Access keys: the focus lies in a menu that was not found; not known")
+            return None
     if root is None:
         root = automation.ElementFromHandle(window)
-    if not root:
-        return []
+    if not root:  # the window closed meanwhile: whatever gets the keys now was not searched
+        log.debug("Access keys: the window of process %d is gone; not known", pid)
+        return None
     request = automation.CreateCacheRequest()
     for property_id in (
         _UIA_CONTROL_TYPE_PROPERTY, _UIA_NAME_PROPERTY, _UIA_ACCESS_KEY_PROPERTY,
@@ -446,10 +454,11 @@ def _find_access_key_controls(automation: Any, walker: Any, window: int, menu: b
     # A VARIANT_BOOL: the integer 1 would match no element at all.
     condition = automation.CreateAndCondition(kind, automation.CreatePropertyCondition(_UIA_IS_ENABLED_PROPERTY, True))
     elements = root.FindAllBuildCache(_TREE_SCOPE_DESCENDANTS, condition, request)
-    if not elements:  # no match may come back as no array at all
+    if not elements:  # no match may come back as no array at all: a complete search that found none
         return []
     count = int(elements.Length)
     if count > ACCESS_KEY_LIMIT:  # reading them all would take longer than the caller waits
+        log.info("Access keys: process %d has more than %d such controls; not known", pid, ACCESS_KEY_LIMIT)
         return None
     return [_read_cached(elements.GetElement(index)) for index in range(count)]
 
