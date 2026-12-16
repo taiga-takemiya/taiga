@@ -193,7 +193,7 @@ def settle() -> None:
 
 def idle(panel: Panel) -> None:
     panel.handle_event(PhaseChanged(Phase.IDLE))
-    panel.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.0", "Claude Max"))
+    panel.handle_event(SessionReady("example-sonnet-model", True, "2.1.0", "Claude Max"))
 
 
 def start(panel: Panel, task: int = 1, text: str = "メモ帳を開いて") -> None:
@@ -1816,9 +1816,9 @@ def test_new_panel_starts_in_the_starting_phase(make):
 @pytest.mark.parametrize(
     "model, plan, text",
     [
-        ("claude-sonnet-5-5", "Claude Max", "プラン内で動作中（Claude Max）・Sonnet"),
-        ("claude-opus-5", "Claude Pro", "プラン内で動作中（Claude Pro）・Opus"),
-        ("claude-haiku-5", "", "プラン内で動作中・Haiku"),  # no bracket without a plan name
+        ("example-sonnet-model", "Claude Max", "プラン内で動作中（Claude Max）・Sonnet"),
+        ("example-opus-model", "Claude Pro", "プラン内で動作中（Claude Pro）・Opus"),
+        ("example-haiku-model", "", "プラン内で動作中・Haiku"),  # no bracket without a plan name
         ("sonnet", "Max", "プラン内で動作中（Max）・Sonnet"),
     ],
 )
@@ -1836,7 +1836,7 @@ def test_status_line_names_plan_and_model(make, model, plan, text):
 def test_status_line_warns_when_the_sign_in_is_not_a_plan(make):
     panel, _actions, _store = make()
     panel.handle_event(PhaseChanged(Phase.IDLE))
-    panel.handle_event(SessionReady("claude-sonnet-5-5", False, "2.1.0", ""))
+    panel.handle_event(SessionReady("example-sonnet-model", False, "2.1.0", ""))
     line = panel._status_line
     assert line.plan.text() == "プラン以外の認証で動作中"
     assert line.plan.tone == "warn"
@@ -1844,7 +1844,7 @@ def test_status_line_warns_when_the_sign_in_is_not_a_plan(make):
     tip = line.plan.toolTip()
     assert "API" in tip and "料金" in tip and "設定" in tip and "プラン内のみ" in tip
     # Signing in to the plan afterwards clears the warning.
-    panel.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.0", "Claude Max"))
+    panel.handle_event(SessionReady("example-sonnet-model", True, "2.1.0", "Claude Max"))
     assert line.plan.tone == "muted" and line._plan_icon.isHidden() and line.plan.toolTip() == ""
 
 
@@ -1906,7 +1906,7 @@ def test_status_line_says_one_honest_state_while_extra_usage_is_paid_for(make):
     assert line.plan.text() == "追加利用（課金）で動作中・Sonnet" and line.plan.tone == "danger"
     assert "プラン内" not in line.plan.text() + line.usage.text()  # never both "in the plan" and "paid"
     assert not line._plan_icon.isHidden() and line.plan.toolTip() == S.OVERAGE_TIP
-    panel.handle_event(SessionReady("claude-opus-5-5", True, "2.1.0", "Claude Max"))  # a new session meanwhile
+    panel.handle_event(SessionReady("example-opus-model", True, "2.1.0", "Claude Max"))  # a new session meanwhile
     assert line.plan.text() == "追加利用（課金）で動作中・Opus"
     panel.handle_event(UsageChanged("allowed", "five_hour", 0.2))  # back inside the plan
     assert line.plan.text() == "プラン内で動作中（Claude Max）・Opus" and line.plan.tone == "muted"
@@ -3106,7 +3106,7 @@ def test_position_round_trip_through_the_settings_in_physical_pixels(make, scree
     assert reloaded.get().panel_anchor == "tl" and reloaded.get().panel_pos == store.get().panel_pos
     again, _actions2, _store2 = make(store=reloaded)
     again.handle_event(PhaseChanged(Phase.IDLE))
-    again.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.0", "Claude Max"))
+    again.handle_event(SessionReady("example-sonnet-model", True, "2.1.0", "Claude Max"))
     assert again.geometry() == geometry
 
 
@@ -4528,10 +4528,10 @@ def test_a_host_that_knows_which_hot_keys_it_holds_is_asked(settings_window):
 def test_the_settings_name_the_model_like_the_panel(settings_window):
     build, _host, _store = settings_window
     window = build()
-    window.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
+    window.handle_event(SessionReady("example-sonnet-model", True, "2.1.350", "Claude Max"))
     window.handle_event(PhaseChanged(Phase.IDLE))
     assert window.account_details.text() == "モデル: Sonnet・Claude Code 2.1.350"
-    window.handle_event(SessionReady("claude-opus-5-5", True, "", "Claude Max"))
+    window.handle_event(SessionReady("example-opus-model", True, "", "Claude Max"))
     assert window.account_details.text() == "モデル: Opus"
 
 

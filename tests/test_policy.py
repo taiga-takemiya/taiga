@@ -2660,3 +2660,44 @@ def test_a_menu_of_vs_code_opened_where_the_focus_could_not_be_told_may_paste_in
     assert p.check_click(button("貼り付け"), CODE, clipboard=CLIP).allowed
     assert p.check_click(entry, CODE_X11, clipboard=CLIP, paste_into=(CODE_X11, None)).allowed
     assert p.check_key(key("enter"), CODE_X11, entry, clipboard=CLIP).allowed
+
+
+# ---- safety final round, repair ----
+def test_the_card_never_answers_for_a_whole_mail_sent_from_a_field_other_than_its_body():
+    """R3-MAIL-CARD: from the subject or the recipients the send key sends the whole mail, which no card line shows; the
+    body's text is what is sent, and the card that showed it may answer, as in a chat."""
+    p = Policy()
+    window = win("無題 - メッセージ (HTML)", "OUTLOOK.EXE")
+    for name in ("件名", "宛先", "CC", "Subject"):
+        for combo in ("ctrl+enter", "alt+s"):
+            v = p.check_key(key(combo), window, ElementInfo(name=name, role="Edit", value="見積の件"), controls=[])
+            assert v.detail == S.CONFIRM_SEND_MAIL_DETAIL.format(window=window.title) and not v.batch_may_cover, (name, combo)
+    body = p.check_key(key("ctrl+enter"), window, ElementInfo(name="本文", role="Edit", value="よろしくお願いします"))
+    assert body.title == S.CONFIRM_SEND_MESSAGE and "よろしくお願いします" in body.detail and body.batch_may_cover
+    assert p.check_key(key("enter"), SLACK, ElementInfo(name="メッセージ", role="Edit", value="了解")).batch_may_cover
+
+
+def test_a_search_phrase_written_right_after_a_channel_still_names_a_search_box():
+    """R3-MINOR-D-OVERASK: 「#general内を検索」 and 「@taroで検索」 are search boxes, as with a space before the phrase (D
+    took the phrase for part of the channel's name and asked); a channel whose own name holds such words stays a
+    channel."""
+    p = Policy()
+    for name in ("#general内を検索", "#generalを絞り込み", "@taroで検索", "#generalで探す", "#general内で検索…",
+                 "#generalをフィルター"):
+        box = ElementInfo(name=name, role="Edit", value="議事録")
+        assert p.check_key(key("enter"), SLACK, box).allowed, name
+        assert p.check_type("議事録\n", SLACK, box).allowed, name
+    for name in ("Message #社内検索", "#社内を検索 へのメッセージ", "#検索で探す件 へのメッセージ", "Message #search-team"):
+        box = ElementInfo(name=name, role="Edit", value="本番に反映します")
+        assert p.check_key(key("enter"), SLACK, box).title == S.CONFIRM_SEND_MESSAGE, name
+
+
+def test_what_was_typed_before_the_key_where_the_box_cannot_be_read_is_on_the_question_line_breaks_and_all():
+    """3D-MULTILINE: ``typed`` with pasted line breaks: a chat sends every line at the Enter, VS Code's terminal runs
+    them; the question shows all of it."""
+    p = Policy()
+    v = p.check_key(key("enter"), SLACK, None, typed="本番 DB を削除します\nよろしく")
+    assert v.title == S.CONFIRM_SEND_MESSAGE and "本番 DB を削除します\nよろしく" in v.detail and not v.batch_may_cover
+    v = p.check_key(key("enter"), CODE, None, typed="del /q C:\\work\\*\necho ok")
+    assert v.title == S.CONFIRM_TERMINAL_ENTER and v.detail.split("\n")[1:3] == ["del /q C:\\work\\*⏎", "echo ok⏎"]
+    assert p.check_key(key("enter"), CODE, None).detail.split("\n")[1] == "⏎"

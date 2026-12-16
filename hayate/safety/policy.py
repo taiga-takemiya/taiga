@@ -324,8 +324,9 @@ _SEARCH_BOX_WORDS = ("検索", "探す", "フィルタ", "絞り込み", "絞込
 _SEARCH_BOX_NAME = re.compile(r"(?<![a-z])(?:search|find|filter|address|url|jump to)(?![a-z])")
 #: A channel or a person named in the name of a message box ("Message #search-team", 「#検索改善 へのメッセージ」):
 #: a word of that name says nothing about the box, so the search words are looked for outside it (on the folded
-#: name; a channel's name has no white space).
-_MENTION = re.compile(r"[#@][^\s#@]+")
+#: name; a channel's name has no white space). A search phrase that ends the name right after it is no part of
+#: it (「#general内を検索」, 「@taroで検索」: R3-MINOR-D-OVERASK); 「#社内を検索 へのメッセージ」 stays a channel.
+_MENTION = re.compile(r"[#@][^\s#@]+?(?=(?:内)?[をで](?:検索|絞り込み|絞込|フィルター?|探す)[\s.…]*$|[\s#@]|$)")
 #: The sign-in fields of a chat service's page (by their whole name, folded, without white space): Enter
 #: there signs in, it sends no message.
 _ACCOUNT_FIELDS = frozenset({
@@ -1104,9 +1105,10 @@ def access_keys_matter(
     then passes ``backend.access_key_controls()``, a search that can take a while): an access key
     press (``is_access_key_press``) that may press one, that is a letter or digit while a menu is open
     (``_in_menu``: it chooses an entry), Alt and a letter or digit outside a terminal (there it goes to
-    the shell, or opens a terminal's menu bar: ``opens_menu``), and a letter or digit alone where a
-    dialog's buttons take it (``_buttons_take_letters``). In VS Code's quick input opened from its
-    terminal (``in_terminal_palette``) only Alt and a letter: a letter alone filters its list.
+    the shell, or opens a terminal's menu bar: ``opens_menu``) and in a dialog box of a terminal program
+    (Tera Term's: its buttons take it), and a letter or digit alone where a dialog's buttons take it
+    (``_buttons_take_letters``). In VS Code's quick input opened from its terminal
+    (``in_terminal_palette``) only Alt and a letter: a letter alone filters its list.
     ``paste_into``: as for ``check_key``."""
     if not is_access_key_press(combo, element):
         return False
@@ -1116,7 +1118,7 @@ def access_keys_matter(
     if _in_menu(element, paste_into):
         return True
     if alt:
-        return not (is_terminal(window) or _is_integrated_terminal(window, element))
+        return _is_file_dialog(window) or not (is_terminal(window) or _is_integrated_terminal(window, element))
     return _buttons_take_letters(window, element)
 
 
@@ -1400,7 +1402,7 @@ class Policy:
     def check_key(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None = None, *,
         clipboard: str | None = None, controls: Sequence[ElementInfo] | None = (),
-        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None, typed: str = "",
     ) -> Verdict:
         """A key press in ``window`` (the window that gets the keys), with ``element`` the
         control that has the focus there (None if unknown), ``clipboard`` its text if known
@@ -1436,8 +1438,14 @@ class Policy:
         integrated terminal runs the highlighted entry, which may paste into the terminal
         (``in_terminal_palette``, ``_palette_enter_verdict``); text keys there filter its list. In VS
         Code where the focus cannot be told it may be that terminal: Enter and the paste keys get the
-        question of input there (``_code_focus_unknown``)."""
-        return self._check_key(combo, window, element, clipboard=clipboard, controls=controls, paste_into=paste_into)
+        question of input there (``_code_focus_unknown``).
+
+        ``typed``: what was put into ``element`` right before the key, where the control cannot be read
+        (the executor passes the text of a ``type`` action for the Enter of its final line break, pasted
+        line breaks included): the question shows it with the key, as what is sent or run."""
+        return self._check_key(
+            combo, window, element, clipboard=clipboard, controls=controls, paste_into=paste_into, typed=typed
+        )
 
     def _check_key(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, *, clipboard: str | None,
@@ -1972,7 +1980,9 @@ class Policy:
         its recipients) the whole mail is sent: the question says so instead of showing the field.
         ``element`` None: the control with the keys could not be told (``_focus_unknown``); the
         batch card cannot show what such a box holds, so it never answers the question
-        (``batch_may_cover``; the executor's ``_card_shows_message`` refuses it as well)."""
+        (``batch_may_cover``; the executor's ``_card_shows_message`` refuses it as well). Nor does it
+        answer for the whole mail sent from a field other than its body: the card shows only that
+        field (R3-MAIL-CARD)."""
         name = _window_name(window)
         if kind == "mail" and not _is_mail_body(element):
             detail = S.CONFIRM_SEND_MAIL_DETAIL.format(window=name)
@@ -1986,7 +1996,8 @@ class Policy:
                 detail = S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=name, text=_preview(known + typed))
                 if value is None:  # something was typed (else the question above), the box could not be read
                     detail += "\n" + S.SEND_MESSAGE_MORE_NOTE
-        return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, detail, batch_may_cover=element is not None)
+        coverable = element is not None and (kind != "mail" or _is_mail_body(element))
+        return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, detail, batch_may_cover=coverable)
 
     def _access_key_verdict(
         self, combo: KeyCombo, window: WindowInfo | None, controls: Sequence[ElementInfo], *,

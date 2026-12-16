@@ -1460,7 +1460,7 @@ def real_panel_app(world: World) -> HayateApp:
     """The app with the real panel, signed in with a plan and ready."""
     world.parts_panel = app_module._make_panel
     shell = world.started(first_run_done=True, voice_enabled=False)
-    shell.bridge(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
+    shell.bridge(SessionReady("example-sonnet-model", True, "2.1.350", "Claude Max"))
     shell.bridge(PhaseChanged(Phase.IDLE))
     return shell
 
@@ -1529,7 +1529,7 @@ def test_the_real_panel_shows_a_plan_limit_and_paid_extra_usage(world):
 
 def test_settings_open_from_the_panel_and_the_tray(world):
     shell = world.started()
-    shell.bridge(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
+    shell.bridge(SessionReady("example-sonnet-model", True, "2.1.350", "Claude Max"))
     shell.bridge(PhaseChanged(Phase.IDLE))
     assert shell.settings_dialog is None  # not built until asked for
 

@@ -234,6 +234,8 @@ SEND_KEY_PRESSES_NOTE = "このキーで、選択中の「{name}」が押され�
 # ---- round 2B (executor) ----
 # Shown under a step in the panel when it did not run; the model gets its own English text.
 STEP_DECLINED = "「やめる」が選ばれたため、実行しませんでした"
+# The same, when part of the step had already gone out (the text is in the box, its sending Enter was declined).
+STEP_DECLINED_PARTLY = "「やめる」が選ばれたため、ここから先は実行しませんでした"
 STEP_OTHER_WINDOW = "前面のウィンドウが変わっていたため、入力しませんでした"
 STEP_CHANGED_WHILE_ASKED = "確認している間に画面が変わったため、実行しませんでした"
 STEP_INPUT_TARGET_CHANGED = "入力先が変わったため、ここから先は入力しませんでした"
@@ -306,3 +308,6 @@ STEP_BUTTON_NOT_HELD = "マウスのボタンが押されていないため、�
 STEP_KEYS_ON_PANEL = "入力先がハヤテのパネルだったため、入力しませんでした"
 STEP_NO_SUCH_WINDOW = "該当するウィンドウが見つかりませんでした"
 STEP_NOT_TO_FRONT = "ウィンドウを前面に出せませんでした"
+# Text typed where its letters may press a button by its access key, while what they press could not be read:
+# one question (about its first such letter) stands for the whole text.
+TYPE_KEYS_UNKNOWN_NOTE = "この操作では「{text}」を入力します。ほかの文字でも、ボタンが押されることがあります。"

@@ -37,7 +37,7 @@ class PhaseChanged:
 
 @dataclass(frozen=True)
 class SessionReady:
-    model: str  # resolved model id, e.g. "claude-sonnet-5-5"
+    model: str  # resolved model id, as Claude Code reports it
     plan_login: bool  # True when the Claude subscription login is what authenticates
     cli_version: str = ""
     plan: str = ""  # plan name as Claude Code reports it, e.g. "Claude Max"

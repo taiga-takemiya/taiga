@@ -527,6 +527,247 @@ def test_a_hold_lowered_by_a_clock_set_back_keeps_its_reset_for_a_restart_with_t
     assert len(rig.hub.sent_texts) == 1
 
 
+DAY, HOUR = 86400.0, 3600.0
+
+
+def clocks(monkeypatch, wall=0.0, awake=0.0, _real=(time.time, session_module._awake)):
+    """The PC's clock reads real time + ``wall``; the awake clock has run ``awake`` more."""
+    monkeypatch.setattr(session_module.time, "time", lambda: _real[0]() + wall)
+    monkeypatch.setattr(session_module, "_awake", lambda: _real[1]() + awake)
+
+
+def weekly(reset):
+    """Credits pay because the plan's weekly window is used up (it resets at ``reset``)."""
+    return rate("rejected", rate_limit_type="seven_day", overage_status="allowed", resets_at=reset, raw={"isUsingOverage": True})
+
+
+def billed(rig, report, count=1):
+    @rig.script
+    async def paid(client):
+        yield report
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(count).outcome == "limit"
+    rig.idle()
+
+
+def refused(rig, count=1):
+    """The next request is refused for the hold, and nothing reaches Claude Code."""
+    before = len(rig.hub.sent_texts)
+    rig.controller.submit("二つ目")
+    return rig.finished(count).outcome == "limit" and len(rig.hub.sent_texts) == before
+
+
+@pytest.mark.parametrize("back_days", [10, 398])
+def test_a_clock_set_back_while_running_holds_over_a_restart_with_the_clock_still_back(make_rig, monkeypatch, back_days):
+    # Further back than a year, the end as the hold began is not believable at the next start:
+    # the end it had while running still is.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    billed(rig, weekly(int(time.time()) + 3 * DAY))
+    clocks(monkeypatch, wall=-back_days * DAY)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=HOUR - back_days * DAY, awake=HOUR)  # an hour later, the clock still set back
+    again = make_rig().start()
+    hold = again.controller._holds[""]
+    assert abs(hold.until - (time.time() - HOUR + session_module.CREDITS_HOLD_LONGEST)) < 60  # as it held while running
+    assert refused(again)
+
+
+@pytest.mark.parametrize("ahead_days", [30, 500])
+def test_a_clock_thrown_ahead_and_put_right_while_running_holds_at_least_until_the_reset_over_a_restart(make_rig, monkeypatch, ahead_days):
+    # A bad time source throws the clock ahead and time sync puts it right minutes later: a
+    # restart holds as long as the hold had while running (the longest believed), never less
+    # than until the reset Claude Code gave.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * DAY
+    billed(rig, weekly(reset))
+    clocks(monkeypatch, wall=ahead_days * DAY)
+    time.sleep(0.3)
+    clocks(monkeypatch)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=HOUR, awake=HOUR)
+    again = make_rig().start()
+    hold = again.controller._holds[""]
+    assert reset <= hold.until <= time.time() + session_module.CREDITS_HOLD_LONGEST
+    assert refused(again)
+
+
+def test_a_clock_moved_ahead_while_running_holds_until_the_reset_over_a_restart_with_it_still_ahead(make_rig, monkeypatch):
+    # The reset Claude Code gave is still to come by the moved clock, but sooner than the real
+    # reset: a restart holds as long as the hold had while running.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * DAY
+    billed(rig, weekly(reset))
+    clocks(monkeypatch, wall=DAY)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=DAY + HOUR, awake=HOUR)
+    again = make_rig().start()
+    clocks(monkeypatch, wall=DAY + 3 * DAY - 12 * HOUR, awake=3 * DAY - 12 * HOUR)  # 12 hours before the real reset
+    time.sleep(0.3)
+    assert refused(again)
+
+
+def test_a_guess_made_on_a_slow_clock_set_right_while_running_holds_over_a_restart(make_rig, monkeypatch):
+    # No reset given: five hours on a clock three hours slow. Time sync puts the clock right
+    # while Hayate runs, and the hold follows it; a restart must not go back to the end
+    # reckoned on the slow clock.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    clocks(monkeypatch, wall=-3 * HOUR)
+    rig = make_rig().start()
+    billed(rig, credits_report())
+    clocks(monkeypatch)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=0.2 * HOUR, awake=0.2 * HOUR)
+    again = make_rig().start()
+    clocks(monkeypatch, wall=2.5 * HOUR, awake=2.5 * HOUR)
+    time.sleep(0.3)
+    assert refused(again)
+
+
+def test_a_clock_moved_ahead_while_running_and_partly_back_while_closed_still_holds(make_rig, monkeypatch):
+    # Ten days ahead while running, six of them taken back while closed: the reset looks past,
+    # and the end held while running is more than eight days away; it holds for the longest.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    billed(rig, weekly(int(time.time()) + 3 * DAY))
+    clocks(monkeypatch, wall=10 * DAY)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=4 * DAY + HOUR, awake=HOUR)
+    again = make_rig().start()
+    hold = again.controller._holds[""]
+    assert abs(hold.until - (time.time() + session_module.CREDITS_HOLD_LONGEST)) < 60
+    clocks(monkeypatch, wall=4 * DAY + 3 * DAY - 12 * HOUR, awake=3 * DAY - 12 * HOUR)
+    time.sleep(0.3)
+    assert refused(again)
+
+
+def test_a_clock_set_ahead_while_running_holds_over_a_restart_with_the_clock_still_ahead(make_rig, monkeypatch):
+    # By the PC's clock the reset is now past, but the hold had not ended while Hayate ran:
+    # a restart with the clock still ahead holds as it did then.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    billed(rig, weekly(int(time.time()) + 3 * DAY))
+    clocks(monkeypatch, wall=10 * DAY)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=10 * DAY + HOUR, awake=HOUR)
+    again = make_rig().start()
+    hold = again.controller._holds[""]
+    assert abs(hold.until - (time.time() + 3 * DAY - HOUR)) < 60  # the real reset, as the moved clock reads it
+    assert refused(again)
+
+
+def test_a_clock_far_ahead_at_the_report_and_put_right_while_running_holds_over_a_restart(make_rig, monkeypatch):
+    # By the PC's clock the reset looked long past (a guess was made); set right while
+    # running, the end Hayate held to then still holds after a restart.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    clocks(monkeypatch, wall=450 * DAY)
+    rig = make_rig().start()
+    billed(rig, credits_report(int(time.time()) - 450 * DAY + 3 * HOUR))
+    clocks(monkeypatch)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=HOUR, awake=HOUR)
+    again = make_rig().start()
+    assert sorted(again.controller._holds) == [""]
+    assert refused(again)
+
+
+def test_a_hold_restored_with_the_clock_set_back_keeps_its_reset_when_written_again(make_rig, monkeypatch, tmp_path):
+    # Started with the clock still set back, the file is written again (the clock moved a little
+    # more): a later start with the clock set right still holds until the reset.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * DAY
+    billed(rig, weekly(reset))
+    clocks(monkeypatch, wall=-10 * DAY)
+    time.sleep(0.3)
+    rig.close()
+    clocks(monkeypatch, wall=0.1 * DAY - 10 * DAY, awake=0.1 * DAY)
+    second = make_rig().start()
+    clocks(monkeypatch, wall=0.1 * DAY - 10 * DAY - 120, awake=0.1 * DAY)
+    time.sleep(0.3)
+    second.close()
+    kept = json.loads((tmp_path / "work" / session_module.CREDITS_HOLD_FILE).read_text(encoding="utf-8"))
+    assert [entry["until"] for entry in kept] == [reset]
+    clocks(monkeypatch, wall=0.2 * DAY, awake=0.2 * DAY)
+    third = make_rig().start()
+    hold = third.controller._holds[""]
+    assert hold.reset_known and hold.until == reset
+    assert refused(third)
+
+
+@pytest.mark.parametrize("offset_days", [-9, 4])
+def test_a_weekly_limit_reported_with_the_clock_days_off_holds_for_a_week(make_rig, monkeypatch, offset_days):
+    # The weekly reset is not believed when the PC's clock is days off: the guess is a week,
+    # not five hours (after which the next request would be billed, days before the reset).
+    clocks(monkeypatch, wall=offset_days * DAY)
+    rig = make_rig().start()
+    billed(rig, weekly(int(time.time()) - offset_days * DAY + 3 * DAY))
+    hold = rig.controller._holds[""]
+    assert not hold.reset_known and hold.until >= time.time() + session_module.CREDITS_HOLD_MODEL_GUESS - 60
+    clocks(monkeypatch, wall=offset_days * DAY + 5 * HOUR + 120, awake=5 * HOUR + 120)
+    time.sleep(0.3)
+    assert refused(rig, count=2)
+
+
+@pytest.mark.parametrize("window", [None, "overage"])
+def test_a_reset_further_away_than_the_longest_holds_for_a_week_whatever_window_it_names(make_rig, monkeypatch, window):
+    # The clock is six days slow: a reset three days away reads as nine, and is not believed.
+    clocks(monkeypatch, wall=-6 * DAY)
+    rig = make_rig().start()
+    report = rate("rejected", rate_limit_type=window, overage_status="allowed", resets_at=int(time.time()) + 9 * DAY, raw={"isUsingOverage": True})
+    billed(rig, report)
+    hold = rig.controller._holds[""]
+    assert not hold.reset_known and hold.until >= time.time() + session_module.CREDITS_HOLD_MODEL_GUESS - 60
+    clocks(monkeypatch, wall=-6 * DAY + 5 * HOUR + 120, awake=5 * HOUR + 120)
+    time.sleep(0.3)
+    assert refused(rig, count=2)
+
+
+def test_a_guess_never_ends_a_hold_that_is_there_sooner(make_rig, monkeypatch):
+    # With the clock set back, the user lets credits pay for one request; its report (the same
+    # weekly reset, not believed now) must not shorten the hold once "plan only" is back on.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "")
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * DAY
+    billed(rig, weekly(reset))
+    clocks(monkeypatch, wall=-10 * DAY)
+    time.sleep(0.3)
+    before = rig.controller._holds[""].until
+    switch(rig, plan_only=False)
+    rig.wait(lambda: len(rig.hub.clients) == 2 and rig.hub.clients[1].connected, what="the session without plan only")
+    rig.idle()
+
+    @rig.script
+    async def paid(client):
+        yield weekly(reset)
+        yield assistant("済みました")
+
+    rig.controller.submit("二つ目")
+    rig.finished(2)
+    rig.idle()
+    hold = rig.controller._holds[""]
+    assert hold.until >= before and hold.kept_end == (reset, True)
+    switch(rig, plan_only=True)
+    rig.wait(lambda: len(rig.hub.clients) == 3 and rig.hub.clients[2].connected, what="the session with plan only")
+    rig.idle()
+    clocks(monkeypatch, wall=-10 * DAY + 5 * HOUR + 120, awake=5 * HOUR + 120)
+    time.sleep(0.3)
+    before_sent = len(rig.hub.sent_texts)
+    rig.controller.submit("三つ目")
+    assert rig.finished(3).outcome == "limit" and len(rig.hub.sent_texts) == before_sent
+
+
 def test_a_kept_hold_further_away_than_the_longest_holds_for_the_longest(make_rig, tmp_path):
     # Kept by a clock ahead of the PC's now (set back since Hayate closed, with no boot to tell).
     kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE

@@ -183,7 +183,7 @@ MODEL_NAMES = (("haiku", "Haiku"), ("sonnet", "Sonnet"), ("opus", "Opus"))
 
 
 def model_name(model_id: str) -> str:
-    """"claude-sonnet-5-5" -> "Sonnet"; unknown ids are shown as they are."""
+    """A model id -> the family name in it ("...-sonnet-..." -> "Sonnet"); unknown ids are shown as they are."""
     lowered = model_id.lower()
     for key, name in MODEL_NAMES:
         if key in lowered:

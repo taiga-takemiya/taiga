@@ -28,7 +28,7 @@ def test_sanitize_removes_everything_that_redirects_billing_or_models():
         "ANTHROPIC_FOUNDRY_AUTH_TOKEN": "x", "ANTHROPIC_AWS_API_KEY": "x", "ANTHROPIC_AWS_BASE_URL": "https://aws.example",
         "ANTHROPIC_GOOGLE_CLOUD_BASE_URL": "https://gcp.example", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL": "https://mantle.example",
         "CLAUDE_CODE_USE_GATEWAY": "1", "ANTHROPIC_UNIX_SOCKET": "/tmp/fwd.sock", "CLAUDE_CODE_CUSTOM_OAUTH_URL": "https://sso.example",
-        "ANTHROPIC_MODEL": "claude-fable-5-2", "ANTHROPIC_DEFAULT_SONNET_MODEL": "something-else",
+        "ANTHROPIC_MODEL": "example-model", "ANTHROPIC_DEFAULT_SONNET_MODEL": "something-else",
         "CLAUDE_CODE_OAUTH_TOKEN": "subscription-token", "PATH": "/usr/bin", "HOME": "/home/u",
         # Merged into every request: fast mode, which usage credits pay for, can be asked for here.
         "CLAUDE_CODE_EXTRA_BODY": '{"speed": "fast"}', "ANTHROPIC_BETAS": "fast-mode",

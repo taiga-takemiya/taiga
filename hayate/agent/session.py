@@ -387,16 +387,18 @@ class _Hold:
     reset_known: bool  # ``until`` is Claude Code's reset time, not a guess
     model: str = ""
     usage: dict[str, Any] = field(default_factory=dict)  # the UsageChanged the panel shows meanwhile
-    # (until, reset_known) as they were before a clock set back lowered ``until`` for this run
-    # (``_note_clock_jump``). The work folder keeps them: once the clock is set right while
-    # Hayate is closed, a restart needs the end Claude Code gave, not the lowered one.
+    # (until, reset_known) as the hold began: the reset Claude Code gave (a time that does not
+    # depend on the PC's clock), or the guess made then. ``until`` follows the PC's clock while
+    # Hayate runs (``_note_clock_jump``); the work folder keeps both, and a restart holds until
+    # the later of the two (``restored``): the clock may since have been set right, or not.
     kept_end: tuple[float, bool] | None = None
 
     def kept(self, boot: str = "") -> dict[str, Any]:
-        until, known = self.until, self.reset_known
-        if self.kept_end is not None and self.kept_end[0] > until:
-            until, known = self.kept_end  # restored with the clock still set back, it is limited again
-        entry = {"until": until, "reset_known": known, "model": self.model, "usage": self.usage}
+        until, known = self.kept_end if self.kept_end is not None else (self.until, self.reset_known)
+        usage = self.usage
+        if known and usage.get("status") == "rejected" and usage.get("resets_at") is None:
+            usage = {**usage, "resets_at": int(until)}  # dropped while the clock was moved; shown again once it is right
+        entry = {"until": until, "reset_known": known, "held_to": self.until, "model": self.model, "usage": usage}
         if boot:  # the end on _awake() means something only within the same boot (see restored)
             entry.update(boot=boot, deadline=self.deadline)
         return entry
@@ -413,16 +415,32 @@ class _Hold:
             return None
         until, model, usage = _number(entry.get("until")), entry.get("model"), entry.get("usage")
         known, moved = bool(entry.get("reset_known")), False
+        began = (until, known)  # the end as the hold began (see kept_end)
         deadline = _number(entry.get("deadline"))
         if until is not None and boot and entry.get("boot") == boot and deadline is not None and clock < deadline <= clock + CREDITS_HOLD_LONGEST:
             later = now + deadline - clock
             if later > until + 1.0 or until > now + CREDITS_HOLD_LONGEST:
                 until, known, moved = later, False, True  # no longer the reset time Claude Code gave
-        if until is not None and now + CREDITS_HOLD_LONGEST < until <= now + RESET_SHOWN_LONGEST:
+        held = _number(entry.get("held_to"))  # the end it had while running, by the PC's clock then
+        if until is None:
+            return None
+
+        def within(end: float | None) -> bool:
+            return end is not None and now < end <= now + CREDITS_HOLD_LONGEST
+
+        def believed(end: float | None) -> bool:
+            return end is not None and now < end <= now + RESET_SHOWN_LONGEST
+
+        if within(held) and (not within(until) or held > until + 1.0):
+            # The clock was moved while Hayate ran (ahead, or put right after a guess made on a
+            # wrong clock) and may still be: the later of the two ends. Taken the earlier, the
+            # next request could be billed before the reset.
+            until, known, moved = held, False, True
+        elif not within(until) and (believed(until) or believed(held)):
             # Kept by a clock ahead of the PC's now (set back since, or kept while it ran ahead):
-            # it holds for the longest believed. Dropped, the next request would be billed.
+            # it holds for the longest believed.
             until, known, moved = now + CREDITS_HOLD_LONGEST, False, True
-        if until is None or not now < until <= now + CREDITS_HOLD_LONGEST or not isinstance(model, str) or not isinstance(usage, dict):
+        if not now < until <= now + CREDITS_HOLD_LONGEST or not isinstance(model, str) or not isinstance(usage, dict):
             return None
         if usage.get("status") not in ("allowed", "allowed_warning", "rejected"):
             return None
@@ -434,7 +452,7 @@ class _Hold:
         reset = _reset_time(usage.get("resets_at"), CREDITS_HOLD_LONGEST)
         if reset is not None and not (moved and usage["status"] == "rejected"):  # the hold's own reset moved; the plan's stays
             shown["resets_at"] = reset
-        return cls(until, clock + until - now, known, model, shown)
+        return cls(until, clock + until - now, known, model, shown, began)  # type: ignore[arg-type]  # began[0] is a number here
 
 
 class _GaveUp(Exception):
@@ -1760,8 +1778,11 @@ class AgentController:
         if not plan_open and reset is not None and now < reset < now + CREDITS_HOLD_LONGEST:
             until, known = reset, True
         else:
-            # A model's own limit can last up to a week.
-            until, known = now + (CREDITS_HOLD_MODEL_GUESS if scope or plan_open else CREDITS_HOLD_GUESS), False
+            # A model's own limit, and a weekly one, can last up to a week (a weekly reset is not
+            # believed when the PC's clock is days off). So can one whose reset lies further away
+            # than the longest, whatever window it names: the PC's clock is days behind.
+            weekly = str(info.rate_limit_type or "").startswith("seven_day") or (reset is not None and reset >= now + CREDITS_HOLD_LONGEST)
+            until, known = now + (CREDITS_HOLD_MODEL_GUESS if scope or plan_open or weekly else CREDITS_HOLD_GUESS), False
         if plan_open:
             # The panel goes on showing the plan's own figures: its limit is not reached.
             usage: dict[str, Any] = {
@@ -1775,7 +1796,12 @@ class AgentController:
                 limit = str(earlier.usage.get("limit_type") or "")
             # The plan's limit is reached (and nothing is spent on credits); a guess is no reset time.
             usage = {"status": "rejected", "limit_type": limit, "resets_at": int(until) if known else None}
-        hold = _Hold(until, clock + until - now, known, scope, usage)
+        hold = _Hold(until, clock + until - now, known, scope, usage, (until, known))
+        earlier = self._holds.get(scope)
+        if earlier is not None and not known:  # a guess never ends a hold that is there sooner
+            hold.until, hold.deadline = max(hold.until, earlier.until), max(hold.deadline, earlier.deadline)
+            if earlier.kept_end is not None and earlier.kept_end[0] > until:
+                hold.kept_end = earlier.kept_end
         self._holds[scope] = hold
         self._save_credits_holds()
         log.info("usage credits reported%s; holding off with \"plan only\" until %s", f" for {scope}" if scope else "", clock_text(until))
@@ -1850,8 +1876,7 @@ class AgentController:
         for hold in self._holds.values():
             later = min(now + hold.deadline - clock, longest_until)
             if later > hold.until + 1.0 or hold.until > longest_until:
-                if hold.until > longest_until and (hold.kept_end is None or hold.until > hold.kept_end[0]):
-                    hold.kept_end = (hold.until, hold.reset_known)  # lowered for this run only (see _Hold.kept)
+                # For this run only: the work folder keeps the end as the hold began (_Hold.kept).
                 hold.until, hold.reset_known = max(later, min(hold.until, longest_until)), False  # no longer the reset time Claude Code gave
                 if hold.usage.get("status") == "rejected":
                     hold.usage["resets_at"] = None

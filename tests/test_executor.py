@@ -12,7 +12,7 @@ from hayate import strings as S
 from hayate.agent.executor import NOT_EXECUTED, NOT_EXECUTED_LOOK, ActionExecutor, DesktopWorker, Timing
 from hayate.agent.observe import ScreenObserver
 from hayate.desktop.base import BackendError, ElementInfo, Rect
-from hayate.desktop.fake import FakeBackend
+from hayate.desktop.fake import FakeBackend, HotSpot
 from hayate.desktop.keys import parse_combo
 from hayate.events import EventLog, PointerFeedback, StepFinished, StepStarted
 from hayate.safety.guard import RunGuard
@@ -2797,7 +2797,7 @@ def test_a_refusal_after_part_of_the_text_went_in_says_how_much_did():
     fb, ex, log, asker, guard = make(Refusing("key_down", 1, BLOCKED))
     result = ex.run([{"action": "type", "text": "名前\t山田\n"}])
     assert fb.typed == ["名前", "\t", "山田"]
-    assert "→ FAILED partway (5 of its 6 characters had gone in): " + BLOCKED in result.lines[0], result.lines
+    assert "→ FAILED partway (at least 5 of its 6 characters had gone in): " + BLOCKED in result.lines[0], result.lines
     assert log.of(StepFinished)[-1].note == S.STEP_PARTLY_BECAUSE.format(
         why=S.STEP_FAILED_WHY["blocked"], partly=S.STEP_PARTLY_TYPED
     )
@@ -2824,7 +2824,7 @@ def test_a_double_click_a_key_repeat_and_a_scroll_refused_partway_say_how_far_th
     fb, ex, log, asker, guard = make(Refusing("key_down", 3, BLOCKED))
     result = ex.run([{"action": "key", "text": "down", "repeat": 5}])
     assert fb.events_of("key_down") == [("key_down", "down")] * 2 and fb.held_keys == []
-    assert result.lines[0].endswith("→ FAILED partway (the key had been pressed 2 of 5 times): " + BLOCKED), result.lines
+    assert result.lines[0].endswith("→ FAILED partway (the key had been pressed at least 2 of 5 times): " + BLOCKED), result.lines
     assert log.of(StepFinished)[-1].note == S.STEP_PARTLY_BECAUSE.format(
         why=S.STEP_FAILED_WHY["blocked"], partly=S.STEP_PARTLY_PRESSED.format(done=2)
     )
@@ -2833,7 +2833,7 @@ def test_a_double_click_a_key_repeat_and_a_scroll_refused_partway_say_how_far_th
     fb, ex, log, asker, guard = make(Refusing("scroll", 4, locked))
     result = ex.run([{"action": "scroll", "coordinate": [400, 300], "scroll_direction": "down", "scroll_amount": 5}])
     assert len(fb.events_of("scroll")) == 3
-    assert result.lines[0].endswith("→ FAILED partway (3 of its 5 scroll steps had been made): " + locked), result.lines
+    assert result.lines[0].endswith("→ FAILED partway (at least 3 of its 5 scroll steps had been made): " + locked), result.lines
     assert log.of(StepFinished)[-1].note == S.STEP_PARTLY_BECAUSE.format(
         why=S.STEP_FAILED_WHY["locked"], partly=S.STEP_PARTLY_SCROLLED.format(done=3)
     )
@@ -2879,3 +2879,230 @@ def test_steps_that_fail_or_are_refused_never_show_english_in_the_panel():
     fb, ex = make_with_panel(panel, exclusion=False)
     assert "own panel" in ex.run([{"action": "left_click", "coordinate": [700, 600]}]).lines[0]
     assert ex.emit.of(StepFinished)[-1].note == S.STEP_OWN_PANEL
+
+
+# ---- safety final round, repair: what the verification of the review confirmed (R3-*, 3D-MULTILINE) ----
+def palette_box(fb, name, role):
+    """The box of a command palette drawn in its window: a click on it gives it the focus, and the palette stays open."""
+    def focus_box(b):
+        b.focused = ElementInfo(name, role, value=b.palette or "")
+    return fb.add_button(Rect(300, 50, 400, 24), name, focus_box, role=role, color=(60, 60, 80))
+
+
+def test_a_click_on_the_box_of_the_vs_code_palette_keeps_its_paste_asked():
+    """R3-PAL-CLICK: after a click on the quick input's own box, its Paste row and an Enter that runs "Paste into Active
+    Terminal" paste the clipboard into the terminal: asked, with the clipboard (both ran unasked)."""
+    for then in ("row", "type"):
+        fb = VSCode(1000, 800)
+        box = palette_box(fb, VSCode.BOX.name, "ComboBox")
+        row = fb.add_button(Rect(300, 80, 400, 24), "Terminal: Paste into Active Terminal",
+                            lambda b: b.pasted.append(b.get_clipboard_text()), role="ListItem", color=(240, 240, 240))
+        fb, ex, log, asker, guard = make(fb, answer=False)
+        fb.user_copies(CLIP)
+        ex.run([{"action": "key", "text": "ctrl+shift+p"}])
+        ex.run([{"action": "left_click", "coordinate": at(ex, box.rect)}])
+        assert asker.calls == [] and ex._menu is not None, then
+        if then == "row":
+            ex.run([{"action": "left_click", "coordinate": at(ex, row.rect)}])
+        else:
+            ex.run([{"action": "type", "text": "paste into\n"}])
+        assert [c[0] for c in asker.calls] == [S.CONFIRM_COMMAND_BOX_PASTE], (then, asker.calls)
+        assert "rd /s /q C:\\data⏎" in asker.calls[0][1] and fb.pasted == [], then
+
+
+def test_a_click_on_the_editor_while_the_vs_code_palette_is_followed_lets_it_go():
+    """R3-PAL-CLICK without over-asking: a click on another text box (the editor) closes the palette; lines typed there
+    ask nothing."""
+    fb = VSCode(1000, 800)
+    editor = fb.add_button(Rect(100, 200, 700, 300), VSCode.EDITOR.name, lambda b: setattr(b, "focused", b.EDITOR),
+                           role="Edit", color=(250, 250, 250))
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.user_copies(CLIP)
+    ex.run([{"action": "key", "text": "ctrl+shift+p"}])
+    fb.palette = None  # the quick input closes once the editor takes the focus
+    ex.run([{"action": "left_click", "coordinate": at(ex, editor.rect)}])
+    assert ex._menu is None
+    ex.run([{"action": "type", "text": "x = 1\n"}])
+    assert asker.calls == [] and fb.editor == ["x = 1", "\n"]
+
+
+def test_a_click_on_the_box_of_the_windows_terminal_palette_keeps_what_its_paste_puts_in_on_the_question():
+    """R3-PAL-CLICK: 'paste' and Enter in the palette after a click on its box paste the clipboard into the shell: the
+    question shows the clipboard (it showed only 'paste⏎')."""
+    fb = Palette(1000, 800)
+    fb.add_window("Windows PowerShell", Rect(0, 0, 1000, 800), "WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS")
+    box = palette_box(fb, "コマンド名を入力してください", "Edit")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.user_copies(CLIP)
+    ex.run([{"action": "key", "text": "ctrl+shift+p"}])
+    ex.run([{"action": "left_click", "coordinate": at(ex, box.rect)}])
+    ex.run([{"action": "type", "text": "paste"}, {"action": "key", "text": "Return"}])
+    assert len(asker.calls) == 1 and "rd /s /q C:\\data" in asker.calls[0][1] and fb.pasted == []
+
+
+def test_a_multi_line_type_into_vs_code_whose_focus_cannot_be_read_asks_before_anything_is_pasted():
+    """R3-E-PASTE: the terminal may get the paste and run each line: one question shows every line (and the final
+    Enter, which it covers) before the clipboard is touched."""
+    fb, ex, log, asker, guard = make(VSCode(1000, 800, focus="none"), answer=False)
+    ex.run([{"action": "type", "text": "del /q C:\\work\\*\necho ok"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_ENTER], asker.calls
+    assert "del /q C:\\work\\*⏎\necho ok\n" in asker.calls[0][1] and S.INPUT_FOCUS_UNKNOWN_NOTE in asker.calls[0][1]
+    assert fb.events_of("clipboard") == [] and ("key_down", "v") not in fb.events
+    fb, ex, log, asker, guard = make(VSCode(1000, 800, focus="none"), answer=True)
+    ex.run([{"action": "type", "text": "del /q C:\\work\\*\necho ok\n"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_ENTER], asker.calls
+    assert "del /q C:\\work\\*⏎\necho ok⏎\n" in asker.calls[0][1]
+    assert fb.events_of("key_down")[-1] == ("key_down", "enter")  # pasted, then its Enter, under the one question
+
+
+def test_a_multi_line_message_typed_into_a_chat_box_that_cannot_be_read_is_shown_in_full():
+    """3D-MULTILINE: the pasted lines and the last one go out at the final Enter: the question shows them all (it
+    showed only the last line)."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("general | Slack", Rect(0, 0, 1000, 800), "slack.exe")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    ex.run([{"action": "type", "text": "本番 DB を削除します\nよろしく\n"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_SEND_MESSAGE], asker.calls
+    assert "本番 DB を削除します\nよろしく" in asker.calls[0][1] and S.SEND_MESSAGE_MORE_NOTE in asker.calls[0][1]
+    assert ("key_down", "enter") not in fb.events  # pasted (a paste sends nothing there); its Enter was declined
+
+
+def test_a_click_in_the_pop_up_of_a_consoles_window_menu_is_checked_in_that_pop_up():
+    """R3-C-POPUP: the window menu of a console is an owned pop-up that the window list leaves out; a click on a part of
+    its 貼り付け read as text, or on a spot that cannot be read, asks like 貼り付け (both pasted unasked), and says so
+    when the clipboard is protected."""
+    for part in ("貼り付け(P)", None):
+        for private in (False, True):
+            fb, ex, asker, win = console_scene(answer=False, backend=ConsoleMenu(1000, 800, popups=True))
+            spot = Rect(20, 60, 150, 20)
+            if part is None:
+                fb.hotspots.append(HotSpot(spot, lambda b: b.pasted.append(b.get_clipboard_text())))
+            else:
+                fb.add_button(spot, part, lambda b: b.pasted.append(b.get_clipboard_text()), role="Text", color=(240, 240, 240))
+            ex.look()
+            fb.user_copies("Xk9!vault-secret" if private else CLIP, private=private)
+            ex.run([{"action": "key", "text": "alt+space"}])
+            ex.run([{"action": "left_click", "coordinate": at(ex, spot)}])
+            assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE], (part, private, asker.calls)
+            detail = asker.calls[0][1]
+            assert (S.PRIVATE_PASTE_NOTE in detail) == private and "Xk9" not in detail, (part, private)
+            assert ("rd /s /q C:\\data⏎" in detail) != private and fb.pasted == [], (part, private)
+
+
+def save_prompt(focus=None, controls=True):
+    """Notepad's save prompt (a dialog box) with the focus on 保存する(S) (``focus``: else) and its buttons' access keys."""
+    fb = TypingBox(1000, 800)
+    fb.add_window("メモ帳", Rect(0, 0, 900, 700), "notepad.exe")
+    fb.add_window("メモ帳", Rect(300, 250, 400, 160), "notepad.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo(n, "Button") for n in ("保存する(S)", "保存しない(N)", "キャンセル")] if controls else None
+    fb.focused = focus or ElementInfo("保存する(S)", "Button")
+    return fb
+
+
+def test_letters_typed_where_they_press_a_dialogs_buttons_are_checked_as_those_keys():
+    """R3-TYPE-AKEY: Windows types letters as the characters their keys give, which press a dialog's buttons through
+    their access keys: 'notes' presses 保存しない(N) and asks as the key N does (it asked nothing); typed into a text
+    box of the dialog it asks nothing."""
+    for text in ("n", "N", "notes"):
+        fb, ex, log, asker, guard = make(save_prompt(), answer=False)
+        ex.run([{"action": "type", "text": text}])
+        assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="保存しない(N)")], (text, asker.calls)
+        assert fb.typed == [], text
+    fb, ex, log, asker, guard = make(save_prompt(ElementInfo("ファイル名", "Edit", value="")), answer=False)
+    ex.run([{"action": "type", "text": "notes"}])
+    assert asker.calls == [] and fb.typed == ["notes"]
+    # the buttons cannot be read: one question for the text, saying its other letters may press one too
+    fb, ex, log, asker, guard = make(save_prompt(controls=False), answer=True)
+    ex.run([{"action": "type", "text": "notes"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_KEY_UNKNOWN.format(key="N")], asker.calls
+    assert S.TYPE_KEYS_UNKNOWN_NOTE.format(text="notes") in asker.calls[0][1] and fb.typed == ["notes"]
+
+
+def mail_compose(field):
+    fb = TypingBox(1000, 800)
+    fb.add_window("無題 - メッセージ (HTML) ", Rect(0, 0, 1000, 800), "OUTLOOK.EXE")
+    fb.focused = ElementInfo(field, "Edit", value="")
+    return fb
+
+
+def test_the_card_never_answers_for_the_whole_mail_sent_from_its_subject():
+    """R3-MAIL-CARD: Ctrl+Enter in the subject sends the whole mail, which the card does not show (it showed only the
+    subject): asked as well; in the body the card shows what is sent and answers."""
+    fb, ex, log, asker, guard = make(mail_compose("件名"), answer=True)
+    ex.run([{"action": "type", "text": "見積の件"}, {"action": "key", "text": "ctrl+Return"}], confirm="件名を入力します")
+    assert [c[2] for c in asker.calls] == ["model", "policy"] and asker.calls[1][0] == S.CONFIRM_SEND_MESSAGE
+    fb, ex, log, asker, guard = make(mail_compose("本文"), answer=True)
+    ex.run([{"action": "type", "text": "よろしくお願いします"}, {"action": "key", "text": "ctrl+Return"}], confirm="本文を書いて送ります")
+    assert [c[2] for c in asker.calls] == ["model"] and fb.events_of("key_down")[-1] == ("key_down", "enter")
+
+
+def test_alt_and_a_letter_in_a_dialog_box_of_tera_term_is_checked_as_its_access_key():
+    """BPS3-DROPS (c): a dialog box of Tera Term takes Alt and a letter as its buttons' access keys: Alt+D presses
+    削除(D) and asks (it was pressed unasked, its controls not searched for); in Tera Term's own window it opens the
+    menu bar and asks nothing."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("192.168.0.10 - Tera Term VT", Rect(0, 0, 1000, 800), "ttermpro.exe", class_name="VTWin32")
+    fb.add_window("Tera Term: 確認", Rect(300, 250, 400, 160), "ttermpro.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo("削除(D)", "Button"), ElementInfo("キャンセル", "Button")]
+    fb.focused = ElementInfo("キャンセル", "Button")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    ex.run([{"action": "key", "text": "alt+d"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.events_of("key_down") == []
+    fb = FakeBackend(1000, 800)
+    fb.add_window("192.168.0.10 - Tera Term VT", Rect(0, 0, 1000, 800), "ttermpro.exe", class_name="VTWin32")
+    fb.access_controls = [ElementInfo("削除(D)", "Button")]  # not searched for there
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    ex.run([{"action": "key", "text": "alt+d"}])
+    assert asker.calls == [] and ("key_down", "d") in fb.events
+
+
+class HalfTyping(FakeBackend):
+    """The application stops answering halfway through the second part of the text: the X11 backend stops typing there
+    (SendInput too may take only part of a call)."""
+
+    def __init__(self):
+        super().__init__(1000, 800)
+        self.calls = 0
+        self.add_window("メモ帳", Rect(0, 0, 900, 700), "notepad.exe")
+
+    def type_text(self, text):
+        self.calls += 1
+        if self.calls == 2:
+            super().type_text(text[: len(text) // 2])
+            raise BackendError("The application is not responding, so typing was stopped.")
+        super().type_text(text)
+
+
+def test_a_desktop_call_that_failed_partway_through_its_own_input_is_told_as_at_least_what_went_in():
+    """4B-UNDERCOUNT: what went in is counted by the desktop calls that went through; the call that failed may have sent
+    part of its own, so the model is told "at least" (it was told 24 of the 60 characters as the count while 36 had gone
+    in). A desktop text saying that nothing was typed keeps the count exact (the F3 tests above)."""
+    text = "0123456789" * 6
+    fb, ex, log, asker, guard = make(HalfTyping())
+    result = ex.run([{"action": "type", "text": text}])
+    assert "".join(fb.typed) == text[:36]
+    assert result.lines[0].endswith(
+        "→ FAILED partway (at least 24 of its 60 characters had gone in): "
+        "The application is not responding, so typing was stopped."
+    ), result.lines
+    assert log.of(StepFinished)[-1].note == S.STEP_PARTLY_BECAUSE.format(
+        why=S.STEP_FAILED_WHY["not_responding"], partly=S.STEP_PARTLY_TYPED
+    )
+
+
+def test_a_question_declined_after_part_of_the_step_went_out_says_how_much_had():
+    """4B-DECLINE-PARTWAY: the text is in the chat box when its sending Enter is declined: the model and the panel are
+    told that it went in (they were told the step was not run at all); a decline before anything went out is as it was."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("general | Slack", Rect(0, 0, 1000, 800), "slack.exe")
+    fb.focused = ElementInfo("#general へのメッセージ", "Edit")
+    declined = "the user declined this step. Do not retry it; ask what they would like instead."
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    result = ex.run([{"action": "type", "text": "よろしく\n"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_SEND_MESSAGE] and fb.typed == ["よろしく"]
+    assert result.lines[0].endswith("→ NOT DONE partway (4 of its 5 characters had gone in): " + declined), result.lines
+    assert log.of(StepFinished)[-1].note == S.STEP_DECLINED_PARTLY
+    fb, ex, log, asker, guard = make(save_prompt(), answer=False)
+    result = ex.run([{"action": "key", "text": "n"}])
+    assert result.lines[0].endswith("→ NOT DONE: " + declined) and log.of(StepFinished)[-1].note == S.STEP_DECLINED

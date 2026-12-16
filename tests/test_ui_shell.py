@@ -1178,14 +1178,14 @@ def test_settings_window_is_small_and_never_modal(dialog):
 def test_account_tab_shows_the_sign_in_state(dialog, host):
     assert dialog.account_state.text() == T.ACCOUNT_STARTING
 
-    dialog.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.350", "Claude Max"))
+    dialog.handle_event(SessionReady("example-sonnet-model", True, "2.1.350", "Claude Max"))
     dialog.handle_event(PhaseChanged(Phase.IDLE))
     assert dialog.account_state.text() == "プランのサインインで動作しています（Claude Max）"
     # UX-12 (the settings window's team): the model by name, as the panel shows it, not the raw id.
     assert "Sonnet" in dialog.account_details.text() and "2.1.350" in dialog.account_details.text()
-    assert "claude-sonnet-5-5" not in dialog.account_details.text()
+    assert "example-sonnet-model" not in dialog.account_details.text()
 
-    dialog.handle_event(SessionReady("claude-sonnet-5-5", False))
+    dialog.handle_event(SessionReady("example-sonnet-model", False))
     assert dialog.account_state.text() == T.ACCOUNT_NOT_PLAN
     assert dialog.account_state.property("tone") == "warn"
 

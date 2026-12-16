@@ -14,10 +14,10 @@ from claude_agent_sdk import AssistantMessage, RateLimitEvent, RateLimitInfo, Re
 
 from hayate.agent.auth import AuthStatus
 
-MODEL = "claude-sonnet-5-5"
+MODEL = "example-sonnet-model"
 PLAN_INFO = {
     "account": {"subscriptionType": "Claude Max", "apiProvider": "firstParty", "apiKeySource": None},
-    "models": [{"value": "sonnet", "resolvedModel": MODEL}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5"}],
+    "models": [{"value": "sonnet", "resolvedModel": MODEL}, {"value": "haiku", "resolvedModel": "example-haiku-model"}],
     "claude_code_version": "2.1.350",
 }
 PLAN_AUTH = AuthStatus("/fake/claude", logged_in=True, method="claude.ai", provider="firstParty")
