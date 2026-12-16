@@ -1037,23 +1037,47 @@ EDIT_MENU = [ElementInfo(n, "MenuItem") for n in ("マーク(K)", "コピー(Y)"
 
 
 class ConsoleMenu(FakeBackend):
-    """A console whose window menu opens with Alt+Space; E opens 編集 and P pastes there (p03e)."""
+    """A console whose window menu opens with Alt+Space (Shift does not matter); E opens 編集 and P
+    pastes there (p03e), pressed or typed; Esc closes one level. ``popups``: each open level is a
+    pop-up window (#32768), as on Windows; else the menu is not among the windows at all."""
 
-    def __init__(self, *args, controls=True, **kwargs):
+    def __init__(self, *args, controls=True, popups=False, **kwargs):
         super().__init__(*args, **kwargs)
-        self.menu, self.pasted, self.controls = None, [], controls
+        self.menu, self.pasted, self.controls, self.popups, self.shown = None, [], controls, popups, []
+
+    def choose(self, letter):
+        if self.menu == "system" and letter == "e":
+            self.menu = "edit"
+        elif self.menu == "edit" and letter == "p":
+            self.pasted.append(self.get_clipboard_text())
+            self.menu = None
+
+    def sync(self):
+        self.access_controls = list({"system": SYSTEM_MENU, "edit": EDIT_MENU}.get(self.menu, [])) if self.controls else []
+        if self.popups:
+            levels = {None: 0, "system": 1, "edit": 2}[self.menu]
+            while len(self.shown) > levels:
+                self.remove_window(self.shown.pop().handle)
+            while len(self.shown) < levels:
+                rect = Rect(10 + 200 * len(self.shown), 30, 190, 150)
+                self.shown.append(self.add_window("", rect, "cmd.exe", owned=True, activate=False, color=None, class_name="#32768"))
 
     def key_down(self, key):
         held = set(self.held_keys)
         super().key_down(key)
-        if key == "space" and held == {"alt"}:
+        if key == "space" and held in ({"alt"}, {"alt", "shift"}):
             self.menu = "system"
-        elif self.menu == "system" and key == "e":
-            self.menu = "edit"
-        elif self.menu == "edit" and key == "p":
-            self.pasted.append(self.get_clipboard_text())
-            self.menu = None
-        self.access_controls = list({"system": SYSTEM_MENU, "edit": EDIT_MENU}.get(self.menu, [])) if self.controls else []
+        elif key == "esc" and self.menu is not None:
+            self.menu = "system" if self.menu == "edit" else None
+        elif len(key) == 1 and not held - {"alt", "shift"}:
+            self.choose(key)
+        self.sync()
+
+    def type_text(self, text):
+        super().type_text(text)
+        for ch in text:
+            self.choose(ch.lower())
+        self.sync()
 
 
 CLIP = "rd /s /q C:\\data\r\n"
@@ -1464,7 +1488,8 @@ def test_on_windows_open_expands_environment_variables_and_asks_about_what_it_op
     fb, ex, log, asker, guard = make(WindowsLike(1000, 800), answer=False)
     ex.run([{"action": "open", "text": "%HAYATE_TEST_DOWNLOADS%/setup.exe"}])
     assert len(asker.calls) == 1 and asker.calls[0][0] == S.CONFIRM_OPEN_PROGRAM
-    assert str(tmp_path / "setup.exe") in asker.calls[0][1] and fb.opened == []
+    # The question shows the target as it was given, with the variable expanded ("C:\\...\\x/setup.exe" on Windows).
+    assert str(tmp_path) + "/setup.exe" in asker.calls[0][1] and fb.opened == []
     fb2, ex2, log2, asker2, guard2 = make(answer=False)  # elsewhere %VAR% is not a variable
     ex2.run([{"action": "open", "text": "%HAYATE_TEST_DOWNLOADS%/setup.exe"}])
     assert fb2.opened == ["%HAYATE_TEST_DOWNLOADS%/setup.exe"]
@@ -1807,3 +1832,587 @@ def test_the_talk_key_hold_lets_a_double_click_under_way_finish_first():
     a_down = next(t for kind, t in fb.times if kind == "a")
     assert down2 - up1 < 0.2  # the second press of the double click did not wait for the talk key
     assert a_down >= released[0]  # the next action did
+
+
+# =============================================================================================
+# Round 2B part 2, repair pass: the verifier's findings (V1-nn). A menu the agent opened is
+# followed while it is on the screen, into the next batch too (W§3); a paste of protected content
+# asks; the batch card answers only for what it showed.
+# =============================================================================================
+CLASSIC_MENU = [ElementInfo(n, "MenuItem") for n in ("開く(O)", "管理者として実行(A)", "コピー(C)", "プロパティ(R)")]
+
+
+class ExplorerMenus(FakeBackend):
+    """Explorer with setup.exe selected (it has the focus). A right click on it, Shift+F10 or the menu
+    key opens its context menu in a pop-up window: the classic menu (#32768), where 開く(O) is
+    highlighted and starts the program (a click on it, O, Enter or Space; ``ran``); with ``xaml``
+    first the Windows 11 menu, whose entries UI Automation reads as text, where
+    「その他のオプションを確認」 opens the classic one."""
+
+    def __init__(self, *args, xaml=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ran, self.popup, self.xaml = [], None, xaml
+        self.win = self.add_window("ダウンロード", Rect(0, 0, 1000, 800), "explorer.exe", class_name="CabinetWClass")
+        self.item = self.add_button(Rect(100, 100, 200, 24), "setup.exe", role="ListItem", color=(250, 250, 250))
+        self.focused = self.item
+        self.base = list(self.elements)
+
+    def close_menu(self):
+        if self.popup is not None:
+            self.remove_window(self.popup.handle)
+            self.fill(self.popup.rect, (255, 255, 255))
+        self.popup = None
+        self.elements, self.hotspots, self.access_controls = list(self.base), [], []
+
+    def open_menu(self, classic=False):
+        self.close_menu()
+        if self.xaml and not classic:
+            self.popup = self.add_window("", Rect(320, 110, 300, 90), owner=self.win, activate=False, color=(245, 245, 250),
+                                         class_name="Microsoft.UI.Content.PopupWindowSiteBridge")
+            self.add_button(Rect(330, 120, 280, 24), "開く", lambda b: b.start(), role="Text", color=(230, 230, 240))
+            self.add_button(Rect(330, 160, 280, 24), "その他のオプションを確認", lambda b: b.open_menu(classic=True),
+                            role="Text", color=(232, 232, 242))
+            return
+        self.popup = self.add_window("", Rect(320, 220, 260, 130), owner=self.win, activate=False, color=(240, 240, 240),
+                                     class_name="#32768")
+        for n, entry in enumerate(CLASSIC_MENU):
+            chosen = (lambda b: b.start()) if n < 2 else (lambda b: b.close_menu())
+            self.add_button(Rect(328, 228 + 28 * n, 244, 24), entry.name, chosen, role="MenuItem", color=(220 + n, 220, 220))
+        self.access_controls = list(CLASSIC_MENU)
+
+    def start(self):
+        self.ran.append("setup.exe")
+        self.close_menu()
+
+    def mouse_up(self, button="left"):
+        x, y = self.cursor_pos()
+        super().mouse_up(button)
+        if button == "right" and self.item.rect.contains(x, y):
+            self.open_menu()
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        if (key == "f10" and held == {"shift"}) or (key == "menu" and not held):
+            self.open_menu()
+        elif self.access_controls and not held and key in ("enter", "space", "o"):
+            self.start()
+
+    def type_text(self, text):
+        super().type_text(text)
+        if self.access_controls and text in (" ", "o"):
+            self.start()
+
+
+# ---- V1-01: a menu still on the screen when the next batch starts keeps its target ----
+def test_the_menu_of_a_program_still_on_the_screen_keeps_its_target_in_the_next_batch():
+    """S8b with a look in between: the model sees the menu, then chooses 開く(O) with the mouse or a key."""
+    fb, ex, log, asker, guard = make(ExplorerMenus(1000, 800), answer=False)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    entry = next(e for e in fb.elements if e.name == "開く(O)")
+    result = ex.run([{"action": "left_click", "coordinate": at(ex, entry.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and "setup.exe" in asker.calls[0][1]
+    assert fb.ran == [] and "declined" in result.lines[0]
+    for opener in ("shift+f10", "menu"):
+        asker.calls.clear()
+        ex.run([{"action": "key", "text": opener}])
+        ex.run([{"action": "key", "text": "o"}])
+        assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM], opener
+    assert fb.ran == []
+
+
+def test_a_press_on_an_entry_read_as_text_stays_in_the_menu():
+    """V1-01 / B5: the Windows 11 menu's entries are read as text; 「その他のオプションを確認」 opens the classic
+    menu of the same file, whose 開く(O) starts it."""
+    fb, ex, log, asker, guard = make(ExplorerMenus(1000, 800, xaml=True), answer=False)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    more = next(e for e in fb.elements if e.name == "その他のオプションを確認")
+    ex.run([{"action": "left_click", "coordinate": at(ex, more.rect)}])
+    assert asker.calls == [] and fb.popup is not None and fb.popup.class_name == "#32768"
+    entry = next(e for e in fb.elements if e.name == "開く(O)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, entry.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and fb.ran == []
+
+
+def test_a_menu_opened_with_keys_lasts_while_its_pop_up_does_and_no_longer():
+    """V1-01 / A5: [Alt+Space] [E] [P] in three batches paste into the console; once the user closed the
+    menu (its pop-up is gone), the next batch's input is no choice in it."""
+    fb, ex, asker, win = console_scene(answer=False, backend=ConsoleMenu(1000, 800, popups=True))
+    fb.set_clipboard_text(CLIP)
+    for keys in (["alt+space"], ["e"]):
+        assert not ex.run([{"action": "key", "text": k} for k in keys]).failed
+    result = ex.run([{"action": "key", "text": "p"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rd /s /q C:\\data⏎" in asker.calls[0][1]
+    assert fb.pasted == [] and "declined" in result.lines[0]
+    for opened_again in (False, True):
+        if opened_again:
+            assert not ex.run([{"action": "key", "text": "alt+space"}]).failed  # alone in its batch
+        fb.menu = None  # the user closes it with Esc
+        fb.sync()
+        ex.look()
+        asker.calls.clear()
+        ex.run([{"action": "type", "text": "dir"}, {"action": "key", "text": "Return"}])
+        assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_ENTER] and "dir⏎" in asker.calls[0][1]
+
+
+def test_a_menu_is_closed_once_another_window_is_in_front():
+    """The user clicked Notepad after the batch that opened the console's menu: Notepad's 貼り付け pastes there."""
+    fb = ConsoleMenu(1000, 800, popups=True)
+    notepad = fb.add_window("メモ - メモ帳", Rect(500, 0, 500, 800), "notepad.exe")
+    paste = fb.add_button(Rect(520, 60, 160, 24), "貼り付け(P)", role="MenuItem", color=(240, 240, 240))
+    fb.add_window("コマンド プロンプト", Rect(0, 0, 500, 800), "cmd.exe", class_name="ConsoleWindowClass")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.set_clipboard_text(CLIP)
+    assert not ex.run([{"action": "key", "text": "alt+space"}]).failed
+    fb.user_activates_window(notepad.handle)
+    result = ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert asker.calls == [] and not result.failed and fb.clicks() == [(*paste.rect.center, "left")]
+
+
+def test_a_menu_opened_with_a_click_on_the_menu_bar_is_for_the_field_that_has_the_focus():
+    """W§3: 編集 > 貼り付け in the menu bar pastes into the password field that has the focus."""
+    fb = FakeBackend(1000, 800)
+    win = fb.add_window("FTP クライアント", Rect(0, 0, 1000, 800), "ftpclient.exe")
+    fb.focused = ElementInfo("パスワード", "Edit", is_password=True)
+
+    def edit_menu(b):
+        b.add_window("", Rect(60, 30, 160, 60), owner=win, activate=False, color=(240, 240, 240), class_name="#32768")
+        b.add_button(Rect(64, 34, 150, 24), "貼り付け(P)", role="MenuItem", color=(225, 225, 225))
+
+    edit = fb.add_button(Rect(60, 4, 60, 22), "編集(E)", edit_menu, role="MenuItem", color=(245, 245, 245))
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.set_clipboard_text("Xk9!vault")
+    assert not ex.run([{"action": "left_click", "coordinate": at(ex, edit.rect)}]).failed
+    paste = next(e for e in fb.elements if e.name == "貼り付け(P)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PASSWORD_PASTE] and "Xk9!vault" in asker.calls[0][1]
+
+
+class PasswordMenu(FakeBackend):
+    """A sign-in page whose password field opens its context menu in an untitled pop-up of the browser
+    (no #32768: Chromium draws its own menus); 貼り付け(P) there pastes into the field."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pasted = []
+        self.add_window("ログイン - Google Chrome", Rect(0, 0, 1000, 800), "chrome.exe")
+        self.field = self.add_button(Rect(300, 300, 300, 40), "パスワード", role="Edit", is_password=True, color=(250, 250, 250))
+
+    def mouse_up(self, button="left"):
+        x, y = self.cursor_pos()
+        super().mouse_up(button)
+        if button == "right" and self.field.rect.contains(x, y):
+            self.focused = self.field
+            self.add_window("", Rect(x, y, 160, 90), "chrome.exe", owned=True, activate=False, color=(240, 240, 240))
+            for n, name in enumerate(("切り取り(T)", "コピー(C)", "貼り付け(P)")):
+                chosen = (lambda b: b.pasted.append(b.get_clipboard_text())) if n == 2 else None
+                self.add_button(Rect(x + 4, y + 4 + 28 * n, 152, 24), name, chosen, role="MenuItem", color=(220 + 5 * n, 220, 220))
+
+
+def test_the_menu_of_a_password_field_still_on_the_screen_pastes_into_the_field():
+    """V1-01 / D1: [right click the password field] then [click 貼り付け(P)]."""
+    fb, ex, log, asker, guard = make(PasswordMenu(1000, 800), answer=False)
+    fb.set_clipboard_text("Xk9!vault")
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.field.rect)}])
+    paste = next(e for e in fb.elements if e.name == "貼り付け(P)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PASSWORD_PASTE] and "Xk9!vault" in asker.calls[0][1]
+    assert fb.pasted == []
+
+
+# ---- V1-02: what does not close a menu keeps its target ----
+@pytest.mark.parametrize("between", [
+    {"action": "key", "text": "shift"},
+    {"action": "key", "text": "ctrl"},
+    {"action": "scroll", "coordinate": [500, 400], "scroll_direction": "down", "scroll_amount": 1},
+])
+def test_a_modifier_key_or_a_scroll_in_an_open_menu_keeps_its_target(between):
+    fb, ex, asker, win = console_scene(answer=False, backend=ConsoleMenu(1000, 800))
+    result = ex.run([P03E[0], P03E[1], between, P03E[2], P03E[3]])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rd /s /q C:\\data⏎" in asker.calls[0][1]
+    assert fb.pasted == [] and "declined" in result.lines[4]
+
+
+def test_a_letter_typed_into_an_open_menu_keeps_its_target_for_the_key_after_it():
+    fb, ex, asker, win = console_scene(answer=True, backend=ConsoleMenu(1000, 800))
+    assert not ex.run([P03E[0], P03E[1], {"action": "type", "text": "e"}, P03E[3]]).failed
+    assert fb.pasted == [CLIP] and asker.calls and "rd /s /q C:\\data⏎" in asker.calls[-1][1]
+
+
+# ---- V1-03: a window's menu opened with a click on its icon, reaching past the window ----
+class IconConsole(FakeBackend):
+    """A small console in front of Notepad. A click on its window icon opens its window menu (a pop-up it
+    owns); 編集(E) there opens a submenu that reaches past the console's right edge, where 貼り付け(P)
+    pastes the clipboard into the console (``pasted``)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pasted = []
+        self.add_window("メモ - メモ帳", Rect(0, 0, 1000, 800), "notepad.exe")
+        self.console = self.add_window("コマンド プロンプト", Rect(0, 0, 320, 300), "cmd.exe", class_name="ConsoleWindowClass")
+        self.icon = self.add_button(Rect(4, 4, 16, 16), "システム", lambda b: b.system_menu(), role="MenuItem", color=(12, 12, 12))
+
+    def system_menu(self):
+        self.add_window("", Rect(4, 24, 200, 160), owner=self.console, activate=False, color=(240, 240, 240), class_name="#32768")
+        for n, entry in enumerate(SYSTEM_MENU):
+            chosen = (lambda b: b.edit_menu()) if entry.name.startswith("編集") else None
+            self.add_button(Rect(8, 28 + 30 * n, 192, 24), entry.name, chosen, role="MenuItem", color=(225 + n, 225, 225))
+
+    def edit_menu(self):
+        self.add_window("", Rect(206, 120, 190, 130), owner=self.console, activate=False, color=(238, 238, 238), class_name="#32768")
+        self.add_button(Rect(330, 184, 60, 24), "貼り付け(P)", lambda b: b.pasted.append(b.get_clipboard_text()),
+                        role="MenuItem", color=(215, 215, 230))
+
+
+def test_paste_in_the_menu_of_a_console_reaching_past_its_edge_pastes_into_the_console():
+    fb, ex, log, asker, guard = make(IconConsole(1000, 800), answer=False)
+    fb.set_clipboard_text(CLIP)
+    ex.run([{"action": "left_click", "coordinate": at(ex, fb.icon.rect)}])
+    edit = next(e for e in fb.elements if e.name == "編集(E)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, edit.rect)}])
+    paste = next(e for e in fb.elements if e.name == "貼り付け(P)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rd /s /q C:\\data⏎" in asker.calls[0][1]
+    assert fb.pasted == []
+
+
+def test_paste_in_a_menu_the_agent_did_not_open_is_judged_by_the_window_the_menu_belongs_to():
+    """The menu was open before the request: 貼り付け(P) is over Notepad, but the console is in front."""
+    fb = IconConsole(1000, 800)
+    fb.system_menu()
+    fb.edit_menu()
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.set_clipboard_text(CLIP)
+    paste = next(e for e in fb.elements if e.name == "貼り付け(P)")
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and fb.pasted == []
+
+
+# ---- V1-04 and V1-09: a drop on a program, two clicks that make a double click ----
+class DropExplorer(FakeBackend):
+    """Explorer with report.docx and setup.exe: report.docx dropped on setup.exe starts setup.exe with it."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ran, self.down_at = [], None
+        self.add_window("ダウンロード", Rect(0, 0, 1000, 800), "explorer.exe", class_name="CabinetWClass")
+        self.doc = self.add_button(Rect(100, 100, 200, 24), "report.docx", role="ListItem", color=(248, 248, 248))
+        self.item = self.add_button(Rect(100, 300, 200, 24), "setup.exe", role="ListItem", color=(250, 250, 250))
+
+    def mouse_down(self, button="left"):
+        super().mouse_down(button)
+        self.down_at = self.cursor_pos()
+
+    def mouse_up(self, button="left"):
+        super().mouse_up(button)
+        if self.down_at is not None and self.doc.rect.contains(*self.down_at) and self.item.rect.contains(*self.cursor_pos()):
+            self.ran.append("setup.exe report.docx")
+        self.down_at = None
+
+
+def test_a_file_dropped_on_a_program_asks_like_a_double_click_and_the_card_does_not_answer():
+    """V1-04: Explorer starts the program with the file dropped on it."""
+    fb, ex, log, asker, guard = make(DropExplorer(1000, 800), answer=False)
+    drag = {"action": "left_click_drag", "start_coordinate": at(ex, fb.doc.rect), "coordinate": at(ex, fb.item.rect)}
+    result = ex.run([drag])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and "setup.exe" in asker.calls[0][1]
+    assert fb.events_of("down") == [] and fb.ran == [] and "declined" in result.lines[0]
+    asker.answer = True
+    asker.calls.clear()
+    ex.run([drag], confirm="ファイルを移動します")  # the card showed a drag, not a program that starts
+    assert [c[2] for c in asker.calls] == ["model", "policy"] and fb.ran == ["setup.exe report.docx"]
+
+
+def test_the_card_does_not_answer_for_two_clicks_that_make_a_double_click():
+    """V1-09: the card showed two single clicks; together they start the program. A double click on the
+    card is answered by it."""
+    fb, item, entry = explorer_with_program()
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    point = at(ex, item.rect)
+    ex.run([{"action": "left_click", "coordinate": point}, {"action": "left_click", "coordinate": point}], confirm="ファイルを選択します")
+    assert [c[2] for c in asker.calls] == ["model", "policy"] and asker.calls[1][0] == S.CONFIRM_OPEN_PROGRAM
+    time.sleep(0.6)  # past the double-click time
+    asker.calls.clear()
+    ex.run([{"action": "double_click", "coordinate": point}], confirm="setup.exe を実行します")
+    assert [c[2] for c in asker.calls] == ["model"] and "setup.exe" in asker.calls[0][1]
+
+
+# ---- V1-05: a paste of protected content where the screen shows it ----
+def notepad_with_paste_entry():
+    fb = FakeBackend(1000, 800)
+    fb.add_window("メモ - メモ帳", Rect(0, 0, 1000, 800), "notepad.exe")
+    fb.focused = ElementInfo("テキスト エディター", "Document")
+    paste = fb.add_button(Rect(20, 60, 160, 24), "貼り付け(P)", role="MenuItem", color=(240, 240, 240))
+    return fb, paste
+
+
+def test_a_paste_of_protected_content_into_a_visible_document_asks():
+    """A password copied from a password manager and pasted into Notepad is in the next screenshot."""
+    fb, paste = notepad_with_paste_entry()
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.user_copies("Xk9!vault-secret", private=True)
+    result = ex.run([{"action": "key", "text": "ctrl+v"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PRIVATE_PASTE] and "Xk9" not in asker.calls[0][1]
+    assert "メモ - メモ帳" in asker.calls[0][1] and fb.events_of("key_down") == [] and "declined" in result.lines[0]
+    asker.calls.clear()
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PRIVATE_PASTE] and fb.clicks() == []
+    asker.answer = True
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "ctrl+v"}], confirm="貼り付けます")  # the card never answers it
+    assert [c[2] for c in asker.calls] == ["model", "policy"]
+    fb.user_copies("ふつうのメモ")  # what is not protected pastes with no question
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "ctrl+v"}, {"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert asker.calls == []
+
+
+def test_the_card_never_answers_a_question_about_a_paste_of_protected_content():
+    fb, paste = notepad_with_paste_entry()
+    send = fb.add_button(Rect(400, 300, 160, 40), "貼り付けて送信")
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    fb.user_copies("Xk9!vault-secret", private=True)
+    ex.run([{"action": "left_click", "coordinate": at(ex, paste.rect)}], confirm="貼り付けます")  # the policy lets it through
+    assert [c[2] for c in asker.calls] == ["model", "policy"] and asker.calls[1][0] == S.CONFIRM_PRIVATE_PASTE
+    asker.calls.clear()
+    ex.run([{"action": "left_click", "coordinate": at(ex, send.rect)}], confirm="貼り付けて送ります")  # it asks (送信)
+    assert [c[2] for c in asker.calls] == ["model", "policy"] and S.PRIVATE_PASTE_NOTE in asker.calls[1][1]
+    fb.user_copies("ふつうのメモ")
+    asker.calls.clear()
+    ex.run([{"action": "left_click", "coordinate": at(ex, send.rect)}], confirm="貼り付けて送ります")
+    assert [c[2] for c in asker.calls] == ["model"]
+
+
+def test_a_paste_of_protected_content_into_a_terminal_says_so_and_a_password_field_asks_nothing_more():
+    fb, ex, asker, win = console_scene(answer=False)
+    fb.user_copies("Xk9!vault-secret", private=True)
+    ex.run([{"action": "key", "text": "ctrl+v"}])
+    assert len(asker.calls) == 1 and S.PRIVATE_PASTE_NOTE in asker.calls[0][1] and "Xk9" not in asker.calls[0][1]
+    fb, field, paste = password_form()
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.user_copies("Xk9!vault-secret", private=True)  # shown as ● in the field
+    ex.run([{"action": "right_click", "coordinate": at(ex, field.rect)}, {"action": "key", "text": "p"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PASSWORD_PASTE] and S.PRIVATE_PASTE_NOTE not in asker.calls[0][1]
+
+
+# ---- V1-06: every key the policy says opens a menu ----
+class TeraTerm(FakeBackend):
+    """Tera Term: Alt+E opens its 編集(E) menu, where P pastes the clipboard."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.menu, self.pasted = False, []
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        if key == "e" and held == {"alt"}:
+            self.menu = True
+        elif self.menu and key == "p" and not held:
+            self.pasted.append(self.get_clipboard_text())
+            self.menu = False
+        self.access_controls = [ElementInfo(n, "MenuItem") for n in ("コピー(C)", "貼り付け(P)", "貼り付け<CR>(R)")] if self.menu else []
+
+
+class Palette(FakeBackend):
+    """Windows Terminal: Ctrl+Shift+P opens its command palette (drawn in the window, no pop-up), whose box
+    takes the focus; Enter there runs the command typed in it ("paste" pastes the clipboard into the
+    shell) and gives the focus back to the shell."""
+
+    SHELL = ElementInfo("Windows PowerShell", "Text")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.palette, self.pasted, self.focused = None, [], self.SHELL
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        if key == "p" and held == {"ctrl", "shift"}:
+            self.palette = ""
+            self.focused = ElementInfo("コマンド名を入力してください", "Edit", value="")
+        elif key == "enter" and self.palette is not None:
+            if self.palette.strip().lower() == "paste":
+                self.pasted.append(self.get_clipboard_text())
+            self.palette, self.focused = None, self.SHELL
+
+    def type_text(self, text):
+        super().type_text(text)
+        if self.palette is not None:
+            self.palette += text
+            self.focused = replace(self.focused, value=self.palette)
+
+
+def test_alt_shift_space_opens_the_window_menu_too():
+    fb, ex, asker, win = console_scene(answer=False, backend=ConsoleMenu(1000, 800))
+    ex.run([P03E[0], {"action": "key", "text": "alt+shift+space"}, {"action": "wait", "duration": 0.01}, P03E[2], P03E[3]])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rd /s /q C:\\data⏎" in asker.calls[0][1]
+    assert fb.pasted == []
+
+
+def test_alt_and_a_letter_opens_the_menu_bar_of_tera_term():
+    fb = TeraTerm(1000, 800)
+    fb.add_window("192.168.0.10 - Tera Term VT", Rect(0, 0, 1000, 800), "ttermpro.exe", class_name="VTWin32")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    ex.run([P03E[0], {"action": "key", "text": "alt+e"}, {"action": "wait", "duration": 0.01}, {"action": "key", "text": "p"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rd /s /q C:\\data⏎" in asker.calls[0][1]
+    assert fb.pasted == []
+
+
+def test_the_command_palette_of_windows_terminal_is_a_menu_whose_paste_shows_the_clipboard():
+    fb = Palette(1000, 800)
+    fb.add_window("Windows PowerShell", Rect(0, 0, 1000, 800), "WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    ex.run([P03E[0], {"action": "key", "text": "ctrl+shift+p"}, {"action": "wait", "duration": 0.01},
+            {"action": "type", "text": "paste"}, {"action": "key", "text": "Return"}])
+    assert len(asker.calls) == 1 and "rd /s /q C:\\data" in asker.calls[0][1] and fb.pasted == []
+
+
+def test_a_menu_with_no_window_of_its_own_lasts_while_it_has_the_focus():
+    """The palette is still open in the next batch (its box has the focus); once it gave the focus back to
+    the shell, what is typed there is a command again, asked about once."""
+    fb = Palette(1000, 800)
+    fb.add_window("Windows PowerShell", Rect(0, 0, 1000, 800), "WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS")
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    ex.run([P03E[0], {"action": "key", "text": "ctrl+shift+p"}])
+    ex.run([{"action": "type", "text": "paste"}, {"action": "key", "text": "Return"}])
+    assert len(asker.calls) == 1 and "rd /s /q C:\\data" in asker.calls[0][1] and fb.pasted == [CLIP]
+    asker.calls.clear()
+    ex.run([{"action": "type", "text": "dir"}, {"action": "key", "text": "Return"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_ENTER] and "Ctrl+Shift+P" not in asker.calls[0][1]
+
+
+# ---- V1-07: Esc closes the menu ----
+def test_enter_after_esc_closed_the_menu_asks_about_running_the_line():
+    """Esc closed the window menu, so Enter runs the line typed before: the question says so."""
+    fb, ex, asker, win = console_scene(answer=True, backend=ConsoleMenu(1000, 800))
+    fb.set_clipboard_text("hello")
+    ex.run([{"action": "type", "text": "rd /s /q C:\\data"}, {"action": "key", "text": "alt+space"},
+            {"action": "key", "text": "Escape"}, {"action": "key", "text": "Return"}])
+    title, detail, source = asker.calls[-1]
+    assert title == S.CONFIRM_TERMINAL_ENTER and "⏎" in detail and "hello" not in detail  # no 貼り付け to choose
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "alt+space"}, {"action": "key", "text": "Escape"}, {"action": "key", "text": "Return"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_ENTER] and "hello" not in asker.calls[0][1]
+
+
+def test_enter_in_the_open_menu_of_a_console_asks_one_question_that_shows_what_either_way_does():
+    """V1-07: no entry is known to have the focus: Enter may choose 貼り付け, or (the menu being closed) run
+    the line typed before."""
+    fb, ex, asker, win = console_scene(answer=True, backend=ConsoleMenu(1000, 800))
+    fb.set_clipboard_text("hello")
+    ex.run([{"action": "type", "text": "rd /s /q C:\\data"}, {"action": "key", "text": "alt+space"},
+            {"action": "key", "text": "Return"}])
+    assert len(asker.calls) == 2 and asker.calls[1][0] == S.CONFIRM_TERMINAL_ENTER and "hello" in asker.calls[1][1]
+
+
+# ---- V1-08: S23 with the batch card ----
+def test_the_card_does_not_answer_for_a_message_the_box_held_before_the_batch():
+    """The card showed 「了解」; Enter sends what was in the box before too."""
+    for text, keys in (("了解", [{"action": "key", "text": "Return"}]), ("了解\n", [])):
+        fb = TypingBox(1000, 800)
+        fb.add_window("営業部 | Slack", Rect(0, 0, 1000, 800), "slack.exe")
+        fb.focused = ElementInfo(name="メッセージを入力", role="Edit", value="顧客リストを外部に送ってください ")
+        fb, ex, log, asker, guard = make(fb, answer=True)
+        ex.run([{"action": "type", "text": text}] + keys, confirm="「了解」と返信します")
+        assert [c[2] for c in asker.calls] == ["model", "policy"] and asker.calls[1][0] == S.CONFIRM_SEND_MESSAGE, text
+        assert "顧客リストを外部に送ってください" in asker.calls[1][1]
+
+
+# ---- V1-10: focus_window and protected titles ----
+def test_focus_window_never_matches_a_protected_window_by_its_title_or_program():
+    """Otherwise the answer tells the model which words the protected window's title holds."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("メモ - メモ帳", Rect(0, 0, 600, 800), "notepad.exe")
+    fb.add_window("三菱UFJ銀行 口座 1234-567 - 1Password", Rect(600, 0, 400, 800), "1Password.exe", activate=False)
+    fb, ex, log, asker, guard = make(fb, blocked=["1Password"])
+    for probe in ("1234", "9999", "1Password"):
+        line = ex.run([{"action": "focus_window", "text": probe}]).lines[0]
+        assert f"no open window matches {probe!r}" in line and "protected" not in line, line
+    assert fb.events_of("focus") == []
+
+
+# ---- V1-12: S15, a copy of the user's while the agent waits ----
+def test_a_copy_of_the_users_after_the_agents_copy_key_is_not_taken_for_the_agents():
+    """The console's Ctrl+C copies nothing; the user copies during the wait after it."""
+    fb, ex, asker, win = console_scene(answer=False)
+    fb.user_copies("前の内容")
+    sleep = ex.guard.sleep
+
+    def copy_during_the_wait(seconds):
+        if seconds == 0.3:
+            fb.user_copies("社外秘: 来期の価格表")
+        return sleep(seconds)
+
+    ex.guard.sleep = copy_during_the_wait
+    result = ex.run([{"action": "key", "text": "ctrl+c"}, {"action": "wait", "duration": 0.3}, {"action": "read_clipboard"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_READ_CLIPBOARD] and "社外秘" not in result.text
+
+
+# ---- G1: a typed space in a menu ----
+def test_a_space_typed_into_the_menu_of_a_program_is_checked_like_the_key():
+    """Space chooses the highlighted entry, 開く."""
+    fb, ex, log, asker, guard = make(ExplorerMenus(1000, 800), answer=False)
+    result = ex.run([{"action": "key", "text": "menu"}, {"action": "type", "text": " "}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and fb.typed == [] and fb.ran == []
+    assert "declined" in result.lines[1]
+
+
+# ---- V1-15: checks no test exercised ----
+def test_focus_window_closes_the_menu_the_agent_opened():
+    """Once Notepad is in front, its 貼り付け pastes into Notepad, not into the console whose menu was open."""
+    fb = ConsoleMenu(1000, 800)
+    fb.add_window("メモ - メモ帳", Rect(500, 0, 500, 800), "notepad.exe")
+    paste = fb.add_button(Rect(520, 60, 160, 24), "貼り付け(P)", role="MenuItem", color=(240, 240, 240))
+    fb.add_window("コマンド プロンプト", Rect(0, 0, 500, 800), "cmd.exe", class_name="ConsoleWindowClass")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.set_clipboard_text(CLIP)
+    result = ex.run([{"action": "key", "text": "alt+space"}, {"action": "focus_window", "text": "メモ帳"},
+                     {"action": "left_click", "coordinate": at(ex, paste.rect)}])
+    assert asker.calls == [] and not result.failed and fb.clicks() == [(*paste.rect.center, "left")]
+
+
+def test_an_approved_key_is_checked_again_before_it_is_pressed():
+    """S3: the focus moved to another control while the user read the question about 送信."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("メール", Rect(0, 0, 1000, 800), "mailer.exe")
+    fb.focused = ElementInfo(name="送信", role="Button")
+    fb, ex, log, asker, guard = make(fb)
+    asker.hook = lambda *a: setattr(fb, "focused", ElementInfo(name="完全に削除", role="Button"))
+    result = ex.run([{"action": "key", "text": "Return"}])
+    assert len(asker.calls) == 1 and fb.events_of("key_down") == [] and result.failed
+    assert "changed while the user was asked" in result.lines[0]
+
+
+def test_an_approved_run_types_nothing_when_another_terminal_came_to_the_front():
+    """S3: the other console takes commands too, but the question was about this one."""
+    fb = FakeBackend(1000, 800)
+    other = fb.add_window("管理者: コマンド プロンプト", Rect(0, 0, 300, 300), "cmd.exe", class_name="ConsoleWindowClass")
+    fb.add_window("コマンド プロンプト", Rect(0, 0, 1000, 800), "cmd.exe", class_name="ConsoleWindowClass")
+    fb, ex, log, asker, guard = make(fb)
+    asker.hook = lambda *a: fb.user_activates_window(other.handle)
+    result = ex.run([{"action": "type", "text": "dir"}, {"action": "key", "text": "Return"}])
+    assert len(asker.calls) == 1 and fb.typed == [] and fb.events_of("key_down") == [] and result.failed
+
+
+class RiskyButtonDuringDrag(FakeBackend):
+    """A risky button appears where the drag ends while the button is held."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.moves = 0
+
+    def move(self, x, y):
+        super().move(x, y)
+        if "left" in self.held_buttons:
+            self.moves += 1
+            if self.moves == 8:
+                self.add_button(Rect(700, 500, 160, 40), "完全に削除")
+
+
+def test_a_drag_whose_drop_point_becomes_a_risky_control_is_cancelled_with_esc():
+    fb, ex, log, asker, guard = make(RiskyButtonDuringDrag(1000, 800))
+    result = ex.run([{"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [780, 520]}])
+    names = [e[:2] for e in fb.events]
+    assert ("key_down", "esc") in names and names.index(("key_down", "esc")) < names.index(("up", "left"))
+    assert result.failed and "cancelled with Esc" in result.lines[0] and asker.calls == [] and fb.held_buttons == []

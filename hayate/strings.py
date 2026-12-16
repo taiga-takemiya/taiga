@@ -247,6 +247,14 @@ STEP_LOOK_AGAIN = "画面が変わったため、続きは新しい画面を確�
 STEP_NO_NEW_WINDOW = "新しいウィンドウがまだ出ていないため、続きは画面を確かめてから行います"
 # A line of the batch card: what a step types or presses, and the control it goes to.
 CARD_ON = "{what} → {name}"
+# A paste while the clipboard holds protected content (copied from a password manager or a protected app).
+CONFIRM_PRIVATE_PASTE = "保護された内容を貼り付けます"
+CONFIRM_PRIVATE_PASTE_DETAIL = (
+    "クリップボードの保護された内容（パスワード管理ソフトなどがコピーしたもの）を{where}貼り付けます。"
+    "貼り付けた内容は画面に表示され、Claude にも見えます。"
+)
+PRIVATE_PASTE_WHERE = "「{window}」に"
+PRIVATE_PASTE_NOTE = "クリップボードの内容は保護されたもの（パスワード管理ソフトなどがコピーしたもの）です。貼り付けると画面に表示され、Claude にも見えます。"
 # ---- round 2B (session) ----
 # What went wrong, in Japanese, and what to do; the technical detail goes to the log only.
 # These replace OUTCOME_ERROR, CONNECT_FAILED, DESKTOP_INIT_FAILED, DESKTOP_ERROR and LOGIN_COMMAND_HINT above.
