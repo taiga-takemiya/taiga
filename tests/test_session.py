@@ -968,20 +968,103 @@ def test_stop_during_the_reconnect_before_a_retry(rig, monkeypatch):
     assert len(rig.log.of(TaskStarted)) == 2 and len(rig.log.of(TaskFinished)) == 2
 
 
-def test_stop_or_a_new_request_right_after_submit(rig):
+def test_escape_while_a_failed_request_hands_the_desktop_back_stops_its_retry(rig, monkeypatch):
+    in_hand_back, release = threading.Event(), threading.Event()
+    executor = rig.controller._executor
+    end_task = executor.end_task
+
+    def slow_end_task():  # keys released, clipboard and IME put back: it takes a moment
+        in_hand_back.set()
+        release.wait(5)
+        end_task()
+
+    monkeypatch.setattr(executor, "end_task", slow_end_task)
+    rig.hub.query_errors.append(ConnectionError("pipe closed"))
     rig.script(click_ok)
     rig.controller.submit("OKを押して")
+    assert in_hand_back.wait(5)
+    time.sleep(0.45)  # past the grace period that ignores the Esc which closed the panel
+    rig.fb.user_holds_escape(True)
+    rig.wait(lambda: rig.controller._guard.stopped, what="Esc noticed")
+    rig.fb.user_holds_escape(False)
+    release.set()
+    done = rig.finished()
+    assert (done.task_id, done.outcome, done.summary) == (1, "stopped", S.OUTCOME_ESCAPE)
+    rig.idle()
+    assert rig.hub.sent_texts == [] and rig.pressed == []
+    nothing_ran_since(rig, 0)
+
+
+def test_escape_at_once_after_a_failed_request_is_queued_again(rig, monkeypatch):
+    gate = gate_connect(monkeypatch, rig.hub, first=1)
+    query = FakeClient.query
+
+    async def dies_a_while_later(self, prompt):
+        if self is rig.hub.clients[0]:
+            await asyncio.sleep(0.5)  # well after the submit and its grace period
+            raise ConnectionError("pipe closed")
+        await query(self, prompt)
+
+    monkeypatch.setattr(FakeClient, "query", dies_a_while_later)
+    rig.script(click_ok)
+    rig.controller.submit("OKを押して")
+    rig.wait(lambda: len(rig.hub.clients) == 2, what="the reconnect for the retry")
+    guard = rig.controller._guard
+    # The retry is the request submitted half a second ago: an Esc now is meant for it.
+    assert guard.watching and guard._ignore_escape_until < time.monotonic()
+    rig.fb.user_holds_escape(True)
+    rig.wait(lambda: guard.stopped, what="Esc noticed")
+    rig.fb.user_holds_escape(False)
+    done = rig.finished()
+    assert (done.task_id, done.outcome, done.summary) == (1, "stopped", S.OUTCOME_ESCAPE)
+    rig.idle()
+    gate.set()
+    nothing_ran_since(rig, 0)
+
+
+def hold_the_desktop(rig):
+    """Keep the desktop worker busy until the returned event is set: no request can begin before."""
+    release = threading.Event()
+    rig.controller._worker.submit(release.wait, 10)
+    return release
+
+
+def test_stop_or_a_new_request_right_after_submit(rig):
+    rig.script(click_ok)
+    release = hold_the_desktop(rig)  # "right after": however slowly this thread gets to stop()
+    rig.controller.submit("OKを押して")
     rig.controller.stop()
+    release.set()
     done = rig.finished()
     assert (done.task_id, done.outcome) == (1, "stopped")
     rig.idle()
     assert rig.hub.sent_texts == [] and rig.pressed == []
 
+    release = hold_the_desktop(rig)
     rig.controller.submit("OKを押して")
     rig.controller.submit("こんにちは")  # replaces the first before it ran
+    release.set()
     first, second = rig.finished(2), rig.finished(3)
     assert (first.task_id, first.outcome) == (2, "stopped") and (second.task_id, second.outcome) == (3, "done")
     assert len(rig.hub.sent_texts) == 1 and "こんにちは" in rig.hub.sent_texts[0]
+
+
+def test_a_stop_that_has_not_reached_the_loop_yet_is_not_reported_as_done(rig):
+    # Stop and a replacing submit number the requests they end at once, on the calling
+    # thread; the rest follows on the agent loop. A turn that sees the number first gives
+    # up unsent, and must say that it was stopped, not that it was done.
+    rig.script(click_ok)
+    release = hold_the_desktop(rig)
+    rig.controller.submit("OKを押して")
+    rig.wait(lambda: rig.controller._turn is not None, what="the turn waiting for the desktop")
+    with rig.controller._seq_lock:
+        rig.controller._stop_upto = rig.controller._submitted  # what stop() does first
+    release.set()
+    done = rig.finished()
+    assert (done.task_id, done.outcome, done.summary, done.steps) == (1, "stopped", S.OUTCOME_STOPPED, 0)
+    rig.controller.stop()  # the rest of it
+    rig.idle()
+    assert rig.hub.sent_texts == [] and list(rig.controller._history) == [("OKを押して", S.OUTCOME_STOPPED)]
 
 
 def test_stop_while_a_replaced_request_winds_down(rig, monkeypatch):
@@ -1085,6 +1168,37 @@ def test_a_replaced_batch_stuck_in_a_backend_call_does_not_go_on(rig, monkeypatc
     assert {s.task_id for s in rig.log.of(StepStarted)} == {1}
 
 
+def test_a_replaced_batch_whose_backend_call_returns_while_its_turn_winds_down_does_not_go_on(rig, monkeypatch):
+    monkeypatch.setattr(session_module, "ABANDONED_CALL_WAIT", 0.05)
+    inside, release = threading.Event(), threading.Event()
+    hit_test = rig.fb.element_at
+
+    def slow_element_at(x, y):
+        inside.set()
+        release.wait(5)
+        return hit_test(x, y)
+
+    monkeypatch.setattr(rig.fb, "element_at", slow_element_at)
+
+    @rig.script
+    async def click_and_type(client):
+        yield tool_use()
+        call = asyncio.ensure_future(rig.hub.runtime.computer({"actions": [
+            {"action": "left_click", "coordinate": [460, 320]}, {"action": "type", "text": "text of the replaced request"},
+        ]}))
+        await client.wait_interrupt()
+        call.cancel()
+        release.set()  # back from the hit test before the new request is even shown
+        await asyncio.sleep(0.3)  # Claude Code still winding the turn down
+
+    rig.script(hello)
+    rig.controller.submit("送信して")
+    assert inside.wait(5)
+    rig.controller.submit("やっぱりやめて")
+    assert rig.finished(2).outcome == "done"
+    assert rig.pressed == [] and rig.fb.typed == []
+
+
 def test_a_batch_left_behind_by_a_dead_session_stops(rig):
     @rig.script
     async def dies(client):
@@ -1170,6 +1284,62 @@ def test_a_desktop_that_stops_answering(rig, monkeypatch):
     rig.controller.submit("三回目")
     assert rig.finished(3).outcome == "done"
     assert len(rig.hub.clients) == 1 and len(rig.hub.sent_texts) == 1
+
+
+def test_stop_ends_a_stuck_first_look_at_once(rig, monkeypatch):
+    # With the real DESKTOP_TIMEOUT: Stop must not wait for it.
+    inside, release = threading.Event(), threading.Event()
+    capture = rig.fb.capture
+
+    def hung_capture(rect):
+        inside.set()
+        release.wait(30)
+        return capture(rect)
+
+    monkeypatch.setattr(rig.fb, "capture", hung_capture)
+    try:
+        rig.controller.submit("やって")
+        assert inside.wait(5)
+        started = time.monotonic()
+        rig.controller.stop()
+        done = rig.finished()
+        assert done.outcome == "stopped" and time.monotonic() - started < 2.0
+    finally:
+        release.set()
+
+
+def test_escape_while_the_request_takes_the_desktop_is_reported_as_escape(rig, monkeypatch):
+    guard = rig.controller._guard
+    in_begin, go = threading.Event(), threading.Event()
+    begin_task = guard.begin_task
+
+    def slow_begin_task(**kwargs):  # the worker is about to begin the request
+        in_begin.set()
+        go.wait(5)
+        begin_task(**kwargs)
+
+    monkeypatch.setattr(guard, "begin_task", slow_begin_task)
+    rig.script(hello)
+    time.sleep(0.45)  # past the grace period that ignores the Esc which closed the panel
+    rig.controller.submit("やって")
+    assert in_begin.wait(5)
+    rig.fb.user_holds_escape(True)
+    rig.wait(lambda: guard.stopped, what="Esc noticed")
+    rig.fb.user_holds_escape(False)
+    go.set()
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("stopped", S.OUTCOME_ESCAPE)
+    rig.idle()
+    assert rig.hub.sent_texts == []
+
+
+def test_a_confirmation_asked_after_the_request_ended_closes_itself(rig):
+    rig.controller._guard.end_task()  # the request is over (as at the end of every turn)
+    answer = []
+    asker = threading.Thread(target=lambda: answer.append(rig.controller._confirm("送信", "詳細", "model")), daemon=True)
+    asker.start()
+    asker.join(2.0)
+    assert not asker.is_alive() and answer == [False]
 
 
 def test_a_failing_first_screenshot_is_a_desktop_error(rig, monkeypatch):
@@ -1290,6 +1460,27 @@ def test_the_sdk_version_probe_is_skipped(make_rig, monkeypatch):
 
 def test_the_sign_in_check_does_not_hold_up_quitting(rig):
     assert rig.auth_threads and all(t.daemon for t in rig.auth_threads)
+
+
+def test_quitting_while_the_sign_in_check_hangs(make_rig):
+    rig = make_rig()
+    entered, never = threading.Event(), threading.Event()
+    auth = rig._auth
+
+    def hanging_auth():  # `claude auth status` that does not return
+        entered.set()
+        never.wait(30)
+        return auth()
+
+    rig.controller._auth_check = hanging_auth
+    try:
+        rig.controller.start()
+        assert entered.wait(5)
+        rig.controller.shutdown()
+        rig.controller._thread.join(1.0)
+        assert not rig.controller._thread.is_alive()
+    finally:
+        never.set()
 
 
 # ---- helpers ------------------------------------------------------------------------

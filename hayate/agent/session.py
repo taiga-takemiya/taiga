@@ -997,6 +997,11 @@ class AgentController:
     def _is_stopped(self, seq: int) -> bool:
         return seq <= self._stop_upto
 
+    def _stopped_summary(self) -> str:
+        """For a request found stopped later than its stop came: by Esc, or by Stop or a new request."""
+        guard = self._guard
+        return S.OUTCOME_ESCAPE if guard is not None and guard.reason == "escape" else S.OUTCOME_STOPPED
+
     def _announce(self, request: _Request, *, now: bool = False) -> None:
         """Tell the panel the request has started, even while it waits (for the app to start, say).
 
@@ -1095,9 +1100,12 @@ class AgentController:
             if self._queued is None and not self._is_stopped(retry.seq):
                 self._queued = retry  # the process was gone before we asked: try once more
             else:  # replaced or stopped while the turn was ending
-                self._end_request(retry, "stopped", S.OUTCOME_STOPPED)
-        if self._queued is not None and self._guard is not None:
-            self._guard.stand_by()  # Esc stops the next request while the session restarts
+                self._end_request(retry, "stopped", self._stopped_summary())
+        guard = self._guard
+        if self._queued is not None and guard is not None and not guard.watching:
+            # Esc stops the next request while the session restarts. Not again when the guard
+            # already stands by for it: that would forget an Esc pressed meanwhile.
+            guard.stand_by(grace=False)
         if self._drop_after is not None:
             (phase, detail), self._drop_after = self._drop_after, None
             client, self._client = self._client, None
@@ -1157,7 +1165,7 @@ class AgentController:
                     self._conversation_turns += 1
                     runtime.note_screenshot()
                     if self._turn_stopped(turn):
-                        await self._send_interrupt(turn)
+                        self._stopping(turn)  # stopped while it was handed over: wind it down at once
                     async for message in client.receive_response():
                         turn.last_activity = time.monotonic()
                         turn.got_message = True
@@ -1181,6 +1189,11 @@ class AgentController:
             if turn.handed_over is None:
                 # From here on the guard stops whatever is left of this request on the worker.
                 reason = guard.end_task()
+                if reason is None and self._may_retry(turn):
+                    # The same request runs again once the session has restarted. Esc must stop
+                    # it meanwhile (handing the desktop back and reconnecting take a while), and
+                    # the grace for an Esc that closed the panel belongs to the submit, not to this.
+                    guard.stand_by(grace=False)
             else:
                 # The guard stands by for the request that replaced this one, which stops what
                 # is left of this one too; it goes on watching Esc for the new request.
@@ -1192,6 +1205,13 @@ class AgentController:
 
     def _turn_stopped(self, turn: _Turn) -> bool:
         return turn.stop_event.is_set() or self._is_stopped(turn.seq) or (self._guard is not None and self._guard.stopped)
+
+    def _may_retry(self, turn: _Turn) -> bool:
+        """The process was gone before Claude had answered anything: the same request may run once more."""
+        return (
+            turn.error_kind == "connection" and not turn.got_message and turn.forced is None and turn.stopped_at is None
+            and not self._retry_used and not self._closing and not self._is_stopped(turn.seq)
+        )
 
     async def _begin_desktop(self, turn: _Turn) -> bool:
         """Start the request on the desktop worker thread, after whatever still runs there.
@@ -1499,8 +1519,10 @@ class AgentController:
     def _finish_turn(self, turn: _Turn, settings: Settings, reason: StopReason | None) -> None:
         """``reason`` is how the guard was stopped when the turn ended (a later stop is not this turn's)."""
         assert self._executor is not None and self._runtime is not None
-        if reason is None and turn.stopped_at is not None:
-            reason = "stopped"  # stopped before the guard had taken the request
+        if reason is None and (turn.stopped_at is not None or (turn.result is None and self._is_stopped(turn.seq))):
+            # Stopped before the guard had taken the request, or in the moment between the stop
+            # (or the replacing submit) and its reaching the loop: the turn gave up unanswered.
+            reason = self._guard.reason if self._guard is not None and self._guard.reason else "stopped"
         result = turn.result
         steps = self._executor.steps if turn.begun else 0
         need_login = False
@@ -1522,7 +1544,7 @@ class AgentController:
         elif turn.error_kind == "desktop":
             outcome, summary = "error", S.DESKTOP_ERROR.format(message=turn.error_text)
         elif turn.error_kind == "connection":
-            if not turn.got_message and not self._retry_used and not self._closing:
+            if self._may_retry(turn):
                 self._retry_used = True
                 # The process was gone before we asked: the same task runs once more.
                 self._retry = _Request(turn.seq, turn.text, task_id=turn.task_id, started=turn.started)

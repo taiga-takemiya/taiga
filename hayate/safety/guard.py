@@ -103,11 +103,18 @@ class RunGuard:
     def armed(self) -> bool:
         return self._armed
 
-    def stand_by(self) -> None:
+    @property
+    def watching(self) -> bool:
+        """The Esc key is watched: a request runs, or waits for its turn."""
+        return self._active
+
+    def stand_by(self, *, grace: bool = True) -> None:
         """A request waits for its turn: watch the Esc key for it, but let nothing run yet.
 
         Forgets the previous stop. ``check()`` keeps raising until ``begin_task()``, so
-        this never revives work an earlier request left behind.
+        this never revives work an earlier request left behind. Without ``grace`` the Esc
+        grace is left as it was: the request was submitted a while ago (it is run again
+        after a reconnect), so an Esc now is meant for it.
         """
         with self._lock:
             self._reason = None
@@ -118,8 +125,9 @@ class RunGuard:
             self._busy = 0
             self._gen += 1
             self._expected = None
-            # An Esc that closed our own panel just now must not stop the new task.
-            self._ignore_escape_until = time.monotonic() + self._escape_grace
+            if grace:
+                # An Esc that closed our own panel just now must not stop the new task.
+                self._ignore_escape_until = time.monotonic() + self._escape_grace
 
     def begin_task(self, *, keep_stop: bool = False) -> None:
         """A request starts to run: watch the Esc key and let ``check()`` pass.

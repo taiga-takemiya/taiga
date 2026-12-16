@@ -127,16 +127,21 @@ async def test_overlapping_calls_are_refused(h):
 
 
 async def test_an_abandoned_call_counts_as_running_until_its_batch_is_over(h, monkeypatch):
-    release = threading.Event()
+    entered, release = threading.Event(), threading.Event()
     run = h.executor.run
 
     def slow_run(*args, **kwargs):  # the batch is inside a slow backend call
+        entered.set()
         release.wait(5)
         return run(*args, **kwargs)
 
     monkeypatch.setattr(h.executor, "run", slow_run)
     call = asyncio.ensure_future(h.rt.computer({"actions": [{"action": "screenshot"}]}))
-    await asyncio.sleep(0.02)
+    for _ in range(1000):  # until the worker has taken the batch (cancelled before, it never runs)
+        if entered.is_set():
+            break
+        await asyncio.sleep(0.005)
+    assert entered.is_set()
     call.cancel()  # Claude Code abandons the call when it is interrupted
     with pytest.raises(asyncio.CancelledError):
         await call
