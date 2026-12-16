@@ -13,13 +13,14 @@ import ast
 import base64
 import ctypes
 import json
+import logging
 import os
 import struct
 import subprocess
 import sys
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Callable, Iterator
@@ -453,6 +454,8 @@ def test_prototypes_use_fixed_width_ctypes_types():
 E_ACCESSDENIED = 0x80070005
 RPC_E_CHANGED_MODE = 0x80010106
 VK_OEM_2 = 0xBF  # the "/?" key of the US layout
+BUTTON_DOWN_FLAGS = 0x0002 | 0x0008 | 0x0020  # left, right and middle button down
+MODIFIER_KEYS = frozenset({0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5})  # Shift, Ctrl, Alt, Win
 
 
 def _plain(argtype: Any, value: Any) -> Any:
@@ -507,11 +510,13 @@ class FakeClock:
         return self.now
 
     def sleep(self, seconds: float) -> None:
-        self.now += seconds
-        due = [timer for timer in self._timers if timer[0] <= self.now]
-        self._timers = [timer for timer in self._timers if timer[0] > self.now]
-        for _when, action in due:
-            action()
+        end = self.now + seconds
+        while any(when <= end for when, _action in self._timers):
+            timer = min(self._timers, key=lambda entry: entry[0])
+            self._timers.remove(timer)
+            self.now = max(self.now, timer[0])  # the action sees the time it was due at
+            timer[1]()
+        self.now = end
 
     def after(self, delay: float, action: Callable[[], None]) -> None:
         self._timers.append((self.now + delay, action))
@@ -554,8 +559,19 @@ class FakeMonitor:
 
 @dataclass
 class FakeIme:
+    """A Japanese IME.
+
+    What an unfinished composition does to input is what the checks on the Windows machines
+    showed with the Microsoft IME: typed text and key presses go into it, and a click on the
+    control below it goes to its suggestion window. That closing the IME ends the composition,
+    a moment later, is what the backend relies on and those checks have yet to confirm.
+    """
+
     open: bool = True
     hung: bool = False
+    composing: str = ""  # typed by the user and not confirmed yet
+    popup_until: float = 0.0  # the suggestion window stays on screen until then
+    taken: list[tuple] = field(default_factory=list)  # input that went to the IME, not to the application
 
 
 class FakeWindows:
@@ -650,6 +666,15 @@ class FakeWindows:
     def typed_text(self) -> str:
         return struct.pack(f"<{len(self.typed)}H", *self.typed).decode("utf-16-le")
 
+    def _focused_ime(self) -> FakeIme | None:
+        return self.imes.get(self.ime_of_window.get(self.focus, 0))
+
+    def _end_composition(self, ime: FakeIme) -> None:
+        """The IME confirms what the user typed; its suggestion window lingers a little longer."""
+        self.typed.extend(struct.unpack(f"<{len(ime.composing)}H", ime.composing.encode("utf-16-le")))
+        ime.composing = ""
+        ime.popup_until = self.clock.now + 0.03
+
     def keys(self) -> list[tuple]:
         return [event for event in self.timeline if event[0] in ("key", "char")]
 
@@ -686,9 +711,13 @@ class FakeWindows:
         return accepted
 
     def _inject(self, event: win32.INPUT) -> None:
+        ime = self._focused_ime()
+        composing = ime is not None and bool(ime.composing)
         if event.type == win32.INPUT_MOUSE:
             mouse = event.mi
             assert mouse.dwExtraInfo == win32.HAYATE_INPUT_TAG and mouse.time == 0
+            if mouse.dwFlags & BUTTON_DOWN_FLAGS and ime is not None and (composing or self.clock.now < ime.popup_until):
+                ime.taken.append(("mouse", mouse.dwFlags))
             if mouse.dwFlags & win32.MOUSEEVENTF_ABSOLUTE:
                 assert mouse.dwFlags == win32.MOUSEEVENTF_MOVE | win32.MOUSEEVENTF_ABSOLUTE | win32.MOUSEEVENTF_VIRTUALDESK
                 left, top, width, height = self.virtual
@@ -703,7 +732,10 @@ class FakeWindows:
         direction = "up" if key.dwFlags & win32.KEYEVENTF_KEYUP else "down"
         if key.dwFlags & win32.KEYEVENTF_UNICODE:
             assert key.wVk == 0 and not key.dwFlags & win32.KEYEVENTF_EXTENDEDKEY
-            if direction == "down":
+            if direction == "down" and composing:
+                ime.composing += chr(key.wScan)
+                ime.taken.append(("char", key.wScan))
+            elif direction == "down":
                 self.typed.append(key.wScan)
             self.timeline.append(("char", key.wScan, direction))
             return
@@ -711,7 +743,9 @@ class FakeWindows:
         if direction == "down":
             self.injected_down.add(key.wVk)
             self.alt_pressed = self.alt_pressed or key.wVk == win32.VK_MENU
-            if key.wVk in (win32.VK_RETURN, win32.VK_TAB):
+            if composing and key.wVk not in MODIFIER_KEYS:
+                ime.taken.append(("key", key.wVk))
+            elif key.wVk in (win32.VK_RETURN, win32.VK_TAB):
                 self.typed.append({win32.VK_RETURN: 0x0A, win32.VK_TAB: 0x09}[key.wVk])
         else:
             self.injected_down.discard(key.wVk)
@@ -771,6 +805,8 @@ class FakeWindows:
             assert wparam == win32.IMC_SETOPENSTATUS and lparam in (0, 1)
             ime.open = bool(lparam)
             self.timeline.append(("ime", "open" if lparam else "close"))
+            if not ime.open and ime.composing:
+                self.clock.after(0.02, lambda: self._end_composition(ime))
         return 1
 
     # --------------------------------------------------------------- user32: windows
@@ -1709,7 +1745,7 @@ def test_space_and_punctuation_also_bypass_the_ime(fake, backend, ime):
     assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")] * 3
 
 
-def test_the_ime_is_left_alone_for_shortcuts_and_named_keys(fake, backend, ime):
+def test_shortcuts_and_named_keys_are_pressed_with_the_ime_on(fake, backend, ime):
     backend.key_down("ctrl")
     backend.key_down("a")
     backend.key_up("a")
@@ -1717,28 +1753,41 @@ def test_the_ime_is_left_alone_for_shortcuts_and_named_keys(fake, backend, ime):
     for key in ("enter", "left", "f7", "hankaku_zenkaku"):
         backend.key_down(key)
         backend.key_up(key)
-    assert ime.open and "SendMessageTimeoutW" not in fake.calls
+    kinds = [event[0] for event in fake.timeline]
+    assert kinds[:2] == ["ime", "ime"] and set(kinds[2:]) == {"key"}  # looked after once, before the first key
+    assert ime.open and not ime.taken
 
 
 def test_a_closed_or_silent_ime_changes_nothing(fake, backend, ime):
     ime.open = False
     backend.key_down("a")
     backend.key_up("a")
-    assert [event[0] for event in fake.timeline] == ["key", "key"]
+    backend.mouse_down()
+    backend.mouse_up()
+    backend.type_text("b")
+    assert "ime" not in [event[0] for event in fake.timeline] and not ime.open
+    events = len(fake.timeline)
+    fake.clock.sleep(2)
     ime.open, ime.hung = True, True
     backend.key_down("b")
     backend.key_up("b")
-    assert ime.open and [event[0] for event in fake.timeline] == ["key"] * 4
+    backend.mouse_down()
+    backend.mouse_up()
+    assert ime.open and [event[0] for event in fake.timeline[events:]] == ["key", "key", "mouse", "mouse"]
 
 
-def test_ime_trouble_never_blocks_the_key(fake, backend, ime):
+def test_ime_trouble_never_blocks_the_input(fake, backend, ime):
     fake.missing |= {"ImmGetDefaultIMEWnd"}
     backend.key_down("a")
     backend.key_up("a")
+    backend.type_text("x")
     fake.missing |= {"GetGUIThreadInfo"}
     backend.key_down("b")
     backend.key_up("b")
-    assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up"), (0x42, "down"), (0x42, "up")]
+    backend.mouse_down()
+    backend.mouse_up()
+    assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up"), (0x78, "down"), (0x78, "up"), (0x42, "down"), (0x42, "up")]
+    assert len(fake.mouse()) == 2
 
 
 def test_the_ime_is_reopened_when_the_key_press_fails(fake, backend, ime):
@@ -1746,6 +1795,68 @@ def test_the_ime_is_reopened_when_the_key_press_fails(fake, backend, ime):
     with pytest.raises(BackendError):
         backend.key_down("a")
     assert ime.open
+
+
+def test_a_click_first_ends_what_the_user_was_composing(fake, backend, ime):
+    ime.composing = "か"  # with its suggestion window over the control that is about to be clicked
+    backend.mouse_down()
+    backend.mouse_up()
+    assert fake.typed_text() == "か" and ime.composing == ""  # confirmed, not lost
+    assert not ime.taken and ime.open  # the click reached the window, and the IME is on as the user left it
+    assert [event[:2] for event in fake.timeline] == [
+        ("ime", "close"), ("ime", "open"), ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("mouse", win32.MOUSEEVENTF_LEFTUP),
+    ]  # fmt: skip
+
+
+def test_typed_text_is_not_mixed_into_a_composition(fake, backend, ime):
+    ime.composing = "か"
+    backend.type_text("abc")
+    assert fake.typed_text() == "かabc" and not ime.taken and ime.open
+
+
+def test_a_shortcut_is_not_swallowed_by_a_composition(fake, backend, ime):
+    ime.composing = "か"
+    backend.key_down("ctrl")
+    backend.key_down("a")
+    backend.key_up("a")
+    backend.key_up("ctrl")
+    backend.key_down("enter")
+    backend.key_up("enter")
+    assert fake.typed_text() == "か\n" and not ime.taken and ime.open
+
+
+def test_a_printable_key_waits_for_the_composition_to_end(fake, backend, ime):
+    ime.composing = "か"
+    backend.key_down("a")
+    assert not ime.taken and ime.composing == "" and not ime.open
+    backend.key_up("a")
+    assert ime.open and fake.typed_text() == "か"  # the fake does not type plain keys; "か" was confirmed first
+
+
+def test_the_ime_is_looked_after_once_per_run_of_input(fake, backend, ime):
+    backend.mouse_down()
+    backend.mouse_up()
+    backend.type_text("a")
+    backend.key_down("enter")
+    backend.key_up("enter")
+    backend.mouse_down("right")
+    backend.mouse_up("right")
+    assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")]
+    fake.clock.sleep(1.5)  # the model thinks; the user has time to type again
+    ime.composing = "に"
+    backend.type_text("b")
+    assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")] * 2
+    assert fake.typed_text() == "a\nにb" and not ime.taken
+
+
+def test_each_window_gets_its_own_look_at_the_ime(fake, backend, ime):
+    backend.type_text("a")
+    fake.add_window(0x300, "Chat", thread=41)
+    fake.imes[0x901] = FakeIme(open=True, composing="も")
+    fake.ime_of_window[0x300] = 0x901
+    fake.foreground = fake.focus = 0x300  # the click before this moved the focus to another program
+    backend.type_text("b")
+    assert fake.typed_text() == "aもb" and not fake.imes[0x901].taken and fake.imes[0x901].open
 
 
 # ------------------------------------------------------------------------------- text
@@ -2441,17 +2552,41 @@ def test_com_errors_mean_no_answer(fake, backend, uia):
     assert backend.element_at(2, 2).value is None  # an empty VARIANT, not an error
 
 
-def test_a_slow_process_is_skipped_for_a_minute(fake, backend, uia):
+def test_one_slow_answer_is_forgiven(fake, backend, uia):
+    """A freshly started browser answers its first look-up slowly; its buttons must still be checked."""
+    uia.at_point[(200, 200)] = FakeElement(50000, "送信する")
+    uia.delay = 1.0
+    assert backend.element_at(200, 200).name == "送信する"  # answered, but slowly
+    uia.delay = 0.0
+    assert backend.element_at(200, 200).name == "送信する"
+    uia.delay = 1.0
+    assert backend.element_at(200, 200).name == "送信する"  # slow again, but not twice in a row
+    uia.delay = 0.0
+    assert backend.element_at(200, 200).name == "送信する"
+    assert uia.calls == 4
+
+
+def test_a_process_that_stays_slow_is_skipped_for_a_minute(fake, backend, uia):
     fake.add_window(0x200, "Sluggish", pid=5000, rect=(1000, 0, 1900, 600))
     fake.z_order.insert(0, fake.z_order.pop())
     uia.at_point.update({(1500, 300): FakeElement(50000, "Slow"), (200, 200): FakeElement(50000, "Fast")})
     uia.delay = 1.0
-    assert backend.element_at(1500, 300).name == "Slow"  # answered, but too slowly
+    assert backend.element_at(1500, 300).name == "Slow"
+    assert backend.element_at(1500, 300).name == "Slow"  # slow twice in a row
     uia.delay = 0.0
     assert backend.element_at(1500, 300) is None
     assert backend.element_at(200, 200).name == "Fast"  # other processes are unaffected
-    assert uia.calls == 2
+    assert uia.calls == 3
     fake.clock.sleep(61)
+    uia.delay = 1.0
+    assert backend.element_at(1500, 300).name == "Slow"  # asked again after a minute ...
+    assert backend.element_at(1500, 300) is None  # ... and left alone at once, because it is still slow
+    fake.clock.sleep(61)
+    uia.delay = 0.0
+    assert backend.element_at(1500, 300).name == "Slow"  # a quick answer wipes the slate clean
+    uia.delay = 1.0
+    assert backend.element_at(1500, 300).name == "Slow"
+    uia.delay = 0.0
     assert backend.element_at(1500, 300).name == "Slow"
 
 
@@ -2459,12 +2594,31 @@ def test_a_hung_process_is_skipped_for_focus_queries_too(fake, backend, uia):
     uia.focused = OSError("timeout")
     uia.delay = 1.5
     assert backend.focused_element() is None
+    assert backend.focused_element() is None  # timed out twice in a row
     uia.focused = FakeElement(50004, "Message")
     uia.delay = 0.0
-    assert backend.focused_element() is None  # the foreground process is still in the penalty box
+    assert backend.focused_element() is None  # the foreground process is in the penalty box
+    assert uia.calls == 2
     fake.add_window(0x200, "Other", pid=5000)
     fake.foreground = 0x200
     assert backend.focused_element().name == "Message"
+
+
+def test_the_log_says_a_process_is_skipped_but_not_what_was_on_screen(fake, backend, uia, caplog):
+    caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
+    fake.add_window(0x200, "Other", pid=5000, rect=(1000, 0, 1900, 600))
+    fake.z_order.insert(0, fake.z_order.pop())
+    gone = OSError("element not available")
+    uia.at_point.update({(200, 200): FakeElement(50004, "口座番号", value="1234567"), (300, 300): gone, (1500, 300): gone})
+    uia.delay = 1.0
+    backend.element_at(200, 200)
+    backend.element_at(200, 200)
+    uia.delay = 0.0
+    backend.element_at(300, 300)  # skipped: no look-up, nothing to log
+    assert [record.levelname for record in caplog.records] == ["INFO"]
+    assert "process 4000" in caplog.text and "口座番号" not in caplog.text and "1234567" not in caplog.text
+    backend.element_at(1500, 300)  # another process: asked, and the failure is noted for debugging
+    assert caplog.records[-1].levelname == "DEBUG" and "look-up failed" in caplog.records[-1].message
 
 
 # -------------------------------------------------------------------------- lifecycle

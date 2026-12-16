@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QContextMenuEvent, QGuiApplication, QKeyEvent, QPainter, QScreen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
 
 from ..config import SettingsStore
 from ..events import (
@@ -70,6 +70,7 @@ _WIDGET_MAX = 16777215  # QWIDGETSIZE_MAX
 _DRAG_SETTLE_MS = 300  # a window dragged by the window system counts as dropped after resting this long
 _DRAG_SETTLE_RETRIES = 20  # ... unless a button is still held; then it is asked again, this many times
 _DRAG_WATCH_S = 3.0  # after such a drop, a move we did not make means the drag was only resting
+_PUT_BACK_TRIES = 3  # times per showing that the panel returns to its place after the window system moved it
 
 
 def _mouse_button_down() -> bool:
@@ -201,6 +202,7 @@ class Panel(QWidget):
         self._drag_retries = 0
         self._drag_watch_until = 0.0
         self._placed: tuple[int, int] | None = None  # the top-left corner this class last put the window at
+        self._put_back_left = 0
         self._in_relayout = False
         self._relayout_again = False
         self._menu: QMenu | None = None
@@ -241,6 +243,9 @@ class Panel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(1, 1, 1, 1)  # the border
         root.setSpacing(0)
+        # The window gets its size from _apply_layout() and from nowhere else: the layout must not
+        # give it a minimum size of its own (see also hasHeightForWidth()).
+        root.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self._full = QWidget()
         self._bar = _Bar()
         self._bar.hide()
@@ -358,8 +363,8 @@ class Panel(QWidget):
     def avoid(self, points: list[tuple[int, int]]) -> bool:
         """Move away if one of these physical-pixel points is under (or close to) the panel."""
         boxes = coords.screen_boxes()
-        if not self.isVisible() or not points or not boxes:
-            return False
+        if not self.isVisible() or not points or not boxes or self._drag_offset is not None:
+            return False  # (while the user drags the panel it stays in the user's hand)
         frame = self.frameGeometry()
         box = coords.box_for_logical(boxes, frame.center().x(), frame.center().y())
         if not self._blocked(box, frame.x(), frame.y(), frame.width(), frame.height(), points):
@@ -908,6 +913,7 @@ class Panel(QWidget):
             self._placed = (x, y)
         if (frame.x(), frame.y(), frame.width(), frame.height()) != (x, y, width, height):
             # One move-and-resize instead of two steps, so the anchored corner never jumps.
+            refresh_layout(self.layout())  # the new size meets a layout that knows the new content
             self.setMinimumSize(0, 0)
             self.setMaximumSize(_WIDGET_MAX, _WIDGET_MAX)
             self.setGeometry(x, y, width, height)
@@ -1070,22 +1076,37 @@ class Panel(QWidget):
         self._relayout()
 
     # ================================================================= Qt events
+    def hasHeightForWidth(self) -> bool:
+        """Always False, although the layout wraps text.
+
+        On Windows, Qt passes every new size of a top-level window that says True here
+        through ``QLayout.closestAcceptableSize()`` and uses the answer instead. That answer
+        comes from sizes the layout has cached, which lag behind the content when the panel
+        sizes itself (the window then stays too tall, or grows past its height limit).
+        The panel works out its own height.
+        """
+        return False
+
     def moveEvent(self, event: object) -> None:
         super().moveEvent(event)
         if self._system_drag:
             self._drag_retries = 0
             self._drag_timer.start()
-        elif (
-            self._drag_offset is None and (self.x(), self.y()) != self._placed
-            and time.monotonic() < self._drag_watch_until
-        ):
-            # Moved again, and not by us: the drag only rested (where Qt cannot see the button).
-            self._drag_offset, self._system_drag = QPoint(), True
-            self._drag_retries = 0
-            self._drag_timer.start()
+        elif self._drag_offset is None and self._placed is not None and (self.x(), self.y()) != self._placed:
+            if time.monotonic() < self._drag_watch_until:
+                # Moved again, and not by us: the drag only rested (where Qt cannot see the button).
+                self._drag_offset, self._system_drag = QPoint(), True
+                self._drag_retries = 0
+                self._drag_timer.start()
+            elif self._put_back_left > 0:
+                # The window system put the panel somewhere else (X11 window managers sometimes
+                # do when a window is first shown): back to its place, but without a fight.
+                self._put_back_left -= 1
+                self._relayout_timer.start()
 
     def showEvent(self, event: object) -> None:
         super().showEvent(event)
+        self._put_back_left = _PUT_BACK_TRIES
         self._sync_focus_mode()
         self._relayout()
 

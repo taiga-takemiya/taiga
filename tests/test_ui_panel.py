@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QInputMethodEvent, QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QLayout, QWidget
 
 from hayate.config import SettingsStore
 from hayate.events import (
     AssistantDelta, AssistantText, ConfirmRequested, Notice, Phase, PhaseChanged, PointerFeedback, QuestionAsked,
     RequestClosed, SessionReady, StepFinished, StepStarted, TaskFinished, TaskStarted, UsageChanged,
 )
-from hayate.ui import coords, feed, strings as S, theme
+from hayate.ui import coords, feed, panel as panel_module, strings as S, theme
 from hayate.ui.coords import ScreenBox
 from hayate.ui.feed import FeedModel
 from hayate.ui.panel import Panel
@@ -1538,6 +1538,46 @@ def test_with_everything_open_on_a_small_screen_the_notice_and_then_the_card_giv
     assert nothing_squeezed(panel)
 
 
+def test_the_window_system_gets_no_reason_to_change_the_size_the_panel_asks_for(make, screens, monkeypatch):
+    """On Windows, Qt replaces the size requested for a top-level window whose widget reports
+    hasHeightForWidth() by QLayout.closestAcceptableSize() (QWindowsWindow::handleGeometryChanging).
+    That answer comes from cached layout sizes, and it left the panel taller than its limit on the
+    Windows machines. The same question is asked here for every size the panel sets."""
+    changed = []
+    original = Panel.setGeometry
+
+    def set_geometry(self, x, y, width, height):
+        if self.isVisible():
+            size = QLayout.closestAcceptableSize(self, QSize(width, height))
+            if (size.width(), size.height()) != (width, height):
+                changed.append(((width, height), (size.width(), size.height())))
+        return original(self, x, y, width, height)
+
+    monkeypatch.setattr(Panel, "setGeometry", set_geometry)
+    screens(LAPTOP)
+    voice = FakeVoice()
+    panel, _actions, _store = make(voice=voice)
+    assert not panel.hasHeightForWidth()  # so Windows does not even ask
+    idle(panel)
+    fill(panel, voice)  # hits the height limit
+    settle()
+    panel._voice_prompt.close_button.click()  # shrinks
+    panel._notice.close_button.click()
+    panel._edit.setPlainText("")
+    settle()
+    panel.handle_event(RequestClosed(3))
+    finish(panel, 1, "done", "終わりました。")
+    settle()
+    panel._mic.click()  # grows, then shrinks again
+    voice.set("downloading")
+    voice.set("ready")
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, "サインインしてください。" * 20))
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    settle()
+    assert changed == []  # ... and the layout would not have objected either
+    assert panel.height() <= Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
+
+
 def test_feed_and_card_have_their_own_limits_on_a_large_screen(make, screens):
     screens(ScreenBox(0, 0, 3840, 2160, 1.0, None, True))
     panel, _actions, _store = make(compact_while_working=False)
@@ -1821,26 +1861,163 @@ def test_refresh_settings_applies_a_changed_position_and_compact_mode(make):
     assert panel._view == "bar"
 
 
-def test_system_move_ends_when_the_window_stops_and_the_button_is_up(make, qtbot, monkeypatch):
-    panel, _actions, store = make()
-    idle(panel)
-    monkeypatch.setattr(Panel, "_begin_system_move", lambda self: True)  # the window system drags for us
+def system_drag(panel: Panel, monkeypatch, *, held: list[bool] | None = None) -> None:
+    """Start a drag that the window system runs: press on the header and move past the threshold."""
+    monkeypatch.setattr(Panel, "_begin_system_move", lambda self: True)
+    if held is not None:
+        monkeypatch.setattr(panel_module, "_mouse_button_down", lambda: held[0])
     header = panel._header
     origin = header.mapToGlobal(QPoint(120, 20))
     mouse(header, QEvent.Type.MouseButtonPress, origin, LEFT, LEFT)
     mouse(header, QEvent.Type.MouseMove, origin + QPoint(-40, -40), Qt.MouseButton.NoButton, LEFT)
     assert panel._system_drag
+
+
+def release(panel: Panel) -> None:
+    header = panel._header
+    mouse(header, QEvent.Type.MouseButtonRelease, header.mapToGlobal(QPoint(80, 20)), LEFT, Qt.MouseButton.NoButton)
+
+
+def test_system_move_ends_when_the_window_rests_and_no_button_is_held(make, qtbot, monkeypatch):
+    panel, _actions, store = make()
+    idle(panel)
+    system_drag(panel, monkeypatch, held=[False])
     panel.move(300, 200)  # what the window system does; no release event reaches the widget
     assert store.get().panel_pos is None
     qtbot.waitUntil(lambda: store.get().panel_pos is not None, timeout=3000)
     assert store.get().panel_anchor == "tl" and store.get().panel_pos == [300, 200]
+    assert not panel._system_drag and panel._drag_offset is None and not panel._drag_timer.isActive()
+
+
+def test_system_move_is_not_over_while_a_button_is_held(make, qtbot, monkeypatch):
+    panel, _actions, store = make()
+    idle(panel)
+    held = [True]
+    system_drag(panel, monkeypatch, held=held)
+    panel.move(300, 200)
+    qtbot.wait(750)  # resting, but the user still holds the window
+    assert panel._system_drag and store.get().panel_pos is None
+    panel.move(1700, 900)  # ... and goes on, past the screen edge
+    held[0] = False
+    qtbot.waitUntil(lambda: store.get().panel_pos is not None, timeout=3000)
+    assert inside(panel, FULL_HD.available)
+    assert store.get().panel_anchor == "br" and store.get().panel_pos == list(corner(panel, "br"))
+
+
+def test_a_release_reported_before_anything_moved_does_not_end_a_system_move(make, qtbot, monkeypatch):
+    """X11: Qt sees the button come up the moment the window manager takes the drag over."""
+    panel, _actions, store = make()
+    idle(panel)
+    system_drag(panel, monkeypatch, held=[False])
+    release(panel)
+    assert panel._system_drag and store.get().panel_pos is None  # not settled at the old place
+    panel.move(300, 200)
+    qtbot.waitUntil(lambda: store.get().panel_pos is not None, timeout=3000)
+    assert store.get().panel_pos == [300, 200]
+
+
+def test_a_release_after_the_window_moved_ends_a_system_move_at_once(make, monkeypatch):
+    """Windows: Qt reports the release when the window system has finished the drag."""
+    panel, _actions, store = make()
+    idle(panel)
+    system_drag(panel, monkeypatch, held=[True])  # whatever the buttons say
+    panel.move(300, 200)
+    release(panel)
     assert not panel._system_drag and not panel._drag_timer.isActive()
+    assert store.get().panel_anchor == "tl" and store.get().panel_pos == [300, 200]
+
+
+def test_a_system_move_that_only_rested_goes_on(make, qtbot, monkeypatch):
+    """Where the buttons cannot be seen, a rest looks like the end; moving on must still count."""
+    panel, _actions, store = make()
+    idle(panel)
+    system_drag(panel, monkeypatch, held=[False])
+    panel.move(300, 200)
+    qtbot.waitUntil(lambda: store.get().panel_pos == [300, 200], timeout=3000)
+    QWidget.move(panel, 900, 500)  # the window system moves it further
+    assert panel._system_drag
+    qtbot.waitUntil(lambda: not panel._system_drag, timeout=3000)
+    assert corner(panel, store.get().panel_anchor) == tuple(store.get().panel_pos)
+    assert panel.geometry().topLeft() == QPoint(900, 500)
+
+
+def test_content_that_changes_during_a_drag_does_not_pull_the_panel_back(make, monkeypatch):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    system_drag(panel, monkeypatch, held=[True])
+    panel.move(300, 200)
+    height = panel.height()
+    start(panel)  # the feed appears: the window grows where the user holds it
+    assert panel.height() > height
+    assert panel.geometry().topLeft() == QPoint(300, 200)
+    release(panel)
+    assert panel.geometry().topLeft() == QPoint(300, 200)
+
+
+def test_a_move_by_the_window_system_outside_a_drag_is_undone(make, qtbot):
+    """Some X11 window managers place a window themselves when it is first shown."""
+    panel, _actions, store = make()
+    idle(panel)
+    home = panel.geometry()
+    QWidget.move(panel, 0, 0)
+    qtbot.waitUntil(lambda: panel.geometry() == home, timeout=2000)
+    assert store.get().panel_pos is None  # nothing was saved: it was not the user
+    for _ in range(5):  # ... but the panel does not fight a window system that insists
+        QWidget.move(panel, 0, 0)
+        qtbot.wait(120)
+    assert panel.geometry().topLeft() == QPoint(0, 0)
+    panel.handle_event(Notice("info", "お知らせ"))  # the next layout puts it where it belongs
+    assert corner(panel, "br") == (home.right() + 1, home.bottom() + 1)
+
+
+def test_mouse_button_state_comes_from_qt_off_windows(make, qtbot):
+    panel, _actions, _store = make()
+    assert panel_module._mouse_button_down() is False
+    qtbot.mousePress(panel._header, LEFT)
+    assert panel_module._mouse_button_down() is True
+    qtbot.mouseRelease(panel._header, LEFT)
+    assert panel_module._mouse_button_down() is False
+
+
+def test_mouse_button_state_is_asked_of_windows_itself(monkeypatch):
+    """The Windows branch with a stand-in for user32 (the real call only exists there)."""
+    from types import SimpleNamespace
+
+    down: set[int] = set()
+    asked: list[int] = []
+
+    def get_async_key_state(vk: int) -> int:
+        asked.append(vk)
+        return -32768 if vk in down else 0  # SHORT with the top bit set = held
+
+    monkeypatch.setattr(panel_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(panel_module, "ctypes", SimpleNamespace(windll=SimpleNamespace(user32=SimpleNamespace(GetAsyncKeyState=get_async_key_state))))
+    assert panel_module._mouse_button_down() is False
+    assert asked == [0x01, 0x02]  # left and right: the buttons may be swapped
+    down.add(0x02)
+    assert panel_module._mouse_button_down() is True
+    down.clear()
+    down.add(0x01)
+    assert panel_module._mouse_button_down() is True
+    # If the call is not there after all, Qt's idea of the buttons is used.
+    monkeypatch.setattr(panel_module, "ctypes", SimpleNamespace())
+    assert panel_module._mouse_button_down() is False
 
 
 # ================================================================================== avoid
 def grown_rect(panel: Panel, margin: int = 24):
     g = panel.geometry()
     return coords.rect_to_native(coords.screen_boxes()[0], g.x() - margin, g.y() - margin, g.width() + 2 * margin, g.height() + 2 * margin)
+
+
+def test_avoid_leaves_the_panel_in_the_users_hand_during_a_drag(make, monkeypatch):
+    panel, _actions, _store = make()
+    idle(panel)
+    system_drag(panel, monkeypatch, held=[True])
+    panel.move(300, 200)
+    assert panel.avoid([(400, 250)]) is False  # honest: it did not move
+    assert panel.geometry().topLeft() == QPoint(300, 200)
+    release(panel)
 
 
 def test_avoid_moves_away_from_a_point_under_the_panel(make):

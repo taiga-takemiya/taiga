@@ -95,12 +95,19 @@ def wants_parent(role: str, name: str) -> bool:
 
 
 class UiaClient:
-    """IUIAutomation for the thread that created it, with a time budget per process."""
+    """IUIAutomation for the thread that created it, with a time budget per process.
+
+    The look-ups run before every click, so a process that keeps answering slowly is left
+    alone for a while. One slow answer is forgiven: a program prepares its accessibility
+    data on the first request, and on the test machines a freshly started browser lost the
+    check of its buttons for a whole minute that way.
+    """
 
     def __init__(self, automation: Any, point_type: Any) -> None:
         self._automation = automation
         self._walker = automation.ControlViewWalker
         self._point_type = point_type
+        self._slow: set[int] = set()  # processes whose latest answer was slow
         self._skip_until: dict[int, float] = {}
 
     def element_at(self, x: int, y: int, pid: int) -> ElementInfo | None:
@@ -123,10 +130,16 @@ class UiaClient:
             element = find()
             info = self._describe(element) if element else None
         except Exception:  # COM errors, timeouts, elements that vanished: all mean "no answer"
+            log.debug("UI Automation look-up failed", exc_info=True)
             info = None
-        if time.monotonic() - started > SLOW_QUERY_S:
-            # These look-ups run before every click; a process this slow would stall the agent.
+        elapsed = time.monotonic() - started
+        if elapsed <= SLOW_QUERY_S:
+            self._slow.discard(pid)
+        elif pid in self._slow:  # slow twice in a row, and again whenever it is still slow afterwards
             self._skip_until[pid] = time.monotonic() + SKIP_SLOW_PROCESS_S
+            log.info("UI Automation took %.1f s for process %d again; skipping it for %.0f s", elapsed, pid, SKIP_SLOW_PROCESS_S)
+        else:
+            self._slow.add(pid)
         return info
 
     def _describe(self, element: Any) -> ElementInfo:

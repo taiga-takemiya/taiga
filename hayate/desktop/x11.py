@@ -55,6 +55,7 @@ _SPARE_LIMIT = 16  # key codes borrowed at most
 _SETTLE = 0.25  # s a borrowed key code rests before it is rebound, when the client cannot confirm
 _PING_TIMEOUT = 1.0  # s the focused client gets to confirm that it has caught up
 _FOCUS_TIMEOUT = 0.5  # s a window manager gets to activate a window
+_CLICK_TIMEOUT = 0.3  # s a window manager gets to pass a click on to the application
 _SELECTION_TIMEOUT = 0.5  # s a clipboard owner gets to answer
 _HELPER_TIMEOUT = 10.0  # s the clipboard child gets for one command
 _CLOSE_TIMEOUT = 2.0  # s close() waits for a call that is still running on another thread
@@ -225,6 +226,7 @@ class _Keyboard:
         self._bound: dict[int, _Spare] = {}
         self._owner: Any = None  # window that tells other instances this one is alive
         self._held: dict[str, _HeldKey] = {}
+        self._released_last = 0  # key code of the last key that went up
         self._ping_serial = int(time.time() * 1000) & 0x3FFFFFFF
         self._deaf: set[int] = set()  # windows that advertise _NET_WM_PING but did not answer
 
@@ -243,7 +245,7 @@ class _Keyboard:
         shifted = shifted and "shift" not in self._held
         if shifted and not self._borrowing_shift():
             self._fake(X.KeyPress, self._shift_code)
-        self._fake(X.KeyPress, keycode)
+        self._tap_down(keycode)
         self._held[key] = _HeldKey(keycode, shifted, spare)
         if spare is not None:
             spare.pinned = True
@@ -268,6 +270,7 @@ class _Keyboard:
             keycode = held.keycode
         if not (keycode == self._shift_code and self._borrowing_shift()):
             self._fake(X.KeyRelease, keycode)
+            self._released_last = keycode
         if held is not None:
             if held.spare is not None:
                 held.spare.pinned = False
@@ -330,7 +333,6 @@ class _Keyboard:
         layout = self._tables[group]
         capacity = sum(not spare.pinned for spare in self._spares or ())
         position = 0
-        previous = 0  # key code sent last
         while position < len(keysyms):
             # Take as many keys as the borrowed key codes can serve without being rebound.
             wanted: list[int] = []
@@ -352,13 +354,11 @@ class _Keyboard:
                 shifted = shifted and not shift_down
                 if shifted:
                     self._fake(X.KeyPress, self._shift_code)
-                # A press that follows the release of the same key at the same instant looks
-                # like auto-repeat to toolkits, so keep the two a millisecond apart.
-                self._fake(X.KeyPress, keycode, 1 if keycode == previous else 0)
+                self._tap_down(keycode)
                 self._fake(X.KeyRelease, keycode)
                 if shifted:
                     self._fake(X.KeyRelease, self._shift_code)
-                previous = keycode
+                self._released_last = keycode
             self._sync()
             now = time.monotonic()
             for spare in spares.values():
@@ -370,6 +370,11 @@ class _Keyboard:
             self._fake(X.KeyPress, self._lock_code)
             self._fake(X.KeyRelease, self._lock_code)
             self._sync()
+
+    def _tap_down(self, keycode: int) -> None:
+        # A press that follows the release of the same key at the same instant looks like
+        # auto-repeat to toolkits, so have the server keep the two a millisecond apart.
+        self._fake(X.KeyPress, keycode, 1 if keycode == self._released_last else 0)
 
     def _fake(self, kind: int, keycode: int, delay: int = 0) -> None:
         self._d.xtest_fake_input(kind, keycode, delay)
@@ -603,13 +608,13 @@ class _ClipboardProcess:
     """
 
     def __init__(self, display_name: str) -> None:
-        if getattr(sys, "frozen", False):
-            # sys.executable is the application itself there; starting it would open a second instance.
+        if getattr(sys, "frozen", False) or not sys.executable:
+            # In a frozen build sys.executable is the application itself; starting it would open a second instance.
             raise BackendError("The clipboard is not available in this build.")
         code = f"import sys; sys.path.insert(0, sys.argv[1]); from {__name__} import _serve_clipboard; _serve_clipboard()"
         try:
             self._process = subprocess.Popen(
-                [sys.executable, "-c", code, _IMPORT_ROOT],
+                [sys.executable, "-P", "-c", code, _IMPORT_ROOT],  # -P: do not import from the working directory
                 env={**os.environ, "DISPLAY": display_name},
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 bufsize=0, start_new_session=True,
@@ -1069,7 +1074,8 @@ class X11Backend(DesktopBackend):
 
     def _close_screenshots(self) -> None:
         if self._screenshots is not None:
-            with contextlib.suppress(ScreenShotError, OSError):
+            # mss before 10.2 keeps its handles per thread and fails when another thread closes it.
+            with contextlib.suppress(Exception):
                 self._screenshots.close()
             self._screenshots = None
 
@@ -1111,15 +1117,24 @@ class X11Backend(DesktopBackend):
     @_operation
     def mouse_down(self, button: MouseButton = "left") -> None:
         physical = self._physical_button(self._logical_button(button))
-        self._display.xtest_fake_input(X.ButtonPress, physical)
+        # Qt and Chromium do not count a press as a second click when it carries the time stamp
+        # of the first, so have the server put a millisecond between a press and what came before.
+        self._display.xtest_fake_input(X.ButtonPress, physical, 1)
         self._buttons_down[button] = physical
         self._sync()
 
     @_operation
     def mouse_up(self, button: MouseButton = "left") -> None:
-        physical = self._buttons_down.pop(button, 0) or self._physical_button(self._logical_button(button))
+        logical = self._logical_button(button)
+        physical = self._buttons_down.pop(button, 0) or self._physical_button(logical)
         self._display.xtest_fake_input(X.ButtonRelease, physical)
         self._sync()
+        # A window manager that looks at clicks first (to focus or raise the window) keeps the
+        # pointer frozen until it has decided, and the release waits in a queue. Keys sent now
+        # would reach the application before the click, so wait until the release has happened.
+        deadline = time.monotonic() + _CLICK_TIMEOUT
+        while self._root.query_pointer().mask & (X.Button1Mask << (logical - 1)) and time.monotonic() < deadline:
+            time.sleep(0.001)
 
     @_operation
     def scroll(self, dx: int, dy: int) -> None:

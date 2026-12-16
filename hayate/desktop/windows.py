@@ -55,6 +55,8 @@ _CLIPBOARD_RETRY_S = 0.03
 _TEXT_BATCH = 100  # typing steps per SendInput call; each step is a key-down and a key-up
 _IME_TIMEOUT_MS = 100
 _IME_REOPEN_DELAY_S = 0.03
+_IME_SETTLE_S = 0.1  # for a composition to end and the IME's suggestion window to leave the screen
+_IME_QUIET_S = 1.0  # agent input closer together than this leaves the user no time to type
 _RESTORE_WAIT_S = 0.5
 _FOREGROUND_WAIT_S = 0.6
 _HUNG_PROBE_MS = 200
@@ -130,6 +132,7 @@ class WindowsBackend(DesktopBackend):
         self._mss: Any = None
         self._last_input = UserInput(self._cursor() or (0, 0))
         self._held: dict[str, _Press] = {}
+        self._ime_seen: tuple[int, float] = (0, 0.0)  # IME window the agent last dealt with, and when
         self._out_of_reach: _TimedCache[bool] = _TimedCache(_PROCESS_CACHE_S)
         self._process_names: _TimedCache[str] = _TimedCache(_PROCESS_CACHE_S)
         self._start_apps: list[tuple[str, str]] | None = None
@@ -327,6 +330,7 @@ class WindowsBackend(DesktopBackend):
 
     def mouse_down(self, button: MouseButton = "left") -> None:
         down, _up = win32.button_flags(button, self._buttons_swapped())
+        self._finish_composition()  # the IME's suggestion window may cover the very spot to click
         self._check_pointer_target()
         self._send([win32.mouse_input(down)])
 
@@ -362,6 +366,8 @@ class WindowsBackend(DesktopBackend):
         press = self._plan_press(key)
         if (key == "space" or len(key) == 1) and not self._agent_modifiers() & {"ctrl", "alt", "win"}:
             press.ime_window = self._close_ime()  # an open IME would start a composition
+        else:
+            self._finish_composition()
         try:
             self._send(press.down_events())
         except BackendError:
@@ -386,6 +392,7 @@ class WindowsBackend(DesktopBackend):
             return
         self._wait_for_user_modifiers()
         self._check_keyboard_target()
+        self._finish_composition()
         layout = self._keyboard_layout()
         for batch in win32.batch_text_events(steps, _TEXT_BATCH):
             events: list[win32.INPUT] = []
@@ -463,23 +470,56 @@ class WindowsBackend(DesktopBackend):
         elif not self._on_default_desktop():
             raise BackendError(_LOCKED)
 
-    def _close_ime(self) -> int:
-        """Close the IME of the focused control if it is open; returns its window, else 0.
+    # The IME steps are best effort by design: whatever goes wrong in them, the input itself
+    # must still happen.
+    def _finish_composition(self) -> None:
+        """End what the user was typing through an IME before the agent clicks or types.
 
-        Best effort by design: whatever goes wrong here, the key press itself must still happen.
+        Seen with the Japanese IME on the test machines: while a composition is unfinished,
+        typed text and shortcuts such as Ctrl+A go into it, and a click on the control below
+        does not arrive. Closing the IME ends the composition; it is switched on again
+        afterwards because that is how the user left it, and idle it lets typed text through.
         """
         try:
-            info = win32.GUITHREADINFO()
-            info.cbSize = ctypes.sizeof(info)
-            focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
-            target = focus or self._user32.GetForegroundWindow()
-            ime = win32.imm32().ImmGetDefaultIMEWnd(target) if target else None
+            ime = self._focused_ime()
+            if ime and self._user_may_have_typed(ime) and self._ime_control(ime, win32.IMC_GETOPENSTATUS, 0):
+                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 0)
+                time.sleep(_IME_SETTLE_S)
+                self._ime_control(ime, win32.IMC_SETOPENSTATUS, 1)
+        except Exception:
+            pass
+
+    def _close_ime(self) -> int:
+        """Close the IME of the focused control if it is open; returns its window, else 0."""
+        try:
+            ime = self._focused_ime()
+            unfinished = bool(ime) and self._user_may_have_typed(ime)
             if ime and self._ime_control(ime, win32.IMC_GETOPENSTATUS, 0):
                 self._ime_control(ime, win32.IMC_SETOPENSTATUS, 0)
+                if unfinished:
+                    time.sleep(_IME_SETTLE_S)
                 return ime
         except Exception:
             pass
         return 0
+
+    def _focused_ime(self) -> int:
+        """The IME window serving the control that has the keyboard focus; 0 without one."""
+        info = win32.GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        focus = info.hwndFocus if self._user32.GetGUIThreadInfo(0, ctypes.byref(info)) else None
+        target = focus or self._user32.GetForegroundWindow()
+        return (win32.imm32().ImmGetDefaultIMEWnd(target) if target else None) or 0
+
+    def _user_may_have_typed(self, ime: int) -> bool:
+        """Whether the user had time to start a composition since the agent last used this IME.
+
+        Keeps a run of clicks and keystrokes from switching the IME off and on at every step.
+        """
+        now = time.monotonic()
+        last_ime, last_time = self._ime_seen
+        self._ime_seen = (ime, now)
+        return ime != last_ime or now - last_time > _IME_QUIET_S
 
     def _open_ime(self, ime: int) -> None:
         if ime:
