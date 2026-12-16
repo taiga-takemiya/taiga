@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from . import win32
@@ -84,6 +85,14 @@ PLACEHOLDER_PANE_NAMES = frozenset({"", "Chrome Legacy Window"})
 #: part stands for the entry when the entry has an item type: that is what opening it opens.
 ITEM_ROLES = frozenset({"ListItem", "DataItem"})
 ITEM_PART_ROLES = frozenset({"", "Text", "Image", "Edit"})
+
+#: Explorer does not name the type of its entries itself (ItemType stayed empty on the test
+#: machines), but its details view shows the type column of each entry as a child of it, with
+#: the text ("Windows バッチ ファイル") as its value. The column is recognised by the property it
+#: shows or, failing that, by its name.
+TYPE_COLUMN_IDS = frozenset({"System.ItemTypeText"})
+TYPE_COLUMN_NAMES = frozenset({"type", "種類"})
+_COLUMN_LIMIT = 16  # children of an entry looked at for its type column
 
 _VALUE_ROLES = frozenset({"Edit", "ComboBox"})
 _UIA_VALUE_VALUE_PROPERTY = 30045  # UIA_ValueValuePropertyId
@@ -225,7 +234,8 @@ class UiaClient:
         """The element, or its parent when that is what the user sees as the control.
 
         An unnamed passive element is probably the inside of a button. Under a point, a part
-        of a list entry with an item type stands for the entry (``ITEM_PART_ROLES``).
+        of a list entry with an item type stands for the entry (``ITEM_PART_ROLES``). A list
+        entry that names no item type gets the one its type column shows.
         """
         info = _read(element)
         inside = wants_parent(info.role, info.name)
@@ -234,10 +244,35 @@ class UiaClient:
             parent = self._walker.GetParentElement(element)
             role = role_for_control_type(int(parent.CurrentControlType)) if parent else ""
             if (inside and role in ACTIONABLE_ROLES) or (part and role in ITEM_ROLES):
-                parent_info = _read(parent)
+                parent_info = self._with_type_column(parent, _read(parent))
                 if inside or parent_info.item_type:
                     return parent_info
-        return info
+        return self._with_type_column(element, info)
+
+    def _with_type_column(self, element: Any, info: ElementInfo) -> ElementInfo:
+        """``info`` of a list entry that names no item type, with the text of its type column."""
+        if info.item_type or info.role not in ITEM_ROLES:
+            return info
+        item_type = self._type_column(element)
+        return replace(info, item_type=item_type) if item_type else info
+
+    def _type_column(self, entry: Any) -> str:
+        """The text in the type column of a list entry; "" where it shows none (a view without columns).
+
+        Best effort, like the item type itself: a failure here must not cost the answer.
+        """
+        try:
+            child = self._walker.GetFirstChildElement(entry)
+            for _ in range(_COLUMN_LIMIT):
+                if not child:
+                    break
+                if _is_type_column(child):
+                    text = child.GetCurrentPropertyValue(_UIA_VALUE_VALUE_PROPERTY)
+                    return text.strip()[:_TEXT_LIMIT] if isinstance(text, str) else ""
+                child = self._walker.GetNextSiblingElement(child)
+        except Exception:
+            log.debug("The type column of a list entry could not be read", exc_info=True)
+        return ""
 
 
 def _read(element: Any) -> ElementInfo:
@@ -258,6 +293,17 @@ def _read(element: Any) -> ElementInfo:
         is_password=is_password,
         item_type=_item_type(element),
     )
+
+
+def _is_type_column(element: Any) -> bool:
+    try:
+        automation_id = element.CurrentAutomationId
+    except Exception:  # then the name decides
+        automation_id = None
+    if isinstance(automation_id, str) and automation_id in TYPE_COLUMN_IDS:
+        return True
+    name = element.CurrentName
+    return isinstance(name, str) and name.strip().casefold() in TYPE_COLUMN_NAMES
 
 
 def _item_type(element: Any) -> str:

@@ -2760,8 +2760,10 @@ class FakeElement:
         )
         self.value = properties.get("value")
         self.item_type: Any = properties.get("item_type", "")  # an exception: reading it fails
+        self.automation_id: Any = properties.get("automation_id", "")  # likewise
         self.parent: FakeElement | None = properties.get("parent")
         self.first_child: FakeElement | None = properties.get("child")
+        self.next_sibling: FakeElement | None = properties.get("next")
         self.value_reads = 0
 
     @property
@@ -2769,6 +2771,12 @@ class FakeElement:
         if isinstance(self.item_type, Exception):
             raise self.item_type
         return self.item_type
+
+    @property
+    def CurrentAutomationId(self) -> Any:
+        if isinstance(self.automation_id, Exception):
+            raise self.automation_id
+        return self.automation_id
 
     def GetCurrentPropertyValue(self, property_id: int) -> Any:
         assert property_id == 30045
@@ -2786,18 +2794,27 @@ class FakeAutomation:
         self.answers: list[Any] = []  # the next answers (elements or exceptions), before the usual ones
         self.calls = 0
         self.child_queries = 0
+        self.sibling_queries = 0
         # Chromium: the first request starts building the accessibility tree, which exists
         # ``build_time`` later; until then every answer is ``placeholder``.
         self.build_time: float | None = None
         self.built_at: float | None = None
         self.placeholder: Any = FakeElement(50030, "", box=(1000, 80, 1900, 600))  # an empty document
         self.ControlViewWalker = SimpleNamespace(
-            GetParentElement=lambda element: element.parent, GetFirstChildElement=self._first_child
+            GetParentElement=lambda element: element.parent,
+            GetFirstChildElement=self._first_child,
+            GetNextSiblingElement=self._next_sibling,
         )
 
     def _first_child(self, element: FakeElement) -> Any:
         self.child_queries += 1
         return element.first_child
+
+    def _next_sibling(self, element: FakeElement) -> Any:
+        self.sibling_queries += 1
+        if isinstance(element.next_sibling, Exception):
+            raise element.next_sibling
+        return element.next_sibling
 
     def _answer(self, found: Any) -> Any:
         self.calls += 1
@@ -2987,6 +3004,102 @@ def test_controls_in_a_list_entry_and_parts_of_entries_without_a_type_are_report
     assert (backend.element_at(4, 4).name, backend.element_at(4, 4).role) == ("report", "ListItem")
     uia.at_point[(5, 5)] = FakeElement(50020, "a typed label outside any entry", item_type="note")
     assert (backend.element_at(5, 5).role, backend.element_at(5, 5).item_type) == ("Text", "note")
+
+
+def explorer_row(name: str = "tool", columns: list[tuple[Any, str, Any]] | None = None) -> tuple[FakeElement, list[FakeElement]]:
+    """An entry of Explorer's details view as the test machines showed it: no item type of its own,
+    and a child per column (automation id, column name, text) with the text as its value."""
+    if columns is None:
+        columns = [
+            ("System.ItemNameDisplay", "Name", name),
+            ("System.DateModified", "Date modified", "‎12/‎16/‎2026 5:25 AM"),
+            ("System.ItemTypeText", "Type", "Windows バッチ ファイル"),
+            ("System.Size", "Size", "1 KB"),
+        ]
+    entry = FakeElement(50007, name, box=(304, 223, 902, 245))
+    cells = [
+        FakeElement(50004, column, value=text, automation_id=automation_id, parent=entry, box=(304 + 150 * i, 223, 454 + 150 * i, 245))
+        for i, (automation_id, column, text) in enumerate(columns)
+    ]
+    entry.first_child = cells[0] if cells else None
+    for cell, following in zip(cells, cells[1:]):
+        cell.next_sibling = following
+    return entry, cells
+
+
+def test_an_explorer_entry_that_names_no_type_gets_the_one_its_type_column_shows(fake, backend, uia):
+    entry, (name, modified, kind, size) = explorer_row()
+    uia.at_point[(310, 230)] = entry  # the icon, as the test machines answered
+    uia.at_point[(306, 230)] = FakeElement(50006, "", parent=entry)  # an icon of its own
+    for cell in (name, modified, kind, size):
+        uia.at_point[(cell.CurrentBoundingRectangle.left + 5, 230)] = cell
+    for point in uia.at_point:
+        found = backend.element_at(*point)
+        assert (found.name, found.role, found.item_type) == ("tool", "ListItem", "Windows バッチ ファイル"), point
+        assert found.rect == Rect(304, 223, 598, 22)
+    uia.focused = entry  # Enter on the selected entry
+    assert backend.focused_element().item_type == "Windows バッチ ファイル"
+    uia.focused = name  # keys go to the field itself, as before
+    assert (backend.focused_element().role, backend.focused_element().item_type) == ("Edit", "")
+
+
+@pytest.mark.parametrize("automation_id, column", [
+    ("", "種類"), (None, "Type"), ("", "  TYPE "), (OSError("property not supported"), "種類"),
+    ("System.ItemTypeText", "列 3"),  # a language the names do not cover
+])  # fmt: skip
+def test_the_type_column_is_known_by_the_property_it_shows_or_else_by_its_name(fake, backend, uia, automation_id, column):
+    entry, _cells = explorer_row("setup", [("", "名前", "setup"), (automation_id, column, "  アプリケーション  ")])
+    uia.at_point[(1, 1)] = entry
+    assert backend.element_at(1, 1).item_type == "アプリケーション"
+
+
+def test_entries_without_a_type_column_are_reported_as_they_are(fake, backend, uia):
+    """Views without columns (icons, tiles), other lists, and the time a long row would cost."""
+    entry, (name,) = explorer_row("photo", [("System.ItemNameDisplay", "Name", "photo")])
+    uia.at_point[(1, 1)] = entry
+    uia.at_point[(2, 2)] = name
+    assert (backend.element_at(1, 1).role, backend.element_at(1, 1).item_type) == ("ListItem", "")
+    assert (backend.element_at(2, 2).name, backend.element_at(2, 2).role) == ("Name", "Edit")  # a part stays a part
+    long_row, _cells = explorer_row("row", [("", f"cell {i}", "x") for i in range(17)] + [("System.ItemTypeText", "Type", "far")])
+    uia.at_point[(3, 3)] = long_row
+    before = uia.sibling_queries
+    assert backend.element_at(3, 3).item_type == ""
+    assert uia.sibling_queries - before == 16  # 16 children looked at, no more
+    named, _cells = explorer_row("report", [("System.ItemTypeText", "Type", "never read")])
+    named.item_type = "PDF ドキュメント"
+    uia.at_point[(4, 4)] = named
+    before = uia.child_queries
+    assert backend.element_at(4, 4).item_type == "PDF ドキュメント"
+    assert uia.child_queries == before  # an entry that names its type is taken at its word
+    button = FakeElement(50000, "Type", child=FakeElement(50004, "Type", value="アプリケーション"))
+    uia.at_point[(5, 5)] = button
+    assert backend.element_at(5, 5).item_type == ""  # only list entries have a type column
+    for value in (None, 7, "   "):
+        odd, _cells = explorer_row("odd", [("System.ItemTypeText", "Type", value)])
+        uia.at_point[(6, 6)] = odd
+        assert backend.element_at(6, 6).item_type == ""
+    wide, _cells = explorer_row("wide", [("System.ItemTypeText", "Type", "型" * 300)])
+    uia.at_point[(7, 7)] = wide
+    assert backend.element_at(7, 7).item_type == "型" * 200
+
+
+def test_a_failure_while_looking_for_the_type_column_never_costs_the_answer(fake, backend, uia):
+    def gone(*_args: Any) -> Any:
+        raise OSError("element not available")
+
+    entry, (_name, modified, *_rest) = explorer_row()
+    modified.next_sibling = OSError("element not available")  # the row went away meanwhile
+    uia.at_point[(1, 1)] = entry
+    found = backend.element_at(1, 1)
+    assert (found.name, found.role, found.item_type) == ("tool", "ListItem", "")
+    entry, (_name, _modified, kind, _size) = explorer_row()
+    kind.GetCurrentPropertyValue = gone
+    uia.at_point[(2, 2)] = entry
+    assert (backend.element_at(2, 2).name, backend.element_at(2, 2).item_type) == ("tool", "")
+    entry, (name, *_rest) = explorer_row()
+    name.automation_id = RuntimeError("COM error")  # one cell that cannot say: the others still can
+    uia.at_point[(3, 3)] = entry
+    assert backend.element_at(3, 3).item_type == "Windows バッチ ファイル"
 
 
 def test_focused_element(fake, backend, uia):

@@ -957,8 +957,8 @@ def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp
     try:
         worker.call(backend.focus_window, window.handle)
 
-        def find(name: str) -> tuple[int, int, int, int] | None:
-            """The box of the list entry called ``name``, found with the backend's own UI Automation client."""
+        def find(name: str) -> tuple[tuple[int, int, int, int], list[str]] | None:
+            """The box of the list entry called ``name`` and what its children say, through the backend's own UI Automation client."""
             automation = backend._uia_client()._automation
             try:
                 condition = automation.CreateAndCondition(
@@ -969,24 +969,46 @@ def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp
                 if not element:
                     return None
                 box = element.CurrentBoundingRectangle
-                return (box.left, box.top, box.right, box.bottom) if box.right > box.left else None
+                if box.right <= box.left:
+                    return None
+                children: list[str] = []
+                walker = automation.ControlViewWalker
+                child = walker.GetFirstChildElement(element)
+                while child and len(children) < 8:
+                    value = child.GetCurrentPropertyValue(30045)  # UIA_ValueValuePropertyId
+                    children.append(f"{child.CurrentControlType} {child.CurrentName!r} id {child.CurrentAutomationId!r} value {value!r}")
+                    child = walker.GetNextSiblingElement(child)
+                return (box.left, box.top, box.right, box.bottom), children
             except Exception:  # Explorer is still filling the folder
                 return None
 
-        def entry() -> tuple[int, int, int, int] | None:
+        def entry() -> tuple[tuple[int, int, int, int], list[str]] | None:
             return worker.call(find, "tool") or worker.call(find, "tool.bat")  # extensions hidden or shown
 
-        left, top, right, bottom = wait_until(entry, "the entry of tool.bat", timeout=20)
+        (left, top, right, bottom), children = wait_until(entry, "the entry of tool.bat", timeout=20)
         middle = (top + bottom) // 2
         spots = {"icon": left + 8, "name": left + 40, "middle": (left + right) // 2}
         answers = {spot: worker.call(backend.element_at, x, middle) for spot, x in spots.items()}
         note("Explorer, entry of tool.bat: " + "; ".join(
             f"{spot}: {found.role if found else None} {found.name if found else ''!r} type {found.item_type if found else ''!r}"
             for spot, found in answers.items()
-        ))  # fmt: skip
+        ) + "; its children: " + " | ".join(children))  # fmt: skip
+
+        def batch(found: Any) -> bool:  # "Windows Batch File", "Windows バッチ ファイル"
+            return "batch" in found.item_type.casefold() or "バッチ" in found.item_type
+
         for spot, found in answers.items():
-            assert found is not None and found.role == "ListItem" and found.item_type, (spot, found)
-            assert found.name in ("tool", "tool.bat"), (spot, found)
+            assert found is not None and found.role == "ListItem" and found.name in ("tool", "tool.bat"), (spot, found)
+            assert batch(found), (spot, found)
+
+        click(backend, worker, (spots["icon"], middle))  # selects the entry: Enter would now open it
+
+        def focused_entry() -> Any:
+            found = worker.call(backend.focused_element)
+            return found if found is not None and found.role == "ListItem" else None
+
+        focused = wait_until(focused_entry, "the entry to have the keyboard focus", timeout=5)
+        assert focused.name in ("tool", "tool.bat") and batch(focused), focused
     finally:
         close_window(window.handle)
         try:
