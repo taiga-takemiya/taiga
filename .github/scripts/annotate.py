@@ -22,7 +22,8 @@ MAX_CHARS = 3500  # GitHub cuts an annotation at 4096 characters
 IMAGE_CHUNK = 4000
 IMAGE_CHUNKS = 10  # ten notices per step
 #: (scale, quality) pairs, best first; the first that fits is used
-IMAGE_ATTEMPTS = ((1.0, 75), (1.0, 60), (1.0, 45), (0.8, 60), (0.8, 45), (1.0, 30), (0.66, 50), (0.66, 35), (0.5, 40), (0.5, 25))
+IMAGE_ATTEMPTS = ((1.0, 75), (1.0, 60), (1.0, 45), (0.8, 60), (0.8, 45), (1.0, 30), (0.66, 50), (0.66, 35), (0.5, 40), (0.5, 25),
+                  (0.4, 30), (0.33, 30), (0.33, 15), (0.25, 20), (0.25, 5))
 
 
 def escape(text: str) -> str:

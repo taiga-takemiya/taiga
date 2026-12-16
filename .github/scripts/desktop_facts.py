@@ -142,6 +142,13 @@ def screen_facts() -> None:
     fact("virtual screen", f"origin ({user32.GetSystemMetrics(76)},{user32.GetSystemMetrics(77)}) size {user32.GetSystemMetrics(78)}x{user32.GetSystemMetrics(79)}")
     fact("monitors", user32.GetSystemMetrics(80))
     fact("system DPI", user32.GetDpiForSystem())
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
+    dpi_x, dpi_y = wintypes.UINT(), wintypes.UINT()
+    shcore = ctypes.WinDLL("shcore")
+    shcore.GetDpiForMonitor.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+    shcore.GetDpiForMonitor(user32.MonitorFromPoint(wintypes.POINT(0, 0), 1), 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+    fact("primary monitor DPI", f"{dpi_x.value} ({round(dpi_x.value * 100 / 96)} %)")
     enabled = wintypes.BOOL()
     ctypes.WinDLL("dwmapi").DwmIsCompositionEnabled(ctypes.byref(enabled))
     fact("desktop composition", bool(enabled.value))
@@ -155,7 +162,7 @@ def grab():
     import mss
     from PIL import Image
 
-    with mss.mss() as sct:
+    with (getattr(mss, "MSS", None) or mss.mss)() as sct:
         shot = sct.grab(sct.monitors[1])
     return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 

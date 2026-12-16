@@ -24,7 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
+        include:
+          - os: windows-2022
+            display: ""              # as the machine comes: 1024x768 at 100 %
+          - os: windows-2025
+            display: "1920x1080 150" # closer to a real PC
     env:
       PYTHONUTF8: "1"
     steps:
@@ -35,6 +39,11 @@ jobs:
 
       - name: Install Hayate (locked versions)
         run: python -m uv sync --locked --extra dev --extra voice
+
+      - name: Display settings
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\set_display.py ${{ matrix.display }} > display.txt 2>&1
 
       - name: Tests
         continue-on-error: true
@@ -55,7 +64,7 @@ jobs:
       - name: Report
         if: always()
         shell: cmd
-        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "desktop" desktop.txt
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "display" display.txt --text "desktop" desktop.txt
 
       - name: Screenshot
         if: always()
