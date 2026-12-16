@@ -11,6 +11,7 @@ which mistakes still end there and which ones reach Hayate's parser, whose answe
 which action is wrong and what to send instead.
 """
 
+import json
 from dataclasses import dataclass
 
 import pytest
@@ -217,11 +218,54 @@ async def test_a_model_repeating_a_malformed_call_runs_into_the_step_limit():
 
 
 # ---- the parser's decisions, as the model reads them ------------------------------------------
-async def test_a_press_left_open_runs_nothing(model):
+async def test_a_press_left_open_and_a_release_without_a_press_run_nothing(model):
+    """A drag split over two calls: each call is refused whole and counts as a step."""
     reply = await model.call({"actions": [{"action": "mouse_move", "coordinate": [300, 200]}, {"action": "left_mouse_down"}]})
     assert reply.text.startswith(
         "Nothing was run: action 2: left_mouse_down needs a left_mouse_up later in the same call: "
         "nothing stays held between calls"
+    )
+    reply = await model.call({"actions": [{"action": "mouse_move", "coordinate": [400, 300]}, {"action": "left_mouse_up"}]})
+    assert reply.text.startswith(
+        "Nothing was run: action 2: left_mouse_up needs a left_mouse_down earlier in the same call"
+    )
+    assert inputs(model.fb) == [] and model.runtime.calls == 2
+
+
+RIGHT_CLICK = {"action": "click", "button": "right", "x": 300, "y": 200}
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        RIGHT_CLICK,
+        {"actions": [{"type": "click", "button": "right", "x": 300, "y": 200}]},
+        {"actions": [json.dumps(RIGHT_CLICK)]},
+        {"actions": json.dumps([RIGHT_CLICK])},
+        {"actions": RIGHT_CLICK},
+    ],
+    ids=["lone action", "name under type", "action as JSON text", "actions as JSON text", "actions as one object"],
+)
+async def test_a_click_with_button_right_is_a_right_click_on_every_route_past_the_enum(model, arguments):
+    """The schema's list of names applies only to {"actions": [{"action": ...}]}; on the other
+    routes the bare name "click" reaches the parser, and `button` must not be dropped there."""
+    reply = await model.call(arguments)
+    assert first_line(reply) == "1. right_click (300, 200) → OK" and not reply.is_error
+    assert [e for e in model.fb.events if e[0] in ("down", "up")] == [("down", "right", 300, 200), ("up", "right", 300, 200)]
+
+
+async def test_a_click_whose_button_disagrees_with_its_name_runs_nothing(model):
+    reply = await model.call({"actions": [{"action": "left_click", "button": "right", "coordinate": [300, 200]}]})
+    assert reply.text == (
+        "Nothing was run: action 1: left_click clicks the left button once; to click the right button once, send right_click"
+    )
+    assert inputs(model.fb) == [] and model.runtime.calls == 1
+
+
+async def test_a_position_under_a_key_that_is_not_read_runs_nothing(model):
+    reply = await model.call({"actions": [{"action": "left_click", "coords": [300, 200]}]})
+    assert reply.text == (
+        "Nothing was run: action 1: give the position as `coordinate`: [300, 200] (`coords` is not a parameter of left_click)"
     )
     assert inputs(model.fb) == []
 

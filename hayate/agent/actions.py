@@ -10,6 +10,11 @@ The Agent SDK checks the arguments against the tool's JSON schema
 (``prompts.COMPUTER_TOOL_SCHEMA``) before they arrive here, and its messages name neither
 the action nor the parameter. The schema therefore checks only the action names (and
 ``confirm``): everything else is judged here, and these messages are what the model reads.
+Its list of names applies only to ``{"actions": [{"action": ...}]}``: a lone action, a name
+sent as ``type`` or ``name``, and actions sent as JSON text reach this module unchecked.
+
+Keys outside the vocabulary are ignored, unless ignoring them would change what the action
+does: a position under another name, and a click's ``button`` or click count.
 """
 
 from __future__ import annotations
@@ -37,6 +42,14 @@ CLICKS: dict[str, tuple[str, int]] = {
     "double_click": ("left", 2),
     "triple_click": ("left", 3),
 }
+#: (mouse button, click count) -> action name
+_CLICK_FOR = {press: kind for kind, press in CLICKS.items()}
+_BUTTONS = ("left", "right", "middle")
+_TIMES = {1: "once", 2: "twice", 3: "three times"}
+#: where other APIs put the click count (pyautogui `clicks`, Playwright `clickCount` ...)
+_CLICK_COUNT_NAMES = ("clicks", "click_count", "clickCount", "num_clicks")
+#: actions that press the left button, and no other
+_LEFT_BUTTON_ONLY = ("left_click_drag", "left_mouse_down", "left_mouse_up")
 
 NO_ARG_ACTIONS = {"screenshot", "cursor_position", "left_mouse_down", "left_mouse_up", "read_clipboard"}
 ACTION_NAMES: tuple[str, ...] = (
@@ -52,8 +65,20 @@ PASSIVE_ACTIONS = {"screenshot", "zoom", "cursor_position", "wait"}
 POINT_ACTIONS = frozenset({*CLICKS, "mouse_move", "scroll"})
 #: other names models give `coordinate`; `x` with `y` is read the same way
 _COORDINATE_NAMES = ("coordinates", "position", "point", "location")
+#: more names models use for a position, which are not read as one. An action that takes a
+#: position refuses a position under any key it does not read (see _misnamed_position); an
+#: action that takes none refuses these names, without looking at what any other key holds.
+_UNREAD_POSITION_NAMES = ("coord", "coords", "pos", "xy", "end_coordinate", "X", "Y")
 #: every key that carries a position
-_POSITION_KEYS = ("coordinate", "start_coordinate", "x", "y", *_COORDINATE_NAMES)
+_POSITION_KEYS = ("coordinate", "start_coordinate", "x", "y", *_COORDINATE_NAMES, *_UNREAD_POSITION_NAMES)
+_PARTNER = {"x": "y", "y": "x", "X": "Y", "Y": "X"}
+#: what a click, mouse_move, scroll or left_click_drag reads (and `confirm`, which a lone
+#: action carries along); a position under any other key would be dropped
+_POINT_KEYS = frozenset({
+    "action", "type", "name", "confirm", "text", "button", *_CLICK_COUNT_NAMES,
+    "scroll_direction", "direction", "scroll_amount", "amount",
+    "coordinate", "start_coordinate", "x", "y", *_COORDINATE_NAMES,
+})
 #: why an action that takes no position has none, and what to do instead ({at}: the position given)
 _NO_POSITION: dict[str, tuple[str, str]] = {
     "left_mouse_down": ("acts at the current pointer position", "send mouse_move to {at} before it in the same call"),
@@ -243,8 +268,8 @@ def _point(item: dict, index: int) -> tuple[float, float] | None:
     """The one position of a click, mouse_move or scroll, or the end of a drag.
 
     `coordinate` is the documented name. `coordinates`, `position`, `point`, `location` and
-    `x` with `y` can only mean the same, so they are read the same way; a position is never
-    dropped.
+    `x` with `y` can only mean the same, so they are read the same way. A position under any
+    other name is refused by the callers (_position, the drag), never dropped.
     """
     found: list[tuple[str, tuple[float, ...]]] = []
     for name in ("coordinate", *_COORDINATE_NAMES):
@@ -267,20 +292,121 @@ def _point(item: dict, index: int) -> tuple[float, float] | None:
     return point  # type: ignore[return-value]
 
 
+def _at(point: tuple[float, ...] | None) -> str:
+    return f"[{point[0]:g}, {point[1]:g}]" if point else "[x, y]"
+
+
+def _misnamed_position(item: dict, index: int) -> tuple[list[str], tuple[float, ...] | None]:
+    """Keys a click, mouse_move, scroll or drag does not read that hold a position: any key
+    whose value reads as [x, y], and `X` / `Y`. Returns their names (in backticks) and the
+    position, when they agree on one."""
+    names: list[str] = []
+    points: list[tuple[float, ...]] = []
+    for key, value in item.items():
+        if key in _POINT_KEYS or value is None:
+            continue
+        if key in ("X", "Y") and _finite(value) is not None:
+            names.append(f"`{key}`")
+            continue
+        try:
+            points.append(_numbers(value, 2, key, index))
+        except ActionError:
+            continue
+        names.append(f"`{key}`")
+    big = (_finite(item.get("X")), _finite(item.get("Y")))
+    if None not in big:
+        points.append(big)
+    return names, (points[0] if points and all(p == points[0] for p in points) else None)
+
+
+def _not_parameters(names: list[str], kind: str) -> str:
+    if len(names) == 1:
+        return f"{names[0]} is not a parameter of {kind}"
+    return f"{', '.join(names[:-1])} and {names[-1]} are not parameters of {kind}"
+
+
+def _position(item: dict, index: int, kind: str) -> tuple[float, float] | None:
+    """The position of a click, mouse_move or scroll; None when the model gave none."""
+    point = _point(item, index)
+    if point is None:
+        names, misnamed = _misnamed_position(item, index)
+        if names:
+            raise ActionError(
+                f"action {index}: give the position as `coordinate`: {_at(misnamed)} ({_not_parameters(names, kind)})"
+            )
+    return point
+
+
 def _refuse_position(item: dict, index: int, kind: str) -> None:
     """An action that acts where the pointer or the keyboard focus already is gets no position."""
     given = [key for key in _POSITION_KEYS if _given(item, key)]
     if not given:
         return
-    key = "x`/`y" if given[0] in ("x", "y") and {"x", "y"} <= set(given) else given[0]
-    reason, advice = _NO_POSITION.get(kind, ("takes no position", ""))
-    if "{at}" in advice:
+    key, partner = given[0], _PARTNER.get(given[0])
+    if partner in given:  # x with y, or X with Y (x and X come first in _POSITION_KEYS)
+        point = (_finite(item[key]), _finite(item[partner]))
+        label = f"{key}`/`{partner}"
+    else:
         try:
-            point = _point(item, index)
+            point = _numbers(item[key], 2, key, index)
         except ActionError:
             point = None
-        advice = advice.format(at=f"[{point[0]:g}, {point[1]:g}]" if point else "[x, y]")
-    raise ActionError(f"action {index}: {kind} {reason}, so it takes no `{key}`" + (f": {advice}" if advice else ""))
+        label = key
+    reason, advice = _NO_POSITION.get(kind, ("takes no position", ""))
+    advice = advice.format(at=_at(point if point and None not in point else None))
+    raise ActionError(f"action {index}: {kind} {reason}, so it takes no `{label}`" + (f": {advice}" if advice else ""))
+
+
+def _button(item: dict, index: int) -> str | None:
+    """The mouse button named in `button`, if one is."""
+    raw = item.get("button")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    button = raw.strip().lower() if isinstance(raw, str) else None
+    if button not in _BUTTONS:
+        hint = " (for the middle button send middle_click; to scroll send scroll)" if button == "wheel" else ""
+        raise ActionError(f"action {index}: `button` must be left, right or middle, not {raw!r}{hint}")
+    return button
+
+
+def _click_count(item: dict, index: int) -> int | None:
+    for name in _CLICK_COUNT_NAMES:
+        if item.get(name) is not None:
+            count = _finite(item[name])
+            if count not in (1, 2, 3):
+                raise ActionError(f"action {index}: `{name}` must be 1, 2 or 3 (left_click, double_click or triple_click)")
+            return int(count)  # type: ignore[arg-type]
+    return None
+
+
+def _click_kind(item: dict, index: int, kind: str, *, generic: bool) -> str:
+    """The click to run. `button` and the click count change what a click does, so they are
+    never ignored: after the bare name "click" they choose the click, and any other name
+    must agree with them."""
+    have_button, have_count = CLICKS[kind]
+    button = _button(item, index) or have_button
+    count = _click_count(item, index) or have_count
+    if (button, count) == (have_button, have_count):
+        return kind
+    target = _CLICK_FOR.get((button, count))
+    if generic and target:
+        return target
+    wanted = f"click the {button} button {_TIMES[count]}"
+    if target:
+        raise ActionError(
+            f"action {index}: {kind} clicks the {have_button} button {_TIMES[have_count]}; to {wanted}, send {target}"
+        )
+    single = f"{button}_click"
+    hint = f" ({single} clicks it once)" if single != kind else ""
+    said = "" if generic else f"{kind} clicks the {have_button} button {_TIMES[have_count]}, and "
+    raise ActionError(f"action {index}: {said}no action can {wanted}{hint}")
+
+
+def _left_button_only(item: dict, index: int, kind: str) -> None:
+    raw = item.get("button")
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() in ("", "left")):
+        return
+    raise ActionError(f"action {index}: {kind} works only with the left button, not {raw!r}")
 
 
 def parse_action(item: Any, index: int) -> Action:
@@ -294,10 +420,14 @@ def parse_action(item: Any, index: int) -> Action:
     raw_kind = item.get("action") or item.get("type") or item.get("name")
     if not isinstance(raw_kind, str) or not raw_kind.strip():
         raise ActionError(f"action {index} has no `action` name")
-    kind = raw_kind.strip().lower().replace("-", "_").replace(" ", "_")
-    kind = _ALIASES.get(kind, kind)
+    name = raw_kind.strip().lower().replace("-", "_").replace(" ", "_")
+    kind = _ALIASES.get(name, name)
     if kind not in ACTION_NAMES:
         raise ActionError(f"action {index}: unknown action {raw_kind!r}. Known: {', '.join(ACTION_NAMES)}")
+    if kind in CLICKS:
+        kind = _click_kind(item, index, kind, generic=name == "click")
+    elif kind in _LEFT_BUTTON_ONLY:
+        _left_button_only(item, index, kind)
 
     if kind in POINT_ACTIONS and _given(item, "start_coordinate"):
         raise ActionError(
@@ -310,26 +440,29 @@ def parse_action(item: Any, index: int) -> Action:
         return Action(kind)
 
     if kind in CLICKS:
-        return Action(kind, coordinate=_point(item, index), modifiers=_modifiers(item.get("text"), index))
+        return Action(kind, coordinate=_position(item, index, kind), modifiers=_modifiers(item.get("text"), index))
 
     if kind == "mouse_move":
-        coordinate = _point(item, index)
+        coordinate = _position(item, index, kind)
         if coordinate is None:
             raise ActionError(f"action {index}: `mouse_move` needs `coordinate`: [x, y]")
         return Action(kind, coordinate=coordinate)
 
     if kind == "left_click_drag":
         # Only the end may be spelled differently: a lone position could be either end.
-        both = ActionError(
-            f"action {index}: `left_click_drag` needs `start_coordinate` (where the drag starts) "
-            "and `coordinate` (where it ends), each [x, y]"
-        )
+        def both() -> ActionError:
+            names, _ = _misnamed_position(item, index)
+            return ActionError(
+                f"action {index}: `left_click_drag` needs `start_coordinate` (where the drag starts) "
+                "and `coordinate` (where it ends), each [x, y]" + (f" ({_not_parameters(names, kind)})" if names else "")
+            )
+
         if not _given(item, "start_coordinate"):
-            raise both
+            raise both()
         start = _numbers(item["start_coordinate"], 2, "start_coordinate", index)
         end = _point(item, index)
         if end is None:
-            raise both
+            raise both()
         return Action(kind, start_coordinate=start, coordinate=end, modifiers=_modifiers(item.get("text"), index))
 
     if kind == "scroll":
@@ -345,7 +478,7 @@ def parse_action(item: Any, index: int) -> Action:
             )
         amount, limited_from = _limited(amount, MAX_SCROLL)
         return Action(
-            kind, coordinate=_point(item, index), direction=direction.strip().lower(), amount=int(amount),
+            kind, coordinate=_position(item, index, kind), direction=direction.strip().lower(), amount=int(amount),
             modifiers=_modifiers(item.get("text"), index), limited_from=limited_from,
         )
 

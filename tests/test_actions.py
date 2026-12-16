@@ -305,6 +305,15 @@ def test_a_drag_takes_another_spelling_only_for_its_end():
          "send mouse_move to [300, 200] before it in the same call"),
         ({"action": "left_mouse_down", "start_coordinate": [1, 2]},
          "action 1: left_mouse_down acts at the current pointer position, so it takes no `start_coordinate`: "
+         "send mouse_move to [1, 2] before it in the same call"),
+        ({"action": "left_mouse_down", "coords": [300, 200]},
+         "action 1: left_mouse_down acts at the current pointer position, so it takes no `coords`: "
+         "send mouse_move to [300, 200] before it in the same call"),
+        ({"action": "left_mouse_up", "X": 300, "Y": 200},
+         "action 1: left_mouse_up acts at the current pointer position, so it takes no `X`/`Y`: "
+         "send mouse_move to [300, 200] before it in the same call"),
+        ({"action": "left_mouse_down", "x": 300},
+         "action 1: left_mouse_down acts at the current pointer position, so it takes no `x`: "
          "send mouse_move to [x, y] before it in the same call"),
         ({"action": "type", "text": "abc", "coordinate": [300, 200]},
          "action 1: type types where the keyboard focus is, so it takes no `coordinate`: click the field first"),
@@ -323,17 +332,168 @@ def test_actions_that_act_where_the_pointer_or_focus_is_refuse_a_position(item, 
 
 
 @pytest.mark.parametrize("kind", sorted(set(ACTION_NAMES) - POINT_ACTIONS - {"left_click_drag"}))
-@pytest.mark.parametrize("key", ["coordinate", "start_coordinate", "x", "y", "coordinates", "position", "point", "location"])
+@pytest.mark.parametrize(
+    "key",
+    ["coordinate", "start_coordinate", "x", "y", "coordinates", "position", "point", "location",
+     "coord", "coords", "pos", "xy", "end_coordinate", "X", "Y"],
+)
 def test_every_action_without_a_position_refuses_every_spelling_of_one(kind, key):
     with pytest.raises(ActionError, match=f"so it takes no `{key}`"):
         parse_action({"action": kind, "text": "a", "duration": 1, "region": [0, 0, 10, 10], key: [5, 5]}, 1)
     assert parse_action({"action": kind, "text": "a", "duration": 1, "region": [0, 0, 10, 10], key: None}, 1).kind == kind
 
 
+def test_an_action_without_a_position_does_not_look_into_other_keys():
+    """Only the names of a position are refused there: a pair of numbers under another key is ignored."""
+    assert one(action="type", text="abc", range=[1, 5]).text == "abc"
+    assert one(action="key", text="Down", offset="3, 4").combo.canonical() == "down"
+    assert one(action="open", target="notepad").text == "notepad"  # `target` names what to open
+
+
+# A position under a key the action does not read would be dropped, and the click would land
+# wherever the pointer happens to be: it is refused, with the position to send.
+MISNAMED = [
+    ({"coord": [300, 200]}, "`coord` is not a parameter"),
+    ({"coords": "300, 200"}, "`coords` is not a parameter"),
+    ({"pos": {"x": 300, "y": 200}}, "`pos` is not a parameter"),
+    ({"target": [300, 200]}, "`target` is not a parameter"),
+    ({"xy": "[300, 200]"}, "`xy` is not a parameter"),
+    ({"end_coordinate": [300, 200]}, "`end_coordinate` is not a parameter"),
+    ({"Coordinate": [300, 200]}, "`Coordinate` is not a parameter"),
+    ({"X": 300, "Y": "200"}, "`X` and `Y` are not parameters"),
+]
+
+
+@pytest.mark.parametrize("kind", sorted(POINT_ACTIONS))
+@pytest.mark.parametrize("spelling,named", MISNAMED, ids=["+".join(spelling) for spelling, _ in MISNAMED])
+def test_a_position_under_a_key_that_is_not_read_runs_nothing(kind, spelling, named):
+    extra = {"scroll_direction": "down"} if kind == "scroll" else {}
+    with pytest.raises(ActionError) as e:
+        parse_actions([{"action": "wait", "duration": 0.1}, {"action": kind, **spelling, **extra}])
+    assert str(e.value) == f"action 2: give the position as `coordinate`: [300, 200] ({named} of {kind})"
+
+
+@pytest.mark.parametrize(
+    "item,message",
+    [
+        ({"pos": [1, 2], "xy": [3, 4]},
+         "action 1: give the position as `coordinate`: [x, y] (`pos` and `xy` are not parameters of left_click)"),
+        ({"X": 300}, "action 1: give the position as `coordinate`: [x, y] (`X` is not a parameter of left_click)"),
+    ],
+)
+def test_misnamed_positions_that_give_no_single_position_are_named(item, message):
+    with pytest.raises(ActionError) as e:
+        one(action="left_click", **item)
+    assert str(e.value) == message
+
+
+@pytest.mark.parametrize(
+    "item,named",
+    [
+        ({"start_coordinate": [10, 20], "end_coordinate": [300, 400]}, "`end_coordinate` is not a parameter"),
+        ({"start": [10, 20], "end": [300, 400]}, "`start` and `end` are not parameters"),
+        ({"from": "10, 20", "coordinate": [300, 400]}, "`from` is not a parameter"),
+    ],
+)
+def test_a_drag_names_the_keys_it_does_not_read(item, named):
+    with pytest.raises(ActionError) as e:
+        one(action="left_click_drag", **item)
+    assert str(e.value) == (
+        "action 1: `left_click_drag` needs `start_coordinate` (where the drag starts) "
+        f"and `coordinate` (where it ends), each [x, y] ({named} of left_click_drag)"
+    )
+
+
 def test_other_unknown_keys_are_still_ignored():
     a = one(action="left_click", coordinate=[1, 2], button="left", clicks=1, reason="open the menu")
     assert (a.kind, a.coordinate) == ("left_click", (1.0, 2.0))
     assert one(action="type", text="abc", delay=5).text == "abc"
+    # keys that hold no position stay ignored on a click at the pointer too: text, one number, a list of one
+    a = one(action="left_click", reason="open the menu, then wait", delay=[1], range=5, scroll_y=3)
+    assert (a.kind, a.coordinate) == ("left_click", None)
+    assert one(action="scroll", scroll_direction="down", scroll_x=0, scroll_y=5).coordinate is None
+
+
+# ---- which click: `button` and the click count ---------------------------------------------
+@pytest.mark.parametrize(
+    "item,kind",
+    [
+        ({"action": "click", "button": "right"}, "right_click"),
+        ({"action": "click", "button": " Middle "}, "middle_click"),
+        ({"action": "click", "button": "left"}, "left_click"),
+        ({"action": "click", "button": ""}, "left_click"),
+        ({"action": "click", "clicks": 2}, "double_click"),
+        ({"action": "click", "clicks": "3"}, "triple_click"),
+        ({"action": "click", "button": "left", "click_count": 2}, "double_click"),
+        ({"action": "Click", "clickCount": 1, "button": "RIGHT"}, "right_click"),
+        ({"type": "click", "button": "right"}, "right_click"),
+        ({"name": "click", "num_clicks": 2}, "double_click"),
+    ],
+)
+def test_after_the_bare_name_click_button_and_clicks_choose_the_click(item, kind):
+    """Other APIs name the click this way ({"type": "click", "button": "right"}, pyautogui's clicks=2)."""
+    action = parse_action({**item, "x": 300, "y": 200}, 1)
+    assert (action.kind, action.coordinate) == (kind, (300.0, 200.0))
+    assert action.brief() == f"{kind} (300, 200)"  # the result line shows the click that ran
+
+
+@pytest.mark.parametrize(
+    "item,kind",
+    [
+        ({"action": "right_click", "button": "Right", "clicks": 1}, "right_click"),
+        ({"action": "double_click", "button": "left", "clicks": "2"}, "double_click"),
+        ({"action": "triple_click", "click_count": 3}, "triple_click"),
+        ({"action": "rightclick", "button": "right"}, "right_click"),
+    ],
+)
+def test_a_button_and_click_count_that_agree_with_the_name_are_accepted(item, kind):
+    assert parse_action({**item, "coordinate": [1, 2]}, 1).kind == kind
+
+
+@pytest.mark.parametrize(
+    "item,message",
+    [
+        ({"action": "left_click", "button": "right"},
+         "left_click clicks the left button once; to click the right button once, send right_click"),
+        ({"action": "rightclick", "button": "left"},
+         "right_click clicks the right button once; to click the left button once, send left_click"),
+        ({"action": "left_click", "clicks": 2},
+         "left_click clicks the left button once; to click the left button twice, send double_click"),
+        ({"action": "double_click", "clicks": 1},
+         "double_click clicks the left button twice; to click the left button once, send left_click"),
+        ({"action": "double_click", "button": "right"},
+         "double_click clicks the left button twice, and no action can click the right button twice "
+         "(right_click clicks it once)"),
+        ({"action": "right_click", "clicks": 2},
+         "right_click clicks the right button once, and no action can click the right button twice"),
+        ({"action": "click", "button": "middle", "clicks": 3},
+         "no action can click the middle button three times (middle_click clicks it once)"),
+        ({"action": "click", "button": "back"}, "`button` must be left, right or middle, not 'back'"),
+        ({"action": "left_click", "button": 2}, "`button` must be left, right or middle, not 2"),
+        ({"action": "click", "button": "wheel"},
+         "`button` must be left, right or middle, not 'wheel' (for the middle button send middle_click; to scroll send scroll)"),
+        ({"action": "click", "clicks": 4}, "`clicks` must be 1, 2 or 3 (left_click, double_click or triple_click)"),
+        ({"action": "click", "click_count": 1.5},
+         "`click_count` must be 1, 2 or 3 (left_click, double_click or triple_click)"),
+        ({"action": "right_click", "clicks": "many"}, "`clicks` must be 1, 2 or 3 (left_click, double_click or triple_click)"),
+    ],
+)
+def test_a_button_or_click_count_the_name_cannot_do_runs_nothing(item, message):
+    """Ignoring them would run another click than the one asked for, e.g. a left click for a right one."""
+    with pytest.raises(ActionError) as e:
+        parse_actions([{"action": "wait", "duration": 0.1}, {**item, "coordinate": [300, 200]}])
+    assert str(e.value) == f"action 2: {message}"
+
+
+@pytest.mark.parametrize("kind", ["left_click_drag", "left_mouse_down", "left_mouse_up"])
+def test_drags_and_hand_made_presses_take_only_the_left_button(kind):
+    drag = {"start_coordinate": [1, 2], "coordinate": [3, 4]} if kind == "left_click_drag" else {}
+    for button in (None, "", "left", " Left "):
+        assert parse_action({"action": kind, "button": button, **drag}, 1).kind == kind
+    for button in ("right", "middle", 1):
+        with pytest.raises(ActionError) as e:
+            parse_action({"action": kind, "button": button, **drag}, 1)
+        assert str(e.value) == f"action 1: {kind} works only with the left button, not {button!r}"
 
 
 def test_whole_batch_is_rejected_when_one_action_is_malformed():

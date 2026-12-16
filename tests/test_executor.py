@@ -403,11 +403,18 @@ def test_cursor_position_reports_image_coordinates():
     assert f"X={w // 2},Y={h // 2}" in result.lines[0]
 
 
-def test_button_left_down_is_released_at_the_end_of_the_batch():
+def test_a_held_button_is_released_when_the_batch_stops_before_its_release():
+    # The parser refuses a press without its release in the same call; the executor's safety
+    # net still lets go of a button when the batch stops before its own left_mouse_up.
     fb, ex, log, asker, guard = make()
-    result = ex.run([{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"}])
-    assert not result.failed
-    assert fb.events_of("down") and fb.events_of("up") and fb.held_buttons == []
+    result = ex.run([
+        {"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"},
+        {"action": "mouse_move", "coordinate": [5000, 100]},  # outside the screenshot: the batch stops here
+        {"action": "left_mouse_up"},
+    ])
+    assert fb.events_of("down"), "the press must have happened, or the test proves nothing"
+    assert result.failed and "outside the screenshot" in result.lines[2]
+    assert fb.events_of("up") and fb.held_buttons == []
 
 
 def test_zoom_adds_an_image_and_checks_bounds():
