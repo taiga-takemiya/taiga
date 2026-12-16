@@ -37,7 +37,7 @@ import time
 import traceback
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Collection
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -366,6 +366,7 @@ class _Turn:
     error_text: str = ""
     limit_rejected: bool = False
     limit_reset: int | None = None
+    holds_begun: set[str] = field(default_factory=set)  # credits holds this turn began (see _plan_serves)
     forced: tuple[Outcome, str] | None = None  # outcome decided by a safety check
     result: Any = None
     finished: bool = False
@@ -410,6 +411,10 @@ class _Hold:
             later = now + deadline - clock
             if later > until + 1.0 or until > now + CREDITS_HOLD_LONGEST:
                 until, known, moved = later, False, True  # no longer the reset time Claude Code gave
+        if until is not None and now + CREDITS_HOLD_LONGEST < until <= now + RESET_SHOWN_LONGEST:
+            # Kept by a clock ahead of the PC's now (set back since, or kept while it ran ahead):
+            # it holds for the longest believed. Dropped, the next request would be billed.
+            until, known, moved = now + CREDITS_HOLD_LONGEST, False, True
         if until is None or not now < until <= now + CREDITS_HOLD_LONGEST or not isinstance(model, str) or not isinstance(usage, dict):
             return None
         if usage.get("status") not in ("allowed", "allowed_warning", "rejected"):
@@ -564,6 +569,7 @@ class AgentController:
         self._warned: set[str] = set()
         self._focus_hint: int | None = None  # the window that was in front before our panel took focus
         self._user_holding = False  # the user holds one of our hot keys down (hold_for_user)
+        self._hold_lock = threading.Lock()  # the flag and the guard hand-over (hold_for_user)
 
     # ================================================================ public
     @property
@@ -627,20 +633,22 @@ class AgentController:
         worker's next key or button press until ``release_user_hold()``, or for
         ``USER_HOLD_LONGEST`` seconds (hayate.safety.guard) if the release is never reported.
         """
-        # Flag first, guard second, and the reverse in _create_desktop: whichever of the two
-        # threads comes second sees the other's write, so a key that goes down while the
-        # desktop is being created still holds the new guard.
-        self._user_holding = True
-        guard = self._guard
-        if guard is not None:
-            guard.hold_for_user()
+        # One lock with the hand-over in _create_desktop: a key that goes down while the desktop
+        # is being created still holds the new guard, and one that comes up meanwhile leaves no
+        # hold behind (the guard never calls back into the controller under its own lock).
+        with self._hold_lock:
+            self._user_holding = True
+            guard = self._guard
+            if guard is not None:
+                guard.hold_for_user()
 
     def release_user_hold(self) -> None:
         """The hot key held down came up: the agent's input goes on."""
-        self._user_holding = False
-        guard = self._guard
-        if guard is not None:
-            guard.release_user_hold()
+        with self._hold_lock:
+            self._user_holding = False
+            guard = self._guard
+            if guard is not None:
+                guard.release_user_hold()
 
     def new_conversation(self) -> None:
         self._post("new")
@@ -871,9 +879,10 @@ class AgentController:
             ask=self._ask_user, on_phase=self._tool_phase, on_stuck=self._tools_stuck,
         )
         guard.start()
-        self._backend, self._observer, self._guard, self._executor, self._runtime = backend, observer, guard, executor, runtime
-        if self._user_holding:  # the key went down before this guard existed (see hold_for_user)
-            guard.hold_for_user()
+        with self._hold_lock:  # see hold_for_user
+            self._backend, self._observer, self._guard, self._executor, self._runtime = backend, observer, guard, executor, runtime
+            if self._user_holding:  # the key went down before this guard existed
+                guard.hold_for_user()
 
     def _configure_desktop(self, settings: Settings) -> None:
         assert self._observer is not None
@@ -1670,8 +1679,10 @@ class AgentController:
         if isinstance(utilization, (int, float)) and utilization > 1.5:
             utilization = utilization / 100.0  # reported as a percentage
         hold = self._begin_credits_hold(info, utilization) if overage else None
+        if hold is not None:
+            turn.holds_begun.add(hold.model)
         if not overage and info.status != "rejected":
-            self._plan_serves(self._model_alias)
+            self._plan_serves(self._model_alias, keep=turn.holds_begun)
         self._emit(UsageChanged(
             status=info.status, limit_type=info.rate_limit_type or "", utilization=utilization,
             resets_at=_reset_time(info.resets_at), using_overage=overage,
@@ -1763,9 +1774,18 @@ class AgentController:
         log.info("usage credits reported%s; holding off with \"plan only\" until %s", f" for {scope}" if scope else "", clock_text(until))
         return hold
 
-    def _plan_serves(self, model: str) -> None:
-        """A report that the plan carries this model's requests: the holds it answers end."""
+    def _plan_serves(self, model: str, keep: Collection[str] = ()) -> None:
+        """A report that the plan carries this model's requests: the holds it answers end.
+
+        Not the holds in ``keep``, which the running turn began: a report later in the same
+        turn can be another request's (a side request on another model, see _credits_scope),
+        so it does not show that the plan serves what credits were paying for a moment ago.
+        With "plan only" no request is sent while a hold is in force, so these are the only
+        holds such a report could otherwise end.
+        """
         held = self._holds.get("")
+        if "" in keep:
+            held = None
         owner = _MODEL_WINDOWS.get(str(held.usage.get("limit_type") or "")) if held is not None else None
         if held is not None and owner and owner != model:
             # Held for every model on another model's own weekly limit, as the plan's windows
@@ -1773,7 +1793,7 @@ class AgentController:
             kept = self._holds.get(owner)
             if kept is None or kept.until < held.until:
                 self._holds[owner] = replace(held, model=owner, usage=dict(held.usage))
-        ended = [scope for scope in dict.fromkeys(("", model)) if self._holds.pop(scope, None) is not None]
+        ended = [scope for scope in dict.fromkeys(("", model)) if scope not in keep and self._holds.pop(scope, None) is not None]
         if not ended:
             return
         self._warned.discard("credits")
@@ -1816,13 +1836,17 @@ class AgentController:
         if last is None or abs(offset - last) <= CLOCK_JUMP:
             return
         log.warning("the PC's clock moved by %+.0f s", offset - last)
+        # Neither end goes further than CREDITS_HOLD_LONGEST from now, the furthest a kept hold
+        # is believed after a restart (_Hold.restored): a clock set back by days would otherwise
+        # hold for that long while running, and then be dropped as not believable.
+        longest_until, longest_deadline = now + CREDITS_HOLD_LONGEST, clock + CREDITS_HOLD_LONGEST
         for hold in self._holds.values():
-            later = now + hold.deadline - clock
-            if later > hold.until + 1.0:
-                hold.until, hold.reset_known = later, False  # no longer the reset time Claude Code gave
+            later = min(now + hold.deadline - clock, longest_until)
+            if later > hold.until + 1.0 or hold.until > longest_until:
+                hold.until, hold.reset_known = max(later, min(hold.until, longest_until)), False  # no longer the reset time Claude Code gave
                 if hold.usage.get("status") == "rejected":
                     hold.usage["resets_at"] = None
-            hold.deadline = max(hold.deadline, clock + hold.until - now)
+            hold.deadline = max(hold.deadline, min(clock + hold.until - now, longest_deadline))
         if self._holds:
             self._save_credits_holds()
 

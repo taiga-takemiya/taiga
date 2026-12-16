@@ -226,6 +226,11 @@ INPUT_BLANKS_NOTE = "【全角スペース】【特殊な空白】は、行の�
 CONFIRM_KEY_UNKNOWN = "{key} キーを押します"
 CONFIRM_KEY_UNKNOWN_BUTTON_DETAIL = "「{window}」で {key} キーを押します。このキーでどのボタンが押されるかを読み取れませんでした。"
 CONFIRM_KEY_UNKNOWN_ENTRY_DETAIL = "「{window}」で {key} キーを押します。このキーでメニューのどの項目が選ばれるかを読み取れませんでした。"
+# Policy round 3: a click on a part of a menu entry (C), input where VS Code's focus cannot be told (E),
+# a mail app's send key with the focus on a control (F).
+MENU_CLICK_PASTE_NOTE = "メニューが開いているため、このクリックでメニューの項目が選ばれることがあります。どの項目かは分かりませんが、「貼り付け」なら上の内容が入ります。"
+INPUT_FOCUS_UNKNOWN_NOTE = "入力先を読み取れませんでした。ターミナルに入力される場合として示しています。"
+SEND_KEY_PRESSES_NOTE = "このキーで、選択中の「{name}」が押されることもあります。"
 # ---- round 2B (executor) ----
 # Shown under a step in the panel when it did not run; the model gets its own English text.
 STEP_DECLINED = "「やめる」が選ばれたため、実行しませんでした"

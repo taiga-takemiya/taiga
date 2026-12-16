@@ -513,6 +513,30 @@ def test_a_hot_key_that_came_up_before_the_desktop_existed_holds_nothing(make_ri
     assert not rig.controller._guard.user_hold
 
 
+def test_a_hot_key_that_comes_up_while_the_desktop_is_handed_over_holds_nothing(make_rig, monkeypatch):
+    # The key comes up at the worst moment: the new guard is published and the flag read, and the
+    # worker is about to hold the guard. The release waits for the hand-over and then undoes it,
+    # instead of finding nothing to release and leaving a 60 s hold behind with the key up.
+    released: list[threading.Thread] = []
+
+    class Guard(session_module.RunGuard):
+        def hold_for_user(self, *args, **kwargs):
+            if not released:  # the hand-over in _create_desktop, not a later press
+                key_up = threading.Thread(target=rig.controller.release_user_hold, name="gui")
+                released.append(key_up)
+                key_up.start()
+                key_up.join(0.3)
+                assert key_up.is_alive(), "the release went through in the middle of the hand-over"
+            return super().hold_for_user(*args, **kwargs)
+
+    monkeypatch.setattr(session_module, "RunGuard", Guard)
+    rig = make_rig()
+    rig.controller.hold_for_user()  # down while the controller has no desktop yet
+    rig.start()
+    rig.wait(lambda: released and not released[0].is_alive(), what="the release after the hand-over")
+    assert not rig.controller._user_holding and not rig.controller._guard.user_hold
+
+
 def test_follow_up_requests_reuse_the_conversation(rig):
     rig.script(hello)
     rig.script(hello)

@@ -735,7 +735,7 @@ def _menu_may_still_be_open(
     this window and this field, or this window and no control (the executor's target for the palette of
     Windows Terminal and WezTerm, whose box is part of the terminal window). Asked only for input into a
     terminal, a command box or a password field; VS Code's palette, whose box is none of them, is
-    ``_in_terminal_palette``."""
+    ``in_terminal_palette``."""
     if paste_into is None or window is None or element is None:
         return False
     target_window, target = paste_into
@@ -744,24 +744,78 @@ def _menu_may_still_be_open(
     return target is None or _same_control(target, element)
 
 
-def _in_terminal_palette(
+def in_terminal_palette(
     window: WindowInfo | None, element: ElementInfo | None,
     paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
 ) -> bool:
-    """The command palette of VS Code (or an editor built on it) opened from its integrated terminal has the
-    focus: ``paste_into`` names this window and its integrated terminal, and the focus is another editable
-    text control, the palette's box (Ctrl+Shift+P and F1 move the focus there; the menu's target stays the
-    terminal). Text typed there only filters the palette's list, and that box takes no commands; Enter runs
-    the highlighted command, which may be "Terminal: Paste into Active Terminal" (``_check_key``)."""
-    if paste_into is None or window is None or element is None:
+    """Whether the quick input of VS Code (or an editor built on it: its command palette, Quick Open) opened
+    from its integrated terminal has the keys: ``paste_into``, the menu's target, names this window and its
+    integrated terminal, or no control that could be told (``_code_focus_unknown``: it may have been the
+    terminal), and the focus is
+
+    - the quick input's box: an editable text control other than a terminal. Ctrl+Shift+P, F1, Ctrl+P, Ctrl+E
+      and Ctrl+Q (``opens_menu``) move the focus there, and the terminal stays the menu's target. Text typed
+      there only filters the list, and the box takes no commands;
+    - one of its rows (a list item): VS Code keeps the focus in the box and names the highlighted row as its
+      active descendant, which UI Automation may report as the focus instead;
+    - or no control that can be told.
+
+    Enter there runs the highlighted entry, which may be "Terminal: Paste into Active Terminal"
+    (``Policy._palette_enter_verdict``). The executor may use this to send text typed there to
+    ``check_type`` rather than treat it as letters that choose menu entries."""
+    if paste_into is None or window is None:
         return False
     target_window, target = paste_into
-    if target_window is None or target_window.handle != window.handle or target is None:
+    if target_window is None or target_window.handle != window.handle:
         return False
-    return (
-        _is_integrated_terminal(window, target) and element.role.casefold() in _TEXT_ROLES
-        and not element.is_password and not _same_control(target, element)
-    )
+    if not (_is_integrated_terminal(target_window, target) or _code_focus_unknown(target_window, target)):
+        return False
+    if _code_focus_unknown(window, element):
+        return True
+    assert element is not None
+    role = element.role.casefold()
+    if role == "listitem":
+        return True
+    return role in _TEXT_ROLES and not element.is_password and not _is_integrated_terminal(window, element)
+
+
+def _code_focus_unknown(window: WindowInfo | None, element: ElementInfo | None) -> bool:
+    """VS Code (or an editor built on it) has the keys and the control that gets them cannot be told
+    (``_focus_unknown``): it may be the integrated terminal, where keys run commands (E: Enter with no
+    focus reported ran 'echo hi' there with no question). Not on X11: that backend reports no focus at
+    all, and every key in the editor would ask."""
+    return window is not None and window.app.casefold() in _CODE_APPS and not _is_x11(window) and _focus_unknown(element)
+
+
+def _may_take_commands(window: WindowInfo | None, element: ElementInfo | None) -> bool:
+    """``takes_commands``, or ``_code_focus_unknown``: for the target of a menu, where 「貼り付け」 pastes.
+    ``takes_commands(window, None)`` itself keeps meaning "whatever has the focus" (the executor asks so)."""
+    return takes_commands(window, element) or _code_focus_unknown(window, element)
+
+
+def _palette_in_window(target_window: WindowInfo | None, target: ElementInfo | None) -> bool:
+    """Whether the menu opened for this target may be a command palette drawn in the target's own window, not a
+    pop-up of its own: VS Code's quick input (the target is its integrated terminal, or a control that could not
+    be told), the palette of Windows Terminal or WezTerm (the executor's target for it names no control)."""
+    if _is_integrated_terminal(target_window, target) or _code_focus_unknown(target_window, target):
+        return True
+    return target is None and _program_in(target_window, _PALETTE_TERMINAL_APPS, _PALETTE_TERMINAL_CLASSES)
+
+
+def _code_palette_key(combo: KeyCombo, window: WindowInfo | None) -> bool:
+    """A key that opens VS Code's quick input from its integrated terminal (their commands are in
+    ``terminal.integrated.commandsToSkipShell`` by default, so the shell does not get them): Ctrl+Shift+P
+    and F1 (the command palette), Ctrl+P and Ctrl+E (Quick Open, where ">" turns it into the command
+    palette) and, not on Linux where it quits, Ctrl+Q (quickOpenView, the same quick input)."""
+    mods = set(combo.modifiers)
+    key = combo.key
+    if key == "f1":
+        return not mods
+    if key == "p" and mods == {"ctrl", "shift"}:
+        return True
+    if key in ("p", "e") and mods == {"ctrl"}:
+        return True
+    return key == "q" and mods == {"ctrl"} and not _is_x11(window)
 
 
 def _is_menu_letter(combo: KeyCombo) -> bool:
@@ -795,9 +849,10 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
     key may choose 「貼り付け」 or 「開く」 there: the menu key and Shift+F10 (the context menu), Alt+Space
     (the window menu; Shift does not matter), Alt or F10 alone (the menu bar), Alt and a letter in a
     terminal with a menu bar (``_MENU_BAR_TERMINAL_APPS``: 編集(E); Tera Term's paste keys excepted),
-    Ctrl+Shift+P in Windows Terminal and WezTerm (the command palette), and Ctrl+Shift+P or F1 in the
-    integrated terminal of VS Code (its command palette). The executor remembers the menu's target after
-    such a key (wiring note section 3) and ends a run of keys before it."""
+    Ctrl+Shift+P in Windows Terminal and WezTerm (the command palette), and in the integrated terminal of
+    VS Code, or in VS Code where the focus cannot be told (it may be that terminal), the keys that open its
+    quick input (``_code_palette_key``: Ctrl+Shift+P, F1, Ctrl+P, Ctrl+E, Ctrl+Q). The executor remembers
+    the menu's target after such a key (wiring note section 3) and ends a run of keys before it."""
     mods = set(combo.modifiers)
     key = combo.key
     if key == "menu":
@@ -808,11 +863,13 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
         return mods <= {"shift"}
     if key == "alt":
         return not mods
+    if key == "p" and mods == {"ctrl", "shift"} and _program_in(window, _PALETTE_TERMINAL_APPS, _PALETTE_TERMINAL_CLASSES):
+        return True
+    if _code_palette_key(combo, window) and (_is_integrated_terminal(window, element) or _code_focus_unknown(window, element)):
+        return True
     if len(key) == 1 and key.isascii() and key.isalpha() and "alt" in mods and mods <= {"alt", "shift"}:
         return _program_in(window, _MENU_BAR_TERMINAL_APPS, _MENU_BAR_TERMINAL_CLASSES) and not is_paste_combo(combo, window)
-    if key == "p" and mods == {"ctrl", "shift"}:
-        return _program_in(window, _PALETTE_TERMINAL_APPS, _PALETTE_TERMINAL_CLASSES) or _is_integrated_terminal(window, element)
-    return key == "f1" and not mods and _is_integrated_terminal(window, element)
+    return False
 
 
 def _is_x11(window: WindowInfo | None) -> bool:
@@ -863,10 +920,12 @@ def _is_account_field(element: ElementInfo) -> bool:
 
 def _is_message_box(element: ElementInfo | None, kind: str = "chat") -> bool:
     """An editable text control that is not a search or address box, nor (in a chat app) a sign-in
-    field (a password field never gets here: the password rules come first)."""
+    field (a password field never gets here: the password rules come first). The search words are looked
+    for outside the channels and people the name mentions (``_MENTION``): "Message #search-team" and
+    「#移動連絡 へのメッセージ」 are message boxes (D), "Search in #general" is a search box."""
     if element is None or element.role.casefold() not in _TEXT_ROLES:
         return False
-    name = _fold(element.name)
+    name = _MENTION.sub(" ", _fold(element.name))
     compact = "".join(name.split())
     if any(word in compact for word in _SEARCH_BOX_WORDS) or _SEARCH_BOX_NAME.search(name) is not None:
         return False
@@ -1347,17 +1406,22 @@ class Policy:
         In the message box of a chat or mail app the keys that send the message ask
         「メッセージを送信します」 with what is in the box; so do they in such an app when the focused
         control cannot be told (``element`` None, or no control: ``_focus_unknown``), the question
-        saying that the box could not be read. Enter in the box of VS Code's command palette opened
-        from its integrated terminal runs a command that may paste into the terminal: asked like a key
-        that chooses an unknown entry of the terminal's menu (``_in_terminal_palette``)."""
+        saying that the box could not be read, and in a mail app wherever the focus is but in a text
+        box that is no message box (a search box). Enter in VS Code's quick input opened from its
+        integrated terminal runs the highlighted entry, which may paste into the terminal
+        (``in_terminal_palette``, ``_palette_enter_verdict``); text keys there filter its list. In VS
+        Code where the focus cannot be told it may be that terminal: Enter and the paste keys get the
+        question of input there (``_code_focus_unknown``)."""
         return self._check_key(combo, window, element, clipboard=clipboard, controls=controls, paste_into=paste_into)
 
     def _check_key(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, *, clipboard: str | None,
         controls: Sequence[ElementInfo] | None = (),
         paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None, typed: str = "",
+        keys: Sequence[KeyCombo] = (),
     ) -> Verdict:
-        """``check_key``; ``typed``: what ``check_keyboard`` typed into ``element`` before this key."""
+        """``check_key``; ``typed``: what ``check_keyboard`` typed into ``element`` before this key, ``keys``:
+        the other keys it pressed there before it (what they changed is not known)."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
@@ -1367,7 +1431,15 @@ class Policy:
         mods = set(combo.modifiers)
         if combo.key == "delete" and "shift" in mods and "ctrl" not in mods:
             return Verdict("confirm", S.CONFIRM_PERMANENT_DELETE, S.CONFIRM_PERMANENT_DELETE_DETAIL)
-        if _in_menu(element, paste_into):
+        if in_terminal_palette(window, element, paste_into):
+            assert paste_into is not None
+            if _is_text_key(combo):
+                return ALLOW  # typed into its box (also with a row reported as the focus): it filters the list
+            if combo.key == "enter" and "win" not in mods:  # VS Code's quick input accepts with Ctrl, Alt or Shift too
+                verdict = self._palette_enter_verdict(window, element, paste_into, clipboard, typed=typed, keys=keys)
+                return verdict or ALLOW
+            # Other keys get the rules below, not those of a menu's letters: Alt and a letter goes to VS Code
+        elif _in_menu(element, paste_into):
             verdict = self._menu_key_verdict(combo, window, element, controls, clipboard=clipboard, paste_into=paste_into)
             if verdict is not None:
                 return verdict
@@ -1377,13 +1449,13 @@ class Policy:
             if not verdict.allowed:
                 return verdict
         else:
-            if combo.key == "enter" and "win" not in mods:  # VS Code's quick pick accepts with Ctrl, Alt or Shift too
-                verdict = self._palette_verdict(window, element, paste_into, clipboard)
-                if verdict is not None:
-                    return verdict
             send = self._send_verdict(combo, window, element, typed)
             if send is not None:
                 return send
+            if _code_focus_unknown(window, element) and "win" not in mods and (
+                _runs_line(combo, commands=True) or is_paste_combo(combo, window)
+            ):  # E: the focus may be VS Code's integrated terminal, where this runs the line or pastes
+                return self._input_verdict([typed, combo] if typed else [combo], window, element, clipboard)
             if combo.key in ("enter", "space"):
                 return self.check_activate(element, window, key=combo.key, clipboard=clipboard, paste_into=paste_into)
         if not is_access_key_press(combo, element):
@@ -1421,7 +1493,8 @@ class Policy:
         ``check_key`` for the steps is returned, a typed line break counting as Enter on
         ``element`` (there the focus moves, so the executor checks each action as it comes); a key
         that opens a menu makes the next keys choose its entries (the menu's target: ``element``)
-        until one of them chooses one.
+        until one of them chooses one. VS Code's quick input stays open while its list is filtered
+        (``in_terminal_palette``).
         """
         blocked = self.check_window(window)
         if not blocked.allowed:
@@ -1434,18 +1507,24 @@ class Policy:
             in_menu = _in_menu(element, paste_into) or _menu_may_still_be_open(window, element, paste_into)
             return self._input_verdict(steps, window, element, clipboard, in_menu=in_menu)
         typed = ""  # what the steps typed so far (a message box sends it with what was in it)
+        keys: list[KeyCombo] = []  # the other keys pressed so far
         menu = paste_into  # the target of the menu that is open, if one is
         for step in steps:
-            chooses = menu is not None and _in_menu(element, menu)
+            chooses = menu is not None and not in_terminal_palette(window, element, menu) and _in_menu(element, menu)
             if isinstance(step, str):
-                verdict = self._check_type(step, window, element, before=typed, paste_into=menu)
+                verdict = self._check_type(step, window, element, before=typed, keys=tuple(keys), paste_into=menu)
                 typed += step
                 chooses = chooses and bool(step)
                 if verdict.allowed and ("\n" in step or "\r" in step):
                     verdict = self._check_key(_ENTER, window, element, clipboard=clipboard)
             else:
-                verdict = self._check_key(step, window, element, clipboard=clipboard, paste_into=menu, typed=typed)
-                typed += _typed_character(step)
+                verdict = self._check_key(
+                    step, window, element, clipboard=clipboard, paste_into=menu, typed=typed, keys=tuple(keys)
+                )
+                character = _typed_character(step)
+                typed += character
+                if not character:
+                    keys.append(step)
                 chooses = chooses and _chooses_entry(step)
             if not verdict.allowed:
                 return verdict
@@ -1478,31 +1557,43 @@ class Policy:
         message box of a chat app a line break sends the message (「メッセージを送信します」), also
         where the focused control cannot be told (``_focus_unknown``). ``paste_into``: the target of
         the menu now open (see ``check_click``); there the first character chooses an entry, as the
-        key it is typed with (``check_key``), and in the box of VS Code's palette opened from its
-        integrated terminal a line break runs a command, as Enter does there."""
+        key it is typed with (``check_key``). In VS Code's quick input opened from its integrated
+        terminal (``in_terminal_palette``) text filters the list and a line break runs the highlighted
+        entry, as Enter does there; in VS Code where the focus cannot be told a line break may run the
+        line in that terminal (``_code_focus_unknown``)."""
         return self._check_type(text, window, element, paste_into=paste_into)
 
     def _check_type(
         self, text: str, window: WindowInfo | None, element: ElementInfo | None, *, before: str = "",
-        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+        keys: Sequence[KeyCombo] = (), paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
     ) -> Verdict:
-        """``check_type``; ``before``: what ``check_keyboard`` typed into ``element`` before ``text``."""
+        """``check_type``; ``before``: what ``check_keyboard`` typed into ``element`` before ``text``, ``keys``:
+        the other keys it pressed there before it."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
         if (element is not None and element.is_password) or takes_commands(window, element):
             in_menu = _in_menu(element, paste_into) or _menu_may_still_be_open(window, element, paste_into)
             return self._input_verdict([text], window, element, None, in_menu=in_menu)
+        if in_terminal_palette(window, element, paste_into):
+            assert paste_into is not None
+            lines = text.replace("\r\n", "\n").replace("\r", "\n")
+            if "\n" not in lines:
+                return ALLOW  # it filters the list
+            head, _, rest = lines.partition("\n")
+            if rest:  # the entry runs, and the rest goes where the focus goes then: back to the terminal, likely
+                target_window, target = paste_into
+                return self._input_verdict([before + text], target_window, target, None, in_menu=True)
+            verdict = self._palette_enter_verdict(window, element, paste_into, None, typed=before + head, keys=keys)
+            return verdict or ALLOW
         if text and _in_menu(element, paste_into):
             first = _key_for(text[0])
             if first is not None:
                 verdict = self._menu_key_verdict(first, window, element, (), clipboard=None, paste_into=paste_into)
                 if verdict is not None:
                     return verdict
-        if "\n" in text or "\r" in text:  # a line break is Enter
-            verdict = self._palette_verdict(window, element, paste_into, None)
-            if verdict is not None:
-                return verdict
+        if ("\n" in text or "\r" in text) and _code_focus_unknown(window, element):
+            return self._input_verdict([before + text], window, element, None)  # E: it may be the terminal
         found = _message_app(window)
         box = None if _focus_unknown(element) else element  # a focus that cannot be told may be the message box
         if ("\n" in text or "\r" in text) and found is not None and found[0] == "chat" and (box is None or _is_message_box(box)):
@@ -1524,10 +1615,11 @@ class Policy:
         opens one (``opens_menu``), and its window. It serves two rules. Choosing "Paste" in the
         menu pastes there, so that is asked about like Ctrl+V when it is a terminal, a command box
         or a password field (Tera Term's 「貼り付け<CR>」 also presses Enter; a command palette's row
-        named Paste, a list item, counts: ``_is_palette_paste_row``). In the menu of a program
-        item in a file view or in a file dialog's list, 「開く」 / "Open" (and the like: 「作成者モードで
-        開く」, "Run with PowerShell 7") starts the program, so it is asked about like a double click
-        on it; another entry of that menu that is not an everyday one (``_HARMLESS_ENTRY_WORDS``:
+        named Paste, a list item, counts: ``_is_palette_paste_row``; a click on a part of an entry,
+        which does not tell which entry it is, asks too: ``_entry_part_verdict``). In the menu of a
+        program item in a file view or in a file dialog's list, 「開く」 / "Open" (and the like: 「作成者
+        モードで開く」, "Run with PowerShell 7") starts the program, so it is asked about like a double
+        click on it; another entry of that menu that is not an everyday one (``_HARMLESS_ENTRY_WORDS``:
         コピー, 名前の変更, プロパティ ...) may start it too (the entries of 「プログラムから開く」 open it
         with the program they name) and asks 「「…」を選びます」. Without it, the window under the
         pointer is assumed for Paste, and Open asks nothing."""
@@ -1538,7 +1630,7 @@ class Policy:
             return self._click_paste_verdict(window, button, clipboard)
         if button == "right":
             return ALLOW  # a context menu; what is chosen in it is checked when it is pressed
-        return self._press_verdict(element, window, clicks=clicks, clipboard=clipboard, paste_into=paste_into)
+        return self._press_verdict(element, window, clicks=clicks, clipboard=clipboard, paste_into=paste_into, click=True)
 
     # -- shell ----------------------------------------------------------------
     def check_open(
@@ -1613,20 +1705,29 @@ class Policy:
     def _press_verdict(
         self, element: ElementInfo | None, window: WindowInfo | None, *, clicks: int = 1, enter: bool = False,
         clipboard: str | None = None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+        click: bool = False,
     ) -> Verdict:
         """Pressing ``element`` in ``window`` (a click, Enter or Space, an access key).
         ``paste_into``: the target of the menu ``element`` belongs to (see ``check_click``), for
-        its Paste entry and for the entries of a program item's menu."""
-        if element is None:
-            return ALLOW
-        if _is_paste_item(element) or _is_palette_paste_row(element, paste_into):
+        its Paste entry and for the entries of a program item's menu; ``click``: a click, which may
+        hit a part of an entry instead of the entry (``_entry_part_verdict``)."""
+        if element is not None and (_is_paste_item(element) or _is_palette_paste_row(element, paste_into)):
             target_window, target = paste_into if paste_into is not None else (window, None)
             blocked = self.check_window(target_window)
             if not blocked.allowed:
                 return blocked
-            if (target is not None and target.is_password) or takes_commands(target_window, target):
+            # A menu's target in VS Code whose control could not be told may be its terminal (_may_take_commands);
+            # with no menu the window itself is meant, whatever has its focus.
+            commands = _may_take_commands(target_window, target) if paste_into is not None else takes_commands(target_window, None)
+            if (target is not None and target.is_password) or commands:
                 steps = [_PASTE, _ENTER] if _pastes_and_enters(element) else [_PASTE]
                 return self._input_verdict(steps, target_window, target, clipboard)
+        if click and paste_into is not None:
+            part = self._entry_part_verdict(element, window, paste_into, clipboard)
+            if part is not None:
+                return part
+        if element is None:
+            return ALLOW
         if paste_into is not None:
             target_window, target = paste_into
             program = _menu_program(target_window, target)
@@ -1688,20 +1789,22 @@ class Policy:
         return ALLOW
 
     def _unknown_entry_verdict(
-        self, target: tuple[WindowInfo | None, ElementInfo | None], clipboard: str | None,
+        self, target: tuple[WindowInfo | None, ElementInfo | None], clipboard: str | None, *,
+        note: str = S.MENU_KEY_PASTE_NOTE,
     ) -> Verdict | None:
         """A key that chooses an entry of an open menu without knowing which: asked about as
         「貼り付け」 when the menu's target takes commands or is a password field (in Tera Term also as
-        「貼り付け<CR>」), as 「開く」 when it is a program in a file view or a file dialog; else None."""
+        「貼り付け<CR>」), as 「開く」 when it is a program in a file view or a file dialog; else None.
+        ``note`` says why the entry is not known (a click: ``MENU_CLICK_PASTE_NOTE``)."""
         target_window, item = target
         blocked = self.check_window(target_window)
         if not blocked.allowed:
             return blocked
-        if (item is not None and item.is_password) or takes_commands(target_window, item):
+        if (item is not None and item.is_password) or _may_take_commands(target_window, item):
             paste = self._input_verdict([_PASTE], target_window, item, clipboard)
             if paste.kind != "confirm":
                 return paste
-            notes = [S.MENU_KEY_PASTE_NOTE] + ([S.MENU_PASTE_CR_NOTE] if _is_tera_term(target_window) else [])
+            notes = [note] + ([S.MENU_PASTE_CR_NOTE] if _is_tera_term(target_window) else [])
             return replace(paste, detail="\n".join([paste.detail, *notes]))
         program = _menu_program(target_window, item)
         if program is not None:
@@ -1710,17 +1813,73 @@ class Policy:
             return replace(opening, detail=opening.detail + "\n" + S.MENU_KEY_OPEN_NOTE)
         return None
 
-    def _palette_verdict(
-        self, window: WindowInfo | None, element: ElementInfo | None,
-        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None, clipboard: str | None,
+    def _entry_part_verdict(
+        self, element: ElementInfo | None, window: WindowInfo | None,
+        paste_into: tuple[WindowInfo | None, ElementInfo | None], clipboard: str | None,
     ) -> Verdict | None:
-        """Enter in the box of VS Code's command palette opened from its integrated terminal
-        (``_in_terminal_palette``): it runs the highlighted command, which cannot be told from here, so
-        it is asked about as 「貼り付け」 into the terminal, like a key that chooses an unknown entry of a
-        terminal's menu (Enter with the focus on one of the palette's rows gets that rule as it is);
-        None elsewhere. Typing there filters the list and asks nothing."""
-        if paste_into is None or not _in_terminal_palette(window, element, paste_into):
+        """C: a click, while a menu is open, on what may be a part of one of its entries rather than an
+        entry (``_ENTRY_PART_ROLES``: a piece of a row's label in VS Code's palette, the text of an entry
+        drawn with XAML, an icon, no control that could be read): in a window with no title (a menu's own
+        pop-up), where no window was told, or in the target's window when the menu may be a palette drawn
+        there (``_palette_in_window``). When the menu's target takes commands or is a password field that
+        entry may be 「貼り付け」: a part named like Paste gets the question of that entry, another the
+        question of an entry that cannot be told (``MENU_CLICK_PASTE_NOTE``). None otherwise: a list item
+        is a whole row and is told by its name, a click outside the menu closes it (a context menu's
+        pop-up is a window of its own), and the menu of a program item has its own rules
+        (``_press_verdict``)."""
+        if element is not None and element.role.casefold() not in _ENTRY_PART_ROLES:
             return None
+        target_window, target = paste_into
+        if not ((target is not None and target.is_password) or _may_take_commands(target_window, target)):
+            return None
+        if window is not None and window.title.strip() and not (
+            target_window is not None and window.handle == target_window.handle and _palette_in_window(target_window, target)
+        ):
+            return None
+        if element is not None and _is_paste_name(element):
+            blocked = self.check_window(target_window)
+            if not blocked.allowed:
+                return blocked
+            steps = [_PASTE, _ENTER] if _pastes_and_enters(element) else [_PASTE]
+            return self._input_verdict(steps, target_window, target, clipboard)
+        return self._unknown_entry_verdict(paste_into, clipboard, note=S.MENU_CLICK_PASTE_NOTE)
+
+    def _palette_enter_verdict(
+        self, window: WindowInfo | None, element: ElementInfo | None,
+        paste_into: tuple[WindowInfo | None, ElementInfo | None], clipboard: str | None, *,
+        typed: str = "", keys: Sequence[KeyCombo] = (),
+    ) -> Verdict | None:
+        """Enter in VS Code's quick input opened from its integrated terminal (``in_terminal_palette``): it
+        runs the highlighted entry. ``typed`` and ``keys``: what was typed and the other keys pressed there
+        before it in the same check. By where the focus is:
+
+        - a row: that row runs, as a click on it would (a row named Paste, "Terminal: Paste into Active
+          Terminal", asks as 「貼り付け」: ``_is_palette_paste_row``; another row nothing). After typing or
+          another key a different row may be highlighted: asked like a key that chooses an unknown entry
+          of the terminal's menu;
+        - the box: its text tells what the list holds. Only commands (">": the command palette) can
+          paste; files (Quick Open), symbols and lines cannot (B: every Enter asked, also in the editor
+          a command moved the focus to). Commands, or text that could not be read or that a key changed:
+          asked like a key that chooses an unknown entry of the terminal's menu;
+        - no control that can be told: the quick input may have closed, and Enter may run the terminal's
+          line as well as choose a command: one question shows both, with what was typed.
+
+        None: nothing to ask."""
+        if _code_focus_unknown(window, element):
+            steps: list[str | KeyCombo] = [typed, _ENTER] if typed else [_ENTER]
+            return self._input_verdict(steps, window, element, clipboard, in_menu=True)
+        assert element is not None
+        if element.role.casefold() == "listitem":
+            if typed or keys:
+                return self._unknown_entry_verdict(paste_into, clipboard)
+            verdict = self._press_verdict(element, window, enter=True, clipboard=clipboard, paste_into=paste_into)
+            return None if verdict.allowed else verdict
+        changed = any(key.key not in _LIST_KEYS or key.modifiers for key in keys)  # ↑↓ move the highlight only
+        if element.value is not None and not changed:
+            text = unicodedata.normalize("NFKC", element.value + typed)
+            # A typed ">" counts wherever it is: the caret may have stood at the start of the box.
+            if not text.lstrip().startswith(">") and ">" not in unicodedata.normalize("NFKC", typed):
+                return None  # Quick Open: a file, a symbol, a line; nothing pastes
         return self._unknown_entry_verdict(paste_into, clipboard)
 
     def _unknown_key_verdict(
@@ -1749,10 +1908,13 @@ class Policy:
         access key ignores it); None for other keys and boxes. Where the control that gets the keys
         cannot be told (``_focus_unknown``) it may be the message box: the key is asked about too,
         the question saying that the box could not be read (V1-16: Enter sent a chat message with
-        no question while UI Automation reported no focused element)."""
+        no question while UI Automation reported no focused element). A mail app sends the mail
+        being written at its keys wherever the focus is in that window, on a toolbar button or an
+        attachment too (F): asked there as well, saying that Ctrl+Enter may press that control
+        instead when pressing it would ask. Not in a text box that is no message box (a search box,
+        an address box), nor in a dialog box (its own buttons take Alt and a letter)."""
         found = _message_app(window)
-        box = None if _focus_unknown(element) else element
-        if found is None or (box is not None and not _is_message_box(box, found[0])):
+        if found is None:
             return None
         kind, service = found
         mods = set(combo.modifiers)
@@ -1760,7 +1922,18 @@ class Policy:
             sends = (mods <= {"ctrl"} or mods == _MORE_SEND_KEYS.get(service)) if kind == "chat" else mods == {"ctrl"}
         else:
             sends = kind == "mail" and combo.key == "s" and mods in ({"alt"}, {"alt", "shift"})
-        return self._message_verdict(window, box, typed, kind=kind) if sends else None
+        if not sends:
+            return None
+        box = None if _focus_unknown(element) else element
+        if box is None or _is_message_box(box, kind):
+            return self._message_verdict(window, box, typed, kind=kind)
+        if kind != "mail" or box.role.casefold() in _TEXT_ROLES or _is_file_dialog(window):
+            return None
+        verdict = self._message_verdict(window, None, typed, kind=kind)  # a control, not the mail: nothing to show
+        if combo.key == "enter" and self._control_verdict(box).kind == "confirm":
+            note = S.SEND_KEY_PRESSES_NOTE.format(name=_flat(box.name, middle=True))
+            verdict = replace(verdict, detail=f"{verdict.detail}\n{note}")
+        return verdict
 
     def _message_verdict(
         self, window: WindowInfo | None, element: ElementInfo | None, typed: str, *, kind: str = "chat",
@@ -1871,6 +2044,8 @@ class Policy:
             lines.append(S.INPUT_SELECTION_NOTE)
         if run.masked:
             lines.append(S.INPUT_MASK_NOTE)
+        if _code_focus_unknown(window, element):  # E: VS Code, where the keys may go to its terminal or elsewhere
+            lines.append(S.INPUT_FOCUS_UNKNOWN_NOTE)
         if password:
             lines.append(S.INPUT_UNSURE_NOTE)
         return Verdict("confirm", title, "\n".join([detail, *lines]), batch_may_cover=False)

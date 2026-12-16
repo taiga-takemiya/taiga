@@ -30,6 +30,11 @@ def test_sanitize_removes_everything_that_redirects_billing_or_models():
         "CLAUDE_CODE_USE_GATEWAY": "1", "ANTHROPIC_UNIX_SOCKET": "/tmp/fwd.sock", "CLAUDE_CODE_CUSTOM_OAUTH_URL": "https://sso.example",
         "ANTHROPIC_MODEL": "claude-fable-5-2", "ANTHROPIC_DEFAULT_SONNET_MODEL": "something-else",
         "CLAUDE_CODE_OAUTH_TOKEN": "subscription-token", "PATH": "/usr/bin", "HOME": "/home/u",
+        # Merged into every request: fast mode, which usage credits pay for, can be asked for here.
+        "CLAUDE_CODE_EXTRA_BODY": '{"speed": "fast"}', "ANTHROPIC_BETAS": "fast-mode",
+        "CLAUDE_CODE_OPUS_4_6_FAST_MODE_OVERRIDE": "1",
+        "CLAUDE_CODE_MODEL_CATALOG": "{}", "CLAUDE_CODE_MODEL_CATALOG_URL": "https://catalog.example",
+        "CLAUDE_CODE_EXTRA_METADATA": "{}", "ANTHROPIC_LOG": "debug",  # a log of every request on standard error
     }
     removed = sanitize_environment(env)
     assert set(removed) == {
@@ -39,6 +44,7 @@ def test_sanitize_removes_everything_that_redirects_billing_or_models():
         "ANTHROPIC_FOUNDRY_AUTH_TOKEN", "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_AWS_BASE_URL",
         "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
         "CLAUDE_CODE_USE_GATEWAY", "ANTHROPIC_UNIX_SOCKET", "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "CLAUDE_CODE_EXTRA_BODY", "ANTHROPIC_BETAS", "CLAUDE_CODE_OPUS_4_6_FAST_MODE_OVERRIDE",
     }
     # The subscription token from `claude setup-token` and ordinary variables stay.
     assert env == {"CLAUDE_CODE_OAUTH_TOKEN": "subscription-token", "PATH": "/usr/bin", "HOME": "/home/u"}

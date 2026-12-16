@@ -13,7 +13,7 @@ from claude_agent_sdk import SystemMessage
 from hayate import strings as S
 from hayate.agent import auth as auth_module
 from hayate.agent import session as session_module
-from hayate.agent.auth import BILLING_ENV_VARS, MODEL_ENV_VARS, AuthStatus
+from hayate.agent.auth import BILLING_ENV_VARS, MODEL_ENV_VARS, REQUEST_ENV_VARS, AuthStatus
 from hayate.events import Notice, Phase, PhaseChanged, SessionReady, TaskStarted, UsageChanged
 from test_session import MODEL, PLAN_AUTH, PLAN_INFO, Rig, assistant, hello, rate, result, tool_use
 
@@ -193,6 +193,64 @@ def test_credits_for_a_models_own_weekly_limit_hold_that_model_only(make_rig):
     third = rig.finished(3)
     assert (third.outcome, third.summary) == ("limit", S.CREDITS_HOLD_MODEL.format(until=until, model="Opus"))
     assert len(rig.hub.sent_texts) == 2
+
+
+@pytest.mark.parametrize("held", ["opus", "every model"])
+@pytest.mark.parametrize("when", ["before the stop", "after the stop"])
+def test_a_plan_report_later_in_the_same_turn_does_not_end_the_hold_it_began(make_rig, held, when):
+    # A report later in the turn can be another request's (a side request on another model):
+    # it does not show that the plan pays for what credits were paying for a moment ago.
+    rig = make_rig(model="opus").start()
+    reset = int(time.time()) + 5 * 86400
+    if held == "opus":
+        billed_report = rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset,
+                             raw={"isUsingOverage": True, "unifiedWindows": open_windows(reset)})
+    else:  # credits beside the open plan, for some model: every model is held
+        billed_report = rate("allowed", rate_limit_type="five_hour", utilization=0.2, resets_at=reset,
+                             raw={"isUsingOverage": False, "overageInUse": True})
+    plan_report = rate("allowed", rate_limit_type="five_hour", utilization=0.31)
+
+    @rig.script
+    async def billed(client):
+        yield billed_report
+        if when == "before the stop":
+            yield plan_report
+        await client.wait_interrupt()
+        if when == "after the stop":
+            yield plan_report
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    assert sorted(rig.controller._holds) == (["opus"] if held == "opus" else [""])
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).outcome == "limit"
+    assert len(rig.hub.sent_texts) == 1  # the second request never reached Claude Code
+
+
+def test_a_plan_report_in_a_later_turn_ends_the_hold(make_rig):
+    # Without "plan only" a held request is sent; its plan report shows the plan pays again.
+    rig = make_rig(model="opus", plan_only=False).start()
+    reset = int(time.time()) + 5 * 86400
+
+    @rig.script
+    async def billed(client):
+        yield rate("rejected", rate_limit_type="seven_day_opus", overage_status="allowed", resets_at=reset,
+                   raw={"isUsingOverage": True, "unifiedWindows": open_windows(reset)})
+        yield assistant("続けます")
+
+    rig.controller.submit("一つ目")
+    rig.finished(1)
+    assert sorted(rig.controller._holds) == ["opus"]
+
+    @rig.script
+    async def on_plan(client):
+        yield rate("allowed", rate_limit_type="five_hour", utilization=0.31)
+        yield assistant("プランで実行しました")
+
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).summary == "プランで実行しました"
+    assert rig.controller._holds == {}
 
 
 @pytest.mark.parametrize("windows", [None, "five_hour_used_up"])
@@ -397,6 +455,55 @@ def test_a_clock_moved_forward_while_hayate_was_closed_does_not_end_the_kept_hol
     done = again.finished(1)
     assert done.outcome == "limit" and again.hub.sent_texts == []
     assert done.summary == S.CREDITS_HOLD.format(until=S.CREDITS_UNTIL_GUESS.format(time=session_module.clock_text(hold.until)))
+
+
+@pytest.mark.parametrize("boot", ["boot-1", ""])  # "": no boot id, as on Windows
+def test_a_clock_set_back_by_days_while_running_holds_at_most_the_longest_and_over_a_restart(make_rig, monkeypatch, boot):
+    # NTP puts right a clock that ran nine days ahead. Neither end of the hold is told apart from
+    # the other, so it holds on (fail closed), but no longer than a kept hold is believed: dropped
+    # as not believable after a restart, the next request would be billed.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: boot)
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    real = time.time
+    monkeypatch.setattr(session_module.time, "time", lambda: real() - 9 * 86400)
+    time.sleep(0.3)  # a few housekeeping rounds with the moved clock
+    hold = rig.controller._holds[""]
+    longest = session_module.CREDITS_HOLD_LONGEST
+    assert hold.until <= time.time() + longest + 1 and hold.deadline <= session_module._awake() + longest + 1
+    assert hold.until >= time.time() + longest - 60  # still held, by the clock as it is now
+    rig.controller.submit("二つ目")
+    assert rig.finished(2).outcome == "limit"
+    rig.close()
+
+    again = make_rig().start()  # the same work folder
+    assert sorted(again.controller._holds) == [""]
+    again.controller.submit("三つ目")
+    assert again.finished(1).outcome == "limit" and again.hub.sent_texts == []
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_a_kept_hold_further_away_than_the_longest_holds_for_the_longest(make_rig, tmp_path):
+    # Kept by a clock ahead of the PC's now (set back since Hayate closed, with no boot to tell).
+    kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE
+    kept.parent.mkdir(parents=True)
+    until = time.time() + 9 * 86400
+    kept.write_text(json.dumps([{"until": until, "reset_known": True, "model": "", "usage": {"status": "rejected", "limit_type": "five_hour", "resets_at": int(until)}}]), encoding="utf-8")
+    rig = make_rig().start()
+    hold = rig.controller._holds[""]
+    assert not hold.reset_known and abs(hold.until - (time.time() + session_module.CREDITS_HOLD_LONGEST)) < 60
+    assert rig.log.of(UsageChanged)[-1].resets_at is None  # the far reset is not shown
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "limit" and rig.hub.sent_texts == []
 
 
 @pytest.mark.parametrize("wall_left, awake_left, kept_left, known", [
@@ -1039,7 +1146,7 @@ def test_the_sign_in_from_hayate_is_awaited_until_it_is_the_plan(make_rig, monke
 
 # ---- the environment ----------------------------------------------------------------
 def test_switching_plan_only_off_gives_the_environment_back(make_rig, monkeypatch):
-    for name in (*BILLING_ENV_VARS, *MODEL_ENV_VARS, auth_module.PROFILE_DIR_VAR):
+    for name in (*BILLING_ENV_VARS, *MODEL_ENV_VARS, *REQUEST_ENV_VARS, auth_module.PROFILE_DIR_VAR):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-not-a-key")
     rig = make_rig()

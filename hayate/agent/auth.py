@@ -64,6 +64,11 @@ BILLING_ENV_VARS = (
     "ANTHROPIC_AWS_API_KEY",
     "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
     "AWS_BEARER_TOKEN_BEDROCK",
+    # Merged into every request body (an effort given there is not even clamped): it can ask for
+    # fast mode, which usage credits pay for although the plan has usage left.
+    "CLAUDE_CODE_EXTRA_BODY",
+    "ANTHROPIC_BETAS",  # extra beta features on every request (fast mode is one)
+    "CLAUDE_CODE_OPUS_4_6_FAST_MODE_OVERRIDE",
 )
 
 #: Where Claude Code looks for Anthropic profiles (a Console or workload-identity sign-in,
@@ -82,6 +87,15 @@ MODEL_ENV_VARS = (
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
     "ANTHROPIC_SMALL_FAST_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_MODEL_CATALOG",  # what the model names stand for
+    "CLAUDE_CODE_MODEL_CATALOG_URL",
+)
+
+#: Variables that add to what each request carries, or copy the requests out (a log of them on
+#: Claude Code's standard error, which a debug log of Hayate's keeps).
+REQUEST_ENV_VARS = (
+    "CLAUDE_CODE_EXTRA_METADATA",
+    "ANTHROPIC_LOG",
 )
 
 #: ``authMethod`` values of ``claude auth status`` that name a credential other than the plan.
@@ -96,7 +110,9 @@ _UNNAMED_PLAN = "Claude API"
 def sanitize_environment(
     environ: dict[str, str] | None = None, *, kept: dict[str, str | None] | None = None, profile_dir: str | Path | None = None,
 ) -> list[str]:
-    """Remove billing- and model-redirecting variables. Returns the billing ones removed.
+    """Remove billing- and model-redirecting variables, and those that add to every request.
+
+    Returns the billing ones removed.
 
     ``kept`` collects the values as they were before (``None``: not set) for
     ``restore_environment``. With ``profile_dir``, Claude Code is pointed at that folder
@@ -104,7 +120,7 @@ def sanitize_environment(
     """
     env = os.environ if environ is None else environ
     removed = []
-    for name in (*BILLING_ENV_VARS, *MODEL_ENV_VARS):
+    for name in (*BILLING_ENV_VARS, *MODEL_ENV_VARS, *REQUEST_ENV_VARS):
         value = env.pop(name, None)
         if value is None:
             continue
