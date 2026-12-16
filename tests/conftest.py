@@ -11,13 +11,18 @@ import pytest
 if sys.platform != "win32":
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# The X11 checks use modules that do not exist on Windows; they have nothing to check there.
+collect_ignore = ["test_x11.py"] if sys.platform == "win32" else []
+
+_REAL_DESKTOP_MARKS = ("desktop", "windows", "x11")
+
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     """Keep a picture of the screen when a check on the real desktop fails."""
     outcome = yield
     report = outcome.get_result()
-    if report.when != "call" or not report.failed or item.get_closest_marker("desktop") is None:
+    if report.when != "call" or not report.failed or not any(item.get_closest_marker(mark) for mark in _REAL_DESKTOP_MARKS):
         return
     try:
         import mss
