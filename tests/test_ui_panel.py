@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import re
 import sys
 
 import pytest
@@ -3918,27 +3919,40 @@ def test_panel_repaints_in_the_other_scheme(make, qapp):
     assert (dark, light) == (theme.DARK.bg, theme.LIGHT.bg)
 
 
-def night_sky() -> QPalette:
-    """The colours of Windows 11's high-contrast theme 「夜空」, as Qt reads them from the system."""
+#: Windows 11's contrast theme 「水生」 (Aquatic): its system colours as Microsoft's GetSysColor
+#: documentation lists them (background and text, selected text on its highlight, hyperlink, inactive text).
+AQUATIC = {
+    "window": "#202020", "window_text": "#FFFFFF", "highlight": "#8EE3F0", "highlight_text": "#263B50",
+    "hotlight": "#75E9FC", "gray_text": "#A6A6A6",
+}
+WINDOWS_BLUE = "#0078D4"  # Windows' default accent colour
+
+
+def contrast_theme(**changed: str) -> QPalette:
+    """A contrast theme (Aquatic unless ``changed``) as a Qt palette holds it.
+
+    ``highlight=WINDOWS_BLUE`` is what Qt 6.9 and later put there on Windows: the accent colour.
+    """
+    colours = {**AQUATIC, **changed}
     system = QPalette()
     roles = QPalette.ColorRole
-    for role, colour in (
-        (roles.Window, "#000000"), (roles.WindowText, "#FFFFFF"), (roles.Base, "#000000"), (roles.Text, "#FFFFFF"),
-        (roles.Button, "#000000"), (roles.ButtonText, "#FFFFFF"), (roles.Highlight, "#8EE3F0"),
-        (roles.HighlightedText, "#263B50"), (roles.Link, "#FFFF00"),
+    for role, key in (
+        (roles.Window, "window"), (roles.Base, "window"), (roles.Button, "window"), (roles.WindowText, "window_text"),
+        (roles.Text, "window_text"), (roles.ButtonText, "window_text"), (roles.Highlight, "highlight"),
+        (roles.HighlightedText, "highlight_text"), (roles.Link, "hotlight"),
     ):
-        system.setColor(role, QColor(colour))
-    system.setColor(QPalette.ColorGroup.Disabled, roles.WindowText, QColor("#A6A6A6"))
+        system.setColor(role, QColor(colours[key]))
+    system.setColor(QPalette.ColorGroup.Disabled, roles.WindowText, QColor(colours["gray_text"]))
     return system
 
 
 def test_a_high_contrast_theme_gives_its_own_colours():
     """wi-15: the theme's pairs only (no tints, no colours of ours), signal colours as text."""
-    p = theme.high_contrast_palette(night_sky())
+    p = theme.high_contrast_palette(contrast_theme())
     assert p.high_contrast and p.dark
-    assert (p.bg, p.surface, p.field, p.text, p.muted, p.border) == ("#000000",) * 3 + ("#FFFFFF",) * 3
+    assert (p.bg, p.surface, p.field, p.text, p.muted, p.border) == ("#202020",) * 3 + ("#FFFFFF",) * 3
     assert (p.ok, p.warn, p.danger) == ("#FFFFFF",) * 3  # the words and icons say which state it is
-    assert (p.accent, p.accent_fill, p.danger_fill, p.on_fill) == ("#FFFF00", "#8EE3F0", "#8EE3F0", "#263B50")
+    assert (p.accent, p.accent_fill, p.danger_fill, p.on_fill) == ("#75E9FC", "#8EE3F0", "#8EE3F0", "#263B50")
     assert p.disabled == "#A6A6A6"  # the theme's GrayText
     assert p.tint(p.warn) == p.bg and p.tint_border(p.accent) == p.text
     sheet = theme.style_sheet(p)
@@ -3947,21 +3961,237 @@ def test_a_high_contrast_theme_gives_its_own_colours():
     assert not theme.LIGHT.high_contrast and theme.LIGHT.disabled != theme.LIGHT.gray
 
 
+def test_the_contrast_ratio_is_wcags():
+    assert theme.contrast_ratio("#000000", "#FFFFFF") == pytest.approx(21.0)
+    assert theme.contrast_ratio("#FFFFFF", "#FFFFFF") == pytest.approx(1.0)
+    for a, b in (("#263B50", WINDOWS_BLUE), ("#263B50", "#8EE3F0"), (theme.LIGHT.text, theme.LIGHT.bg)):
+        assert theme.contrast_ratio(a, b) == pytest.approx(contrast(a, b)) == pytest.approx(theme.contrast_ratio(b, a))
+
+
+def test_an_accent_colour_in_highlight_is_not_taken_for_the_themes_pair():
+    """HC-HIGHLIGHT: Qt 6.9+ fills Highlight with the accent colour under a contrast theme.
+
+    Paired with the theme's highlighted text that gave the Stop and send buttons 2.5:1. The fill
+    becomes the theme's text colour with its window colour on it (16:1 on Aquatic).
+    """
+    assert contrast(AQUATIC["highlight_text"], WINDOWS_BLUE) < 3.0  # what the Stop button showed
+    p = theme.high_contrast_palette(contrast_theme(highlight=WINDOWS_BLUE))
+    assert (p.accent_fill, p.danger_fill, p.on_fill) == ("#FFFFFF", "#FFFFFF", "#202020")
+    assert contrast(p.on_fill, p.danger_fill) >= 4.5 and p.fill_ring == p.on_fill
+    assert (p.bg, p.text, p.accent) == ("#202020", "#FFFFFF", "#75E9FC")  # the rest is the theme's, as before
+
+
+def test_a_hyperlink_colour_that_does_not_read_gives_way_to_the_text_colour():
+    p = theme.high_contrast_palette(contrast_theme(hotlight="#3A3A3A"))  # 1.4:1 on #202020
+    assert p.accent == "#FFFFFF"
+    assert theme.high_contrast_palette(contrast_theme()).accent == "#75E9FC"
+
+
+def test_a_weak_pair_of_the_theme_stays_when_its_window_pair_is_weaker_still():
+    """A theme the user made with little contrast everywhere: its highlight pair is still the best there is."""
+    weak = {"window": "#999999", "window_text": "#FFFFFF", "highlight": "#000000", "highlight_text": "#666666"}
+    assert contrast(weak["window_text"], weak["window"]) < contrast(weak["highlight_text"], weak["highlight"]) < 4.5
+    p = theme.high_contrast_palette(contrast_theme(**weak))
+    assert (p.accent_fill, p.on_fill) == ("#000000", "#666666")
+
+
+def test_on_windows_the_contrast_theme_is_read_from_windows_itself(qapp, monkeypatch):
+    """HC-HIGHLIGHT: GetSysColor holds the theme's own highlight pair where Qt's palette has the accent."""
+    monkeypatch.setattr(qapp, "palette", lambda *args: contrast_theme(highlight=WINDOWS_BLUE))  # what Qt holds
+    monkeypatch.setattr(theme.native, "system_colours", lambda: dict(AQUATIC))
+    try:
+        p = theme.high_contrast_palette(theme._contrast_theme_colours(qapp))
+        assert (p.bg, p.text, p.accent, p.disabled) == ("#202020", "#FFFFFF", "#75E9FC", "#A6A6A6")
+        assert (p.accent_fill, p.danger_fill, p.on_fill) == ("#8EE3F0", "#8EE3F0", "#263B50")  # the theme's pair
+        # Elsewhere, or when Windows cannot say: Qt's palette (and the fill that reads).
+        monkeypatch.setattr(theme.native, "system_colours", lambda: None)
+        assert theme.high_contrast_palette(theme._contrast_theme_colours(qapp)).accent_fill == "#FFFFFF"
+
+        def broken():
+            raise OSError("no user32")
+
+        monkeypatch.setattr(theme.native, "system_colours", broken)
+        assert theme.high_contrast_palette(theme._contrast_theme_colours(qapp)).accent_fill == "#FFFFFF"
+    finally:
+        monkeypatch.undo()
+        theme.apply_theme(qapp, dark=True)  # (this module's look; the platform palette was asked for)
+
+
+@pytest.mark.parametrize("highlight", [AQUATIC["highlight"], WINDOWS_BLUE], ids=["themes-highlight", "accent-in-highlight"])
+def test_in_high_contrast_every_state_is_marked_with_the_themes_colours(highlight):
+    """HC-MENU-SELECTION: the chosen menu item, hover and press take the theme's selection pair, no tints.
+
+    A tint of ours (9 % of the text colour) sat 1.3:1 from the window colour: the item Enter would
+    choose could not be seen.
+    """
+    p = theme.high_contrast_palette(contrast_theme(highlight=highlight))
+    sheet = theme.style_sheet(p)
+    theirs = {p.bg, p.text, p.accent, p.accent_fill, p.on_fill, p.disabled}
+    assert set(re.findall(r"#[0-9A-F]{6}", sheet.upper())) <= theirs  # nothing mixed in anywhere
+    for pair in ((p.text, p.bg), (p.accent, p.bg), (p.on_fill, p.accent_fill), (p.fill_ring, p.accent_fill)):
+        assert contrast(*pair) >= 4.5, pair
+    assert f"QMenu::item:selected {{ background: {p.accent_fill}; color: {p.on_fill}; }}" in sheet
+    lit = f"background: {p.accent_fill}; color: {p.on_fill}; border-color: {p.accent_fill}; }}"
+    for rule in ("QPushButton:hover", "QPushButton:pressed", "#Card QPushButton:hover", "#Card QPushButton:pressed"):
+        assert f"\n{rule} {{ {lit}" in sheet, rule
+    assert f'QPushButton[kind="quiet"]:hover {{ background: {p.accent_fill}; color: {p.on_fill}; }}' in sheet
+    # A filled button keeps its fill; an outline in its label's colour marks hover, press and focus.
+    for kind in ("primary", "danger"):
+        for state in ("hover", "pressed"):
+            assert f'QPushButton[kind="{kind}"]:{state} {{ background: {p.accent_fill}; border-color: {p.on_fill}; }}' in sheet
+        assert f'QPushButton[kind="{kind}"]:focus {{ border: 1px solid {p.on_fill}; }}' in sheet
+    # The empty part of a progress bar: the window colour in a text-coloured frame, so the filled part shows.
+    assert f"QProgressBar {{ background: {p.bg}; border: 1px solid {p.text};" in sheet
+    assert f"QTabBar::tab:selected {{ background: {p.accent_fill}; color: {p.on_fill}; }}" in sheet  # settings' tabs
+
+
+def test_the_chosen_settings_tab_shows_in_high_contrast(qapp, qtbot, monkeypatch):
+    """Fusion marks the chosen tab by a shade (#2A2A2A beside #272727 on #202020): the theme's pair instead."""
+    from PySide6.QtWidgets import QTabWidget
+
+    tabs = QTabWidget()
+    qtbot.addWidget(tabs)
+    tabs.setDocumentMode(True)  # as the settings window
+    for name in ("アカウント", "動作", "画面", "操作", "音声", "情報"):
+        tabs.addTab(QLabel(name), name)
+    tabs.setCurrentIndex(1)
+    tabs.show()
+    qtbot.waitExposed(tabs)
+    bar = tabs.tabBar()
+    ordinary = [bar.tabRect(i) for i in range(bar.count())]
+
+    def middle(index: int) -> str:
+        place = bar.tabRect(index)
+        return bar.grab().toImage().pixelColor(place.left() + 3, place.top() + 3).name().upper()
+
+    monkeypatch.setattr(theme, "_forced", None)
+    monkeypatch.setattr(theme, "_system_wants_high_contrast", lambda: True)
+    monkeypatch.setattr(theme, "_contrast_theme_colours", lambda app: contrast_theme())
+    try:
+        theme._on_scheme_changed()
+        settle()
+        assert middle(1) == AQUATIC["highlight"] and middle(0) != AQUATIC["highlight"]
+        assert [bar.tabRect(i) for i in range(bar.count())] == ordinary  # the same sizes as Fusion's own tabs
+    finally:
+        monkeypatch.undo()
+        theme.apply_theme(qapp, dark=True)  # (this module's look)
+
+
+def test_the_ordinary_themes_keep_their_states():
+    """The high-contrast fragments add nothing to the light and dark themes."""
+    for p in (theme.LIGHT, theme.DARK):
+        sheet = theme.style_sheet(p)
+        assert f"QMenu::item:selected {{ background: {theme.mix(p.bg, p.text, 0.09)}; color: {p.text}; }}" in sheet
+        assert f"\nQPushButton:hover {{ background: {theme.mix(p.surface, p.text, 0.08)}; }}" in sheet
+        assert f"\n#Card QPushButton:hover {{ background: {theme.mix(p.bg, p.text, 0.09)}; }}" in sheet
+        assert f'QPushButton[kind="danger"]:hover {{ background: {theme.mix(p.danger_fill, "#FFFFFF", 0.12)}; }}' in sheet
+        assert f'QPushButton[kind="primary"]:focus {{ border: 1px solid {p.text}; }}' in sheet
+        assert f"QProgressBar {{ background: {p.border}; border: none;" in sheet
+        assert "QTabBar" not in sheet  # Fusion's own tabs
+        assert (p.on_hover, p.fill_ring, p.track) == (p.text, p.text, p.border)
+
+
+def _hover(widget: QWidget) -> None:
+    """Put a widget under the pointer, as Qt sees it (the real pointer stays where it is)."""
+    widget.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+    centre = QPointF(widget.width() / 2, widget.height() / 2)
+    QApplication.sendEvent(widget, QEnterEvent(centre, widget.mapToGlobal(centre), widget.mapToGlobal(centre)))
+    QApplication.sendEvent(widget, QMouseEvent(
+        QEvent.Type.MouseMove, centre, widget.mapToGlobal(centre), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    ))
+    settle()
+
+
+@pytest.mark.parametrize("highlight", [AQUATIC["highlight"], WINDOWS_BLUE], ids=["themes-highlight", "accent-in-highlight"])
+def test_the_high_contrast_states_reach_the_widgets(qapp, qtbot, monkeypatch, highlight):
+    """HC-MENU-SELECTION, as painted: the chosen menu item, a hovered button and card button, a pressed Stop."""
+    from PySide6.QtWidgets import QFrame, QVBoxLayout
+
+    from hayate.ui.widgets import IconButton, button
+
+    monkeypatch.setattr(theme, "_forced", None)
+    monkeypatch.setattr(theme, "_system_wants_high_contrast", lambda: True)
+    monkeypatch.setattr(theme, "_contrast_theme_colours", lambda app: contrast_theme(highlight=highlight))
+    try:
+        theme._on_scheme_changed()
+        p = theme.palette()
+        assert p.high_contrast and p.accent_fill == (highlight if highlight == AQUATIC["highlight"] else "#FFFFFF")
+        menu = QMenu()
+        menu.addAction("いまの依頼を停止")
+        chosen = menu.addAction("設定")
+        menu.adjustSize()
+        menu.setActiveAction(chosen)  # moved there with the arrow keys
+        place = menu.actionGeometry(chosen)
+        assert menu.grab().toImage().pixelColor(place.left() + 4, place.center().y()).name().upper() == p.accent_fill
+        menu.deleteLater()
+
+        host = QWidget()
+        qtbot.addWidget(host)
+        layout = QVBoxLayout(host)
+        secondary, stop = button("設定を開く"), button(S.STOP, "danger")
+        card = QFrame()
+        card.setObjectName("Card")
+        in_card = button("拒否")
+        QVBoxLayout(card).addWidget(in_card)
+        flat = IconButton("settings", "設定")
+        filled = IconButton("send", "送信", fill="accent")
+        for widget in (secondary, stop, card, flat, filled):
+            layout.addWidget(widget)
+        host.show()
+        qtbot.waitExposed(host)
+
+        def inside(widget: QWidget) -> str:
+            image = widget.grab().toImage()
+            return image.pixelColor(6, image.height() // 2).name().upper()
+
+        for widget in (secondary, in_card):
+            _hover(widget)
+            assert inside(widget) == p.accent_fill, widget.text()
+        stop.setDown(True)  # pressed: the theme's fill stays, its outline is the label's colour
+        settle()
+        image = stop.grab().toImage()
+        assert (inside(stop), image.pixelColor(image.width() // 2, 0).name().upper()) == (p.accent_fill, p.on_fill)
+        # The panel's own icon buttons, painted by hand.
+        flat.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+        filled.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+        assert [c.name().upper() for c in flat._colors()] == [p.accent_fill, p.on_fill]
+        assert [c.name().upper() for c in filled._colors()] == [p.accent_fill, p.on_fill] and filled._outlined()
+        filled.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+        assert not filled._outlined()
+    finally:
+        monkeypatch.undo()
+        theme.apply_theme(qapp, dark=True)  # (this module's look)
+
+
+def test_the_icon_buttons_keep_their_tints_in_the_ordinary_themes(qtbot):
+    from hayate.ui.widgets import IconButton
+
+    p = theme.palette()
+    flat, filled = IconButton("settings", "設定"), IconButton("send", "送信", fill="accent")
+    for widget in (flat, filled):
+        qtbot.addWidget(widget)
+        widget.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+    assert [c.name().upper() for c in flat._colors()] == [theme.mix(p.bg, p.text, 0.09), p.text]
+    assert [c.name().upper() for c in filled._colors()] == [theme.mix(p.accent_fill, "#FFFFFF", 0.12), p.on_fill]
+    assert not filled._outlined()
+
+
 def test_the_app_follows_a_high_contrast_theme_while_it_is_on(qapp, monkeypatch):
     """wi-15: switched on in Windows, the panel takes the theme's colours; switched off, ours again."""
     monkeypatch.setattr(theme, "_forced", None)
     monkeypatch.setattr(theme, "_system_is_dark", lambda: False)
     on = [True]
     monkeypatch.setattr(theme, "_system_wants_high_contrast", lambda: on[0])
-    system = night_sky()
-    monkeypatch.setattr(qapp, "palette", lambda *args: system)
+    monkeypatch.setattr(qapp, "palette", lambda *args: contrast_theme(highlight=WINDOWS_BLUE))  # what Qt 6.12 holds
+    monkeypatch.setattr(theme.native, "system_colours", lambda: dict(AQUATIC))  # what Windows says
     bar = panel_module._Bar()
     bar.ensurePolished()  # as in a panel that has been shown
     try:
         assert bar._stop_icon_colour == theme.DARK.on_fill  # white on our red
         theme._on_scheme_changed()  # what Qt's contrastPreferenceChanged runs
-        assert theme.palette().high_contrast and theme.palette().bg == "#000000"
-        assert "#8EE3F0" in qapp.styleSheet()
+        assert theme.palette().high_contrast and theme.palette().bg == "#202020"
+        assert "#8EE3F0" in qapp.styleSheet() and WINDOWS_BLUE not in qapp.styleSheet()
         assert bar._stop_icon_colour == "#263B50"  # the theme's text on its highlight, as the label
         on[0] = False
         theme._on_scheme_changed()

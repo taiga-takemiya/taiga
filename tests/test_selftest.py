@@ -556,6 +556,7 @@ def test_raised_rights_are_a_warning_that_says_what_to_do(store, backend, no_cli
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(selftest, "_CHECKS", ELEVATION_ONLY)
     monkeypatch.setattr(native, "is_elevated", lambda: pytest.fail("the backend knows"))
+    monkeypatch.setattr(native, "always_elevated", lambda: False)  # UAC is on: a normal start helps
     monkeypatch.setattr(backend, "is_elevated", lambda: True)
     check = by_name(run_selftest(store=store, in_app=True))[T.CHECK_ELEVATION]
     assert (check.status, check.detail, check.hint) == ("warn", T.DETAIL_ELEVATED, T.HINT_ELEVATED_APP)
@@ -565,8 +566,23 @@ def test_raised_rights_are_a_warning_that_says_what_to_do(store, backend, no_cli
     assert "--" not in check.hint and "コマンド" not in check.hint
 
     monkeypatch.setattr(backend, "is_elevated", lambda: False)
+    monkeypatch.setattr(native, "always_elevated", lambda: pytest.fail("not elevated: nothing to tell apart"))
     check = by_name(run_selftest(store=store))[T.CHECK_ELEVATION]
     assert (check.status, check.detail, check.hint) == ("ok", T.DETAIL_NOT_ELEVATED, "")
+
+
+def test_with_uac_off_the_hint_names_uac_and_not_another_start(store, backend, no_cli, monkeypatch):
+    """ELEVATED-UAC-OFF: every program of the account has raised rights; starting Hayate otherwise changes nothing."""
+    from hayate.ui import native
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(selftest, "_CHECKS", ELEVATION_ONLY)
+    monkeypatch.setattr(backend, "is_elevated", lambda: True)
+    monkeypatch.setattr(native, "always_elevated", lambda: True)
+    for in_app in (True, False):
+        check = by_name(run_selftest(store=store, in_app=in_app))[T.CHECK_ELEVATION]
+        assert (check.status, check.detail, check.hint) == ("warn", T.DETAIL_ELEVATED, T.HINT_ELEVATED_ALWAYS)
+    assert "UAC" in check.hint and "オンにしてください" in check.hint and "ダブルクリック" not in check.hint
 
 
 def test_without_a_backend_windows_is_asked_about_raised_rights(store, no_cli, monkeypatch):
@@ -579,6 +595,7 @@ def test_without_a_backend_windows_is_asked_about_raised_rights(store, no_cli, m
     monkeypatch.setattr(selftest, "_CHECKS", ELEVATION_ONLY)
     monkeypatch.setattr(factory, "create_backend", unavailable)
     monkeypatch.setattr(native, "is_elevated", lambda: True)
+    monkeypatch.setattr(native, "always_elevated", lambda: False)
     checks = by_name(run_selftest(store=store))
     assert checks[T.CHECK_BACKEND].status == "fail" and checks[T.CHECK_ELEVATION].status == "warn"
 

@@ -135,6 +135,8 @@ class Parts:
     foreground: Callable[[], int | None] = native.foreground_handle
     open_path: Callable[[Path], bool] = _open_path
     elevated: Callable[[DesktopBackend], bool] = _process_elevated  # called on the desktop worker thread
+    # Asked when elevated, on that thread too: does every program of the account have those rights?
+    always_elevated: Callable[[], bool] = native.always_elevated
     autostart: Callable[[], Any] = _refresh_autostart  # at start: the sign-in start points at this copy
 
 
@@ -202,7 +204,9 @@ class HayateApp(QObject):
 
     _selftest_done = Signal(str)
     _exclusion_known = Signal()  # emitted on the desktop worker thread once the probe has decided
-    _elevated_found = Signal()  # emitted on the desktop worker thread: Hayate runs with raised rights
+    # Emitted on the desktop worker thread: Hayate runs with raised rights (True: so does every
+    # program of the account, and starting it again would not help).
+    _elevated_found = Signal(bool)
 
     def __init__(
         self,
@@ -796,7 +800,8 @@ class HayateApp(QObject):
 
         Nothing then keeps the agent's input out of programs that run as administrator, and
         every program it opens gets those rights too, without the UAC prompt. Hayate works
-        as before: the warning says how to start it normally.
+        as before: the warning says how to start it normally, or, where every program of the
+        account has those rights (UAC off), that UAC decides it.
         """
         try:
             elevated = bool(self._parts.elevated(backend))
@@ -805,18 +810,26 @@ class HayateApp(QObject):
             return
         if not elevated:
             return
-        log.warning("Hayate runs with raised rights (elevated): the user is asked to start it normally")
         try:
-            self._elevated_found.emit()
+            always = bool(self._parts.always_elevated())
+        except Exception:  # then the usual advice: a normal start
+            log.exception("could not tell whether every program here runs with raised rights")
+            always = False
+        if always:
+            log.warning("Hayate runs with raised rights, as every program of this account does (UAC off)")
+        else:
+            log.warning("Hayate runs with raised rights (elevated): the user is asked to start it normally")
+        try:
+            self._elevated_found.emit(always)
         except RuntimeError:  # the app went away meanwhile
             pass
 
-    def _warn_elevated(self) -> None:
+    def _warn_elevated(self, always: bool = False) -> None:
         """GUI thread: the warning goes where notices appear (a tray balloon while the panel is hidden)."""
         if self._closed or self._elevation_told:
             return
         self._elevation_told = True  # the agent may make a new backend later in the run: once is enough
-        self._notify("warn", T.ELEVATED_NOTICE)
+        self._notify("warn", T.ELEVATED_ALWAYS_NOTICE if always else T.ELEVATED_NOTICE)
 
     def _on_exclusion_failed(self) -> None:
         """Windows refused to exclude one of our windows: stop relying on exclusion."""

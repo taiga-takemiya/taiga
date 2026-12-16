@@ -49,7 +49,7 @@ LONG_ANSWER = "一覧を確認しました。" + "不要な行をまとめて消
 class AppRig(Rig):
     """The whole app with a scripted Claude. The test thread is the GUI thread and keeps it alive."""
 
-    def __init__(self, tmp_path, target: Target, *, elevated: bool = False, **settings):  # replaces Rig.__init__
+    def __init__(self, tmp_path, target: Target, *, elevated: bool = False, always_elevated: bool = False, **settings):  # replaces Rig.__init__
         self.target = target
         self.confirms: list[ConfirmRequested] = []
         self.outs: list[str] = []
@@ -73,10 +73,14 @@ class AppRig(Rig):
             self.hub.controller = made
             return made
 
-        # (the app builds the controller.) The CI runners run the tests with raised rights: the
-        # warning about that would wait in every panel here, so whether it shows is the test's choice.
-        # The sign-in start is never pointed at the test's interpreter (a developer's own stays).
-        parts = Parts(controller=controller, elevated=lambda backend: elevated, autostart=lambda: False)
+        # (the app builds the controller.) The CI runners run the tests with raised rights (UAC off):
+        # the warning about that would wait in every panel here, so whether it shows, and which one,
+        # is the test's choice. The sign-in start is never pointed at the test's interpreter (a
+        # developer's own stays).
+        parts = Parts(
+            controller=controller, elevated=lambda backend: elevated, always_elevated=lambda: always_elevated,
+            autostart=lambda: False,
+        )
         self.shell = HayateApp(QApplication.instance(), self.store, parts=parts)
         self.controller = self.shell.controller
         self.panel: Panel = self.shell.panel
@@ -266,19 +270,23 @@ def test_at_rest_the_panel_is_a_small_window_in_a_corner_and_leaves_the_keyboard
     assert state["active"], "starting the app took the keyboard away from the window in front"
     # Not elevated (the rig's choice): nothing about raised rights. (A billing variable in this
     # machine's environment may have its own notice.)
-    assert T.ELEVATED_NOTICE not in [text for _level, text in rig.panel._notice.messages()]
+    texts = [text for _level, text in rig.panel._notice.messages()]
+    assert T.ELEVATED_NOTICE not in texts and T.ELEVATED_ALWAYS_NOTICE not in texts
     rig.user_view("at rest")
 
 
-def test_a_start_with_raised_rights_is_warned_in_the_panel(make_app, target):
-    """wi-10: started 「管理者として実行」, the panel says so and how to start Hayate normally."""
-    rig = make_app(elevated=True)
-    rig.wait(lambda: ("warn", T.ELEVATED_NOTICE) in rig.panel._notice.messages(), what="the warning about raised rights")
+@pytest.mark.parametrize("always", [False, True], ids=["started-as-administrator", "uac-off"])
+def test_a_start_with_raised_rights_is_warned_in_the_panel(make_app, target, always):
+    """wi-10: started 「管理者として実行」, the panel says so and how to start Hayate normally;
+    with UAC off (every program elevated), that UAC decides it."""
+    rig = make_app(elevated=True, always_elevated=always)
+    notice = T.ELEVATED_ALWAYS_NOTICE if always else T.ELEVATED_NOTICE
+    rig.wait(lambda: ("warn", notice) in rig.panel._notice.messages(), what="the warning about raised rights")
     rig.settle(0.3)
     assert rig.panel.isVisible() and rig.panel._notice.isVisible()
     rig.within_limits()
     assert rig.state(lambda s: True)["active"], "the warning took the keyboard away from the window in front"
-    rig.user_view("started with raised rights")
+    rig.user_view("started with raised rights" + (" (UAC off)" if always else ""))
 
 
 # ---- a request, from the user's hand to the result ------------------------------------------

@@ -271,20 +271,22 @@ def _check_elevation(ctx: _Context) -> Check:
     """Started with raised rights (「管理者として実行」)? Then what Hayate opens gets them too, without a prompt.
 
     The backend knows (it read its token when it was made; ``is_elevated`` may be asked from
-    any thread and never raises); without one, Windows is asked directly.
+    any thread and never raises); without one, Windows is asked directly. Where every program
+    of the account has those rights (UAC off), no other way of starting helps: the hint says so.
     """
     if sys.platform != "win32":
         return Check(T.CHECK_ELEVATION, "skip", T.DETAIL_WINDOWS_ONLY)
-    hook = getattr(ctx.backend, "is_elevated", None)
-    if callable(hook):
-        elevated = bool(hook())
-    else:
-        from .ui import native
+    from .ui import native
 
-        elevated = native.is_elevated()
-    if elevated:
-        return Check(T.CHECK_ELEVATION, "warn", T.DETAIL_ELEVATED, T.HINT_ELEVATED_APP if ctx.in_app else T.HINT_ELEVATED)
-    return Check(T.CHECK_ELEVATION, "ok", T.DETAIL_NOT_ELEVATED)
+    hook = getattr(ctx.backend, "is_elevated", None)
+    elevated = bool(hook()) if callable(hook) else native.is_elevated()
+    if not elevated:
+        return Check(T.CHECK_ELEVATION, "ok", T.DETAIL_NOT_ELEVATED)
+    if native.always_elevated():
+        hint = T.HINT_ELEVATED_ALWAYS
+    else:
+        hint = T.HINT_ELEVATED_APP if ctx.in_app else T.HINT_ELEVATED
+    return Check(T.CHECK_ELEVATION, "warn", T.DETAIL_ELEVATED, hint)
 
 
 def _check_monitors(ctx: _Context) -> Check:

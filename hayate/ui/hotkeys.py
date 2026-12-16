@@ -13,6 +13,7 @@ reachable through the tray icon.
 from __future__ import annotations
 
 import logging
+import time
 import unicodedata
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -21,12 +22,23 @@ from typing import Protocol
 from PySide6.QtCore import QAbstractNativeEventFilter, QCoreApplication, QObject, QTimer, Signal
 
 from ..desktop.keys import MODIFIERS, KeyParseError, parse_combo
-from ..desktop.win32 import fixed_key
+from ..desktop.win32 import VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, fixed_key
 from . import native
 
 log = logging.getLogger("hayate.hotkeys")
 
 RELEASE_POLL_MS = 30
+#: The main key of a hot key usually comes up a few tens of milliseconds before its Ctrl and Alt. A
+#: hot key counts as down until they are up too, for at most this long after the main key: whoever
+#: waits for the release (the agent's input does) must not go on while Ctrl+Alt are still held, and a
+#: modifier reported down for longer (held for another shortcut, or stuck) must not keep it down.
+MODIFIER_RELEASE_WAIT_MS = 1000
+_MODIFIER_KEYS = (
+    (native.MOD_CONTROL, (VK_CONTROL,)),
+    (native.MOD_ALT, (VK_MENU,)),
+    (native.MOD_SHIFT, (VK_SHIFT,)),
+    (native.MOD_WIN, (VK_LWIN, VK_RWIN)),
+)
 _MODIFIER_FLAGS = {"alt": native.MOD_ALT, "ctrl": native.MOD_CONTROL, "shift": native.MOD_SHIFT, "win": native.MOD_WIN}
 #: Keys that toggle a state or are modifiers themselves: pressing them as a hot key would confuse.
 _UNSUITABLE = frozenset({*MODIFIERS, "capslock", "numlock", "scrolllock"})
@@ -133,6 +145,7 @@ class _Entry:
     hotkey_id: int
     hotkey: Hotkey
     down: bool = False
+    main_up_at: float | None = None  # monotonic time the main key was first seen up while ``down``
 
 
 class HotkeyManager(QObject):
@@ -227,13 +240,29 @@ class HotkeyManager(QObject):
 
     def _check_released(self) -> None:
         held = False
+        now = time.monotonic()
         for name, entry in list(self._entries.items()):
             if not entry.down:
                 continue
             if self._system.key_is_down(entry.hotkey.vk):
+                entry.main_up_at = None
                 held = True
-            else:
-                entry.down = False
-                self.released.emit(name)
+                continue
+            if entry.main_up_at is None:
+                entry.main_up_at = now
+            if now - entry.main_up_at < MODIFIER_RELEASE_WAIT_MS / 1000 and self._modifiers_down(entry.hotkey):
+                held = True  # its Ctrl, Alt, ... are still down: see MODIFIER_RELEASE_WAIT_MS
+                continue
+            entry.down = False
+            entry.main_up_at = None
+            self.released.emit(name)
         if not held:
             self._poll.stop()
+
+    def _modifiers_down(self, hotkey: Hotkey) -> bool:
+        return any(
+            self._system.key_is_down(vk)
+            for flag, vks in _MODIFIER_KEYS
+            if hotkey.modifiers & flag
+            for vk in vks
+        )

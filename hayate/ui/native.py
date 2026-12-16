@@ -19,6 +19,7 @@ import threading
 from ctypes import wintypes
 from types import SimpleNamespace
 
+from ..desktop import win32
 from ..desktop.base import Rect
 
 log = logging.getLogger("hayate.native")
@@ -145,13 +146,16 @@ def window_rect(hwnd: int) -> Rect | None:
     if api is None or not hwnd:
         return None
     rect = wintypes.RECT()
-    result = api.dwmapi.DwmGetWindowAttribute(
-        wintypes.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect),
-    )
-    if result != 0 or rect.right <= rect.left or rect.bottom <= rect.top:
-        # DWM has no bounds for a window that is not shown yet: the plain rectangle then.
-        if not api.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
-            return None
+    # Physical pixels, as the desktop backend reads them, also where something holds this process
+    # below per-monitor DPI awareness: GetWindowRect is scaled then (win32.physical_pixels).
+    with win32.physical_pixels():
+        result = api.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect),
+        )
+        if result != 0 or rect.right <= rect.left or rect.bottom <= rect.top:
+            # DWM has no bounds for a window that is not shown yet: the plain rectangle then.
+            if not api.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                return None
     if rect.right <= rect.left or rect.bottom <= rect.top:
         return None
     return Rect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)

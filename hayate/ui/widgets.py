@@ -318,17 +318,21 @@ class IconButton(QAbstractButton):
                 return QColor(p.surface), QColor(p.disabled)
             base = p.accent_fill if self._fill == "accent" else p.danger_fill
             if self.isDown():
-                base = theme.mix(base, "#000000", 0.12)
+                base = p.fill_pressed(base)
             elif hovered:
-                base = theme.mix(base, "#FFFFFF", 0.12)
+                base = p.fill_hover(base)
             return QColor(base), QColor(p.on_fill)
         if not self.isEnabled():
             return None, QColor(p.disabled)
         if self.isDown():
-            return QColor(p.pressed), QColor(p.text)
+            return QColor(p.pressed), QColor(p.on_hover)
         if hovered:
-            return QColor(p.hover), QColor(p.text)
+            return QColor(p.hover), QColor(p.on_hover)
         return None, QColor(p.muted)
+
+    def _outlined(self) -> bool:
+        """High contrast: a filled button keeps the theme's fill under the pointer; an outline marks it."""
+        return theme.palette().high_contrast and bool(self._fill) and self.isEnabled() and (self.isDown() or self.underMouse())
 
     def _paint_frame(self, painter: QPainter, background: QColor | None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -336,8 +340,8 @@ class IconButton(QAbstractButton):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(background)
             painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS, theme.RADIUS)
-        if self._keyboard_focus and self.hasFocus():
-            ring = theme.palette().text if self._fill else theme.palette().accent
+        if (self._keyboard_focus and self.hasFocus()) or self._outlined():
+            ring = theme.palette().fill_ring if self._fill else theme.palette().accent
             painter.setPen(QPen(QColor(ring), 1.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0), theme.RADIUS - 1, theme.RADIUS - 1)
@@ -423,7 +427,9 @@ class MicButton(IconButton):
         background, color = self._colors()
         self._paint_frame(painter, background)
         if self._state in self._SPINNING:
-            paint_spinner(painter, self._icon_rect(), QColor(p.accent), self._angle)
+            # On the highlight a high-contrast theme marks hover with, its hyperlink colour may not read.
+            spinner = color if p.high_contrast and background is not None else QColor(p.accent)
+            paint_spinner(painter, self._icon_rect(), spinner, self._angle)
         else:
             icons.paint(painter, "mic", self._icon_rect(), color)
 

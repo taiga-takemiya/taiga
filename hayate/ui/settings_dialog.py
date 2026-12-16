@@ -10,7 +10,7 @@ import importlib.util
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
-from PySide6.QtCore import QMargins, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QMargins, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFocusEvent, QGuiApplication, QKeyEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -399,6 +399,7 @@ class SettingsDialog(QWidget):
             _fill_combo(self.target_monitor, self._monitor_choices(), self._store.get().target_monitor)
             self.refresh_border()
             self.refresh_voice()
+            self.refresh_autostart()
             self.move(self._position(avoid))
             # The real frame is known only once the window is up: correct a guess that was too small.
             # (With the window as context: deleted meanwhile, at quit, the calls are dropped.)
@@ -436,6 +437,26 @@ class SettingsDialog(QWidget):
         self.show_border.blockSignals(False)
         self.show_border.setEnabled(available)
         self.border_note.setVisible(not available)
+
+    def refresh_autostart(self) -> None:
+        """Show what Windows will do at the next sign-in, as it is now.
+
+        The box is clear also when Hayate is switched off in Windows' own list of startup apps,
+        or when the entry starts another (or a deleted) copy. That switch changes outside Hayate
+        (Task Manager, 設定 → スタートアップ アプリ) and the app keeps one window per run, so this
+        is read again each time the window opens or comes back to the front. A note left by a
+        write that failed goes with it: the box shows the state that resulted.
+        """
+        on_windows = autostart.supported()
+        self.autostart.setEnabled(on_windows)
+        self.autostart.setChecked(on_windows and autostart.is_enabled())  # (no clicked signal: not the user's choice)
+        if not on_windows:
+            note = T.AUTOSTART_WINDOWS_ONLY
+        else:
+            note = T.AUTOSTART_OFF_IN_WINDOWS if autostart.switched_off_in_windows() else ""
+        self.autostart_note.setText(note)
+        _set_tone(self.autostart_note, "muted")
+        self.autostart_note.setVisible(bool(note))
 
     def refresh_voice(self) -> None:
         """Bring the voice tab in line with the settings and the host's current ``VoiceInput``."""
@@ -672,21 +693,12 @@ class SettingsDialog(QWidget):
             layout.addWidget(_note(T.HOTKEY_WINDOWS_ONLY))
         layout.addSpacing(6)
 
-        on_windows = autostart.supported()
         self.autostart = QCheckBox(T.AUTOSTART)
-        self.autostart.setEnabled(on_windows)
-        # What Windows will do at the next sign-in: also clear when switched off in Windows' own
-        # list of startup apps, or when the entry starts another (or a deleted) copy of Hayate.
-        self.autostart.setChecked(on_windows and autostart.is_enabled())
-        self.autostart.clicked.connect(self._apply_autostart)
+        self.autostart.clicked.connect(self._apply_autostart)  # the user's clicks only, not refresh_autostart
         layout.addWidget(self.autostart)
-        if not on_windows:
-            autostart_note = T.AUTOSTART_WINDOWS_ONLY
-        else:
-            autostart_note = T.AUTOSTART_OFF_IN_WINDOWS if autostart.switched_off_in_windows() else ""
-        self.autostart_note = _note(autostart_note)
-        self.autostart_note.setVisible(bool(autostart_note))
+        self.autostart_note = _note()
         layout.addWidget(self.autostart_note)
+        self.refresh_autostart()
         layout.addStretch(1)
         layout.addWidget(_note(T.STOP_HINT))
         return page
@@ -973,6 +985,12 @@ class SettingsDialog(QWidget):
         if self._text_timer.isActive():
             self._apply_blocked_windows()  # do not lose text typed just before closing
         super().hideEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isVisible() and self.isActiveWindow():
+            # Back from Task Manager or Windows' settings, where the note sends the user.
+            self.refresh_autostart()
 
     def _frame_margins(self) -> QMargins:
         handle = self.windowHandle()

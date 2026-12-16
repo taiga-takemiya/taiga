@@ -72,6 +72,13 @@ ELEVATED_NOTICE = (
     "ハヤテが管理者として実行されています。このままでは、ハヤテが開くアプリも管理者の権限で動きます。"
     "ハヤテを終了して、デスクトップの「Hayate」をダブルクリックして起動し直してください（「管理者として実行」は使わないでください）。"
 )
+#: The same, where every program of the account has those rights (UAC off, or Windows' built-in
+#: Administrator): starting Hayate again changes nothing, so the notice says what does.
+ELEVATED_ALWAYS_NOTICE = (
+    "Windows のユーザーアカウント制御（UAC）がオフのため、ハヤテが管理者として実行されています。"
+    "ハヤテが開くアプリも管理者の権限で動きます。通常の権限で使うには、UAC をオンにしてください"
+    "（ハヤテを起動し直しても変わりません）。"
+)
 SETTINGS_WHILE_BUSY = "操作中は設定を開けません。停止してからもう一度お試しください。"
 LOG_OPEN_FAILED = "ログを開けませんでした: {path}"
 VOICE_UNAVAILABLE_NOTICE = "音声入力の部品を読み込めないため、音声入力を使えません。くわしくは設定の「音声」をご覧ください。"
@@ -306,6 +313,10 @@ HINT_ELEVATED_APP = (
 HINT_ELEVATED = (  # outside the app: the window it was started from may itself run as administrator
     "管理者として開いたウィンドウから起動すると、管理者として実行されます。ハヤテは、デスクトップの「Hayate」を"
     "ダブルクリックして起動してください。Windows のユーザーアカウント制御（UAC）がオフだと、いつも管理者として実行されます。"
+)
+HINT_ELEVATED_ALWAYS = (  # every program of the account runs with raised rights: no other start helps
+    "Windows のユーザーアカウント制御（UAC）がオフのため、どのように起動しても管理者として実行されます。"
+    "通常の権限で使うには、UAC をオンにしてください。"
 )
 HINT_CAPTURE_BLACK = "画面がロックされていないか、リモート接続が切れていないかを確認してください。"
 HINT_FOREGROUND = "アプリのウィンドウを1つ開いた状態で、もう一度お試しください。"

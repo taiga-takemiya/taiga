@@ -7,11 +7,16 @@ re-applying the style sheet triggers for every widget).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPalette
 from PySide6.QtWidgets import QApplication, QToolTip
+
+from . import native
+
+log = logging.getLogger("hayate.theme")
 
 # ---- metrics (logical px) --------------------------------------------------------------
 PANEL_WIDTH = 380
@@ -59,6 +64,21 @@ def mix(a: str, b: str, t: float) -> str:
     return f"#{r:02X}{g:02X}{bl:02X}"
 
 
+MIN_TEXT_CONTRAST = 4.5  # WCAG AA for text of normal size (the buttons' labels are 10 pt)
+
+
+def contrast_ratio(a: str, b: str) -> float:
+    """WCAG 2 contrast ratio of two colours: 1 (the same) to 21 (black on white)."""
+
+    def luminance(colour: str) -> float:
+        c = QColor(colour)
+        r, g, bl = (v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in (c.redF(), c.greenF(), c.blueF()))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl
+
+    high, low = sorted((luminance(a), luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
 @dataclass(frozen=True)
 class Palette:
     dark: bool
@@ -82,17 +102,53 @@ class Palette:
         """Colour for a text tone: text, muted, accent, ok, warn or danger."""
         return QColor(getattr(self, name))
 
+    # Hover, press and the chosen menu item. A high-contrast theme marks them with its own
+    # selection pair (highlighted text on highlight), as Windows' menus do there: a tint of
+    # ours would sit about 1.3:1 from the window colour (9 % of white on #202020) and go
+    # unseen. A filled button keeps the theme's fill; an outline (``fill_ring``) marks it instead.
     @property
     def hover(self) -> str:
-        return mix(self.bg, self.text, 0.09)
+        """Background of a flat control under the pointer and of the chosen menu item (text: ``on_hover``)."""
+        return self.accent_fill if self.high_contrast else mix(self.bg, self.text, 0.09)
 
     @property
     def pressed(self) -> str:
-        return mix(self.bg, self.text, 0.16)
+        return self.accent_fill if self.high_contrast else mix(self.bg, self.text, 0.16)
 
     @property
     def surface_hover(self) -> str:
-        return mix(self.surface, self.text, 0.08)
+        return self.accent_fill if self.high_contrast else mix(self.surface, self.text, 0.08)
+
+    @property
+    def surface_pressed(self) -> str:
+        return self.accent_fill if self.high_contrast else mix(self.surface, self.text, 0.14)
+
+    @property
+    def on_hover(self) -> str:
+        """Text and icons on ``hover``, ``pressed`` and their surface forms."""
+        return self.on_fill if self.high_contrast else self.text
+
+    def fill_hover(self, fill: str) -> str:
+        """A filled button under the pointer."""
+        return fill if self.high_contrast else mix(fill, "#FFFFFF", 0.12)
+
+    def fill_pressed(self, fill: str) -> str:
+        return fill if self.high_contrast else mix(fill, "#000000", 0.12)
+
+    @property
+    def fill_ring(self) -> str:
+        """Outline that marks a filled button: keyboard focus, and in high contrast hover and press.
+
+        High contrast: the label's colour, which reads on the fill. The text colour need not:
+        white round the theme's light highlight is 1.4:1 (#FFFFFF on #8EE3F0), and none at all
+        round a fill that is the text colour itself (``high_contrast_palette``).
+        """
+        return self.on_fill if self.high_contrast else self.text
+
+    @property
+    def track(self) -> str:
+        """The empty part of a progress bar (high contrast: the window colour, inside a text-coloured frame)."""
+        return self.bg if self.high_contrast else self.border
 
     @property
     def disabled(self) -> str:
@@ -175,6 +231,14 @@ def high_contrast_palette(system: QPalette) -> Palette:
     hyperlinks on window), not text on colours of our choosing: everything sits on the
     window colour, and signal colours give way to the text colour (the words and icons
     still say which state it is).
+
+    A pair that does not reach ``MIN_TEXT_CONTRAST`` is not one the theme guarantees: Qt 6.9
+    and later fill Highlight with the accent colour even under a Windows contrast theme
+    (qwindowstheme.cpp of 6.12.1: UISettings' accent; only its fallback reads COLOR_HIGHLIGHT),
+    which with the theme's highlighted text gives 2.5:1 (#263B50 on Windows' default blue
+    #0078D4). The fill then becomes the text colour with the window colour on it, and a
+    hyperlink colour that does not read gives way to the text colour, unless the theme's own
+    pair reads better still.
     """
     roles, disabled = QPalette.ColorRole, QPalette.ColorGroup.Disabled
 
@@ -182,12 +246,47 @@ def high_contrast_palette(system: QPalette) -> Palette:
         return system.color(group, role).name().upper()
 
     bg, text = name(roles.Window), name(roles.WindowText)
+    fill, on_fill = name(roles.Highlight), name(roles.HighlightedText)
+    if contrast_ratio(fill, on_fill) < MIN_TEXT_CONTRAST and contrast_ratio(text, bg) > contrast_ratio(fill, on_fill):
+        fill, on_fill = text, bg
+    accent = name(roles.Link)
+    if contrast_ratio(accent, bg) < MIN_TEXT_CONTRAST and contrast_ratio(text, bg) > contrast_ratio(accent, bg):
+        accent = text
     return Palette(
         dark=QColor(bg).lightnessF() < 0.5, bg=bg, surface=bg, border=text, text=text, muted=text,
-        accent=name(roles.Link), ok=text, warn=text, danger=text, field=bg,
-        accent_fill=name(roles.Highlight), danger_fill=name(roles.Highlight), on_fill=name(roles.HighlightedText),
+        accent=accent, ok=text, warn=text, danger=text, field=bg,
+        accent_fill=fill, danger_fill=fill, on_fill=on_fill,
         gray=name(roles.WindowText, disabled), high_contrast=True,
     )
+
+
+#: Which of Windows' system colours (``native.system_colours``) holds which colour of the palette.
+_THEME_ROLES = (
+    ("window", QPalette.ColorRole.Window), ("window_text", QPalette.ColorRole.WindowText),
+    ("highlight", QPalette.ColorRole.Highlight), ("highlight_text", QPalette.ColorRole.HighlightedText),
+    ("hotlight", QPalette.ColorRole.Link),
+)
+
+
+def _contrast_theme_colours(app: QApplication) -> QPalette:
+    """The colours of the contrast theme that is on: Windows' own, else the platform's palette.
+
+    On Windows they are read from the system itself (GetSysColor), which holds the theme's
+    colours: Qt's palette has the accent colour in Highlight there (see ``high_contrast_palette``).
+    """
+    try:
+        colours = native.system_colours()
+    except (AttributeError, OSError):  # never a reason to go without the theme
+        log.debug("Windows' system colours could not be read", exc_info=True)
+        colours = None
+    if colours is None:
+        app.setPalette(QPalette())  # back to the platform's palette, which holds the theme's colours
+        return QPalette(app.palette())
+    system = QPalette()
+    for key, role in _THEME_ROLES:
+        system.setColor(role, QColor(colours[key]))
+    system.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(colours["gray_text"]))
+    return system
 
 
 def apply_theme(app: QApplication, *, dark: bool | None = None) -> None:
@@ -221,8 +320,7 @@ def _refresh(app: QApplication) -> None:
     if _forced is not None:
         _current = DARK if _forced else LIGHT
     elif _system_wants_high_contrast():
-        app.setPalette(QPalette())  # back to the platform's palette, which holds the theme's colours
-        _current = high_contrast_palette(app.palette())
+        _current = high_contrast_palette(_contrast_theme_colours(app))
     else:
         _current = DARK if _system_is_dark() else LIGHT
     app.setFont(ui_font())
@@ -264,6 +362,17 @@ def _qpalette(p: Palette) -> QPalette:
 
 def style_sheet(p: Palette) -> str:
     """Application style sheet: generic controls first, then the panel's own pieces."""
+    # High contrast only (empty otherwise, so the ordinary rules stay as they are): the theme's
+    # highlighted text and border on a flat control under the pointer or pressed, and an outline
+    # round a filled one (see ``Palette.hover`` and ``fill_ring``). Declared in the state rules
+    # themselves: a #Card rule outranks the button kinds, so ``color`` cannot go in unconditionally.
+    lit = f" color: {p.on_fill}; border-color: {p.accent_fill};" if p.high_contrast else ""
+    ringed = f" border-color: {p.fill_ring};" if p.high_contrast else ""
+    track_frame = f"1px solid {p.text}" if p.high_contrast else "none"
+    # The settings window's chosen tab: Fusion sets it apart by a shade (#2A2A2A beside #272727
+    # on a #202020 window, measured), which a high-contrast theme needs as its selection pair.
+    # Colours alone leave Fusion's tab sizes as they are.
+    chosen_tab = f"QTabBar::tab:selected {{ background: {p.accent_fill}; color: {p.on_fill}; }}\n" if p.high_contrast else ""
     return f"""
 QToolTip {{
     background: {p.surface}; color: {p.text}; border: 1px solid {p.border}; padding: 4px 6px;
@@ -272,7 +381,7 @@ QMenu {{
     background: {p.bg}; color: {p.text}; border: 1px solid {p.border}; padding: 4px;
 }}
 QMenu::item {{ padding: 6px 28px 6px 12px; border-radius: 4px; }}
-QMenu::item:selected {{ background: {p.hover}; color: {p.text}; }}
+QMenu::item:selected {{ background: {p.hover}; color: {p.on_hover}; }}
 QMenu::item:disabled {{ color: {p.disabled}; }}
 QMenu::separator {{ height: 1px; background: {p.border}; margin: 4px 6px; }}
 
@@ -280,27 +389,27 @@ QPushButton {{
     background: {p.surface}; color: {p.text}; border: 1px solid {p.border};
     border-radius: {RADIUS}px; padding: 4px 12px; min-height: 20px;
 }}
-QPushButton:hover {{ background: {p.surface_hover}; }}
-QPushButton:pressed {{ background: {mix(p.surface, p.text, 0.14)}; }}
+QPushButton:hover {{ background: {p.surface_hover};{lit} }}
+QPushButton:pressed {{ background: {p.surface_pressed};{lit} }}
 QPushButton:focus {{ border: 1px solid {p.accent}; }}
 QPushButton:disabled {{ color: {p.disabled}; background: {p.surface}; border-color: {p.border}; }}
 QPushButton[kind="primary"] {{
     background: {p.accent_fill}; color: {p.on_fill}; border: 1px solid {p.accent_fill}; font-weight: 600;
 }}
-QPushButton[kind="primary"]:hover {{ background: {mix(p.accent_fill, "#FFFFFF", 0.12)}; }}
-QPushButton[kind="primary"]:pressed {{ background: {mix(p.accent_fill, "#000000", 0.12)}; }}
-QPushButton[kind="primary"]:focus {{ border: 1px solid {p.text}; }}
+QPushButton[kind="primary"]:hover {{ background: {p.fill_hover(p.accent_fill)};{ringed} }}
+QPushButton[kind="primary"]:pressed {{ background: {p.fill_pressed(p.accent_fill)};{ringed} }}
+QPushButton[kind="primary"]:focus {{ border: 1px solid {p.fill_ring}; }}
 QPushButton[kind="primary"]:disabled {{
     background: {p.surface}; color: {p.disabled}; border-color: {p.border};
 }}
 QPushButton[kind="danger"] {{
     background: {p.danger_fill}; color: {p.on_fill}; border: 1px solid {p.danger_fill}; font-weight: 600;
 }}
-QPushButton[kind="danger"]:hover {{ background: {mix(p.danger_fill, "#FFFFFF", 0.12)}; }}
-QPushButton[kind="danger"]:pressed {{ background: {mix(p.danger_fill, "#000000", 0.12)}; }}
-QPushButton[kind="danger"]:focus {{ border: 1px solid {p.text}; }}
+QPushButton[kind="danger"]:hover {{ background: {p.fill_hover(p.danger_fill)};{ringed} }}
+QPushButton[kind="danger"]:pressed {{ background: {p.fill_pressed(p.danger_fill)};{ringed} }}
+QPushButton[kind="danger"]:focus {{ border: 1px solid {p.fill_ring}; }}
 QPushButton[kind="quiet"] {{ background: transparent; border: 1px solid transparent; color: {p.muted}; }}
-QPushButton[kind="quiet"]:hover {{ background: {p.hover}; color: {p.text}; }}
+QPushButton[kind="quiet"]:hover {{ background: {p.hover}; color: {p.on_hover}; }}
 QPushButton[kind="quiet"]:focus {{ border: 1px solid {p.accent}; }}
 
 QLineEdit, QPlainTextEdit {{
@@ -324,7 +433,7 @@ QScrollBar::handle:vertical:disabled {{ background: transparent; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; background: none; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 
-QProgressBar {{ background: {p.border}; border: none; border-radius: 2px; }}
+QProgressBar {{ background: {p.track}; border: {track_frame}; border-radius: 2px; }}
 QProgressBar::chunk {{ background: {p.accent}; border-radius: 2px; }}
 
 QLabel[tone="muted"] {{ color: {p.muted}; }}
@@ -334,12 +443,12 @@ QLabel[tone="warn"] {{ color: {p.warn}; }}
 QLabel[tone="danger"] {{ color: {p.danger}; }}
 
 #Card QPushButton {{ background: {p.bg}; }}
-#Card QPushButton:hover {{ background: {p.hover}; }}
-#Card QPushButton:pressed {{ background: {p.pressed}; }}
+#Card QPushButton:hover {{ background: {p.hover};{lit} }}
+#Card QPushButton:pressed {{ background: {p.pressed};{lit} }}
 #Card QPushButton:disabled {{ background: {p.surface}; }}
 #Card QPushButton[kind="primary"] {{ background: {p.accent_fill}; }}
-#Card QPushButton[kind="primary"]:hover {{ background: {mix(p.accent_fill, "#FFFFFF", 0.12)}; }}
-#Card QPushButton[kind="primary"]:pressed {{ background: {mix(p.accent_fill, "#000000", 0.12)}; }}
+#Card QPushButton[kind="primary"]:hover {{ background: {p.fill_hover(p.accent_fill)};{ringed} }}
+#Card QPushButton[kind="primary"]:pressed {{ background: {p.fill_pressed(p.accent_fill)};{ringed} }}
 #Card QPushButton[kind="primary"]:disabled {{ background: {p.surface}; }}
 #Card QPushButton[kind="quiet"] {{ background: transparent; }}
 #Card QPushButton[kind="quiet"]:hover {{ background: {p.surface_hover}; }}
@@ -350,4 +459,4 @@ QLabel#Tag {{
 QLabel#Tag[tone="warn"] {{
     background: {p.tint(p.warn)}; color: {p.text}; border: 1px solid {p.tint_border(p.warn)};
 }}
-"""
+{chosen_tab}"""

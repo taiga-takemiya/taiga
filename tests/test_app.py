@@ -228,6 +228,7 @@ class World:
         self.parts_panel = FakePanel  # app_module._make_panel for the real one
         self.parts_border = FakeEffects  # app_module._make_border for the real one
         self.elevated = False  # as if started 「管理者として実行」 (the CI runners are, for real)
+        self.always_elevated = False  # as if UAC were off (so it is on the CI runners: never asked of Windows here)
         self.autostart_checks = 0  # never the real registry: a developer's own autostart stays as it is
         self.shells: list[HayateApp] = []
 
@@ -237,7 +238,7 @@ class World:
             voice=self._voice, controller=FakeController, backend=lambda: self.backend,
             hotkeys=lambda parent: HotkeyManager(parent, system=self.system),
             foreground=lambda: self.foreground, open_path=self._open, elevated=lambda backend: self.elevated,
-            autostart=self._autostart,
+            always_elevated=lambda: self.always_elevated, autostart=self._autostart,
         )
 
     def _autostart(self) -> bool:
@@ -1763,8 +1764,59 @@ def test_the_warning_after_shutdown_is_dropped(world, qtbot):
     assert elevation_notices(shell.panel) == []
 
 
+def test_where_every_program_has_raised_rights_the_warning_names_uac(world, qtbot):
+    """ELEVATED-UAC-OFF: with UAC off a normal start is elevated too; the notice must not send the user round."""
+    world.elevated = world.always_elevated = True
+    shell = world.started(first_run_done=True)
+    asked = []
+    shell._parts.always_elevated = lambda: asked.append(threading.get_ident()) or True
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.waitUntil(lambda: any(n.message == T.ELEVATED_ALWAYS_NOTICE for n in notices(shell.panel)), timeout=2000)
+    (notice,) = notices(shell.panel)
+    assert notice.level == "warn" and elevation_notices(shell.panel) == []  # not the one that says to start again
+    assert "UAC" in notice.message and "オンにしてください" in notice.message  # what helps
+    assert "起動し直してください" not in notice.message and "起動し直しても変わりません" in notice.message
+    assert asked and asked[0] != threading.get_ident()  # on the worker thread, as the elevation itself
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.wait(50)
+    assert len(notices(shell.panel)) == 1  # said once a run
+
+
+def test_without_raised_rights_nobody_asks_whether_every_program_has_them(world, qtbot):
+    shell = world.started(first_run_done=True)
+    shell._parts.always_elevated = lambda: pytest.fail("not elevated: nothing to tell apart")
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.wait(50)
+    assert notices(shell.panel) == []
+
+
+def test_a_failing_uac_check_gives_the_usual_warning(world, qtbot, caplog):
+    world.elevated = True
+    shell = world.started(first_run_done=True)
+
+    def broken():
+        raise OSError("token unreadable")
+
+    shell._parts.always_elevated = broken
+    assert in_background(qtbot, shell.controller.backend_factory) is world.backend
+    qtbot.waitUntil(lambda: len(elevation_notices(shell.panel)) == 1, timeout=2000)
+    assert "every program" in caplog.text
+
+
+def test_the_uac_warning_reaches_a_hidden_start_by_the_tray(world, qtbot, monkeypatch):
+    world.elevated = world.always_elevated = True  # autostart at sign-in on a PC with UAC off
+    shell = world.build(hidden=True, first_run_done=True)
+    icon = with_tray_icon(shell, monkeypatch)
+    shell.start()
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.waitUntil(lambda: icon.messages != [], timeout=2000)
+    ((_title, text, _kind),) = icon.messages
+    assert text == T.ELEVATED_ALWAYS_NOTICE
+
+
 def test_elevation_is_read_from_the_backend_and_else_asked_of_windows(monkeypatch):
     assert Parts().elevated is app_module._process_elevated
+    assert Parts().always_elevated is native.always_elevated
 
     class Elevated(FakeBackend):
         def is_elevated(self):

@@ -15,8 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QObject, QRect, Qt, Signal
-from PySide6.QtWidgets import QDialog, QSystemTrayIcon, QWidget
+from PySide6.QtCore import QEvent, QObject, QRect, Qt, Signal
+from PySide6.QtWidgets import QApplication, QDialog, QSystemTrayIcon, QWidget
 
 from hayate import logsetup
 from hayate.app import HayateApp
@@ -25,6 +25,7 @@ from hayate.desktop.base import Rect
 from hayate.desktop.keys import NAMED_KEYS
 from hayate.events import Phase, PhaseChanged, SessionReady, TaskStarted
 from hayate.ui import autostart, native
+from hayate.ui import hotkeys as hotkeys_module
 from hayate.ui import settings_dialog as sd
 from hayate.ui import shell_strings as T
 from hayate.ui import strings as S
@@ -59,10 +60,16 @@ def test_native_is_harmless_off_windows():
     assert native.unregister_hotkey(1) is None
     assert native.allow_set_foreground() is None
     assert native.is_elevated() is False
+    assert native.always_elevated() is False
+    assert native.system_colours() is None
+
+
+PROCESS = object()  # GetCurrentProcess's pseudo handle
+TOKEN = 0x7070
 
 
 class FakeApi:
-    """Stands in for user32 / dwmapi / shell32 so the logic can be tested on any system."""
+    """Stands in for user32 / dwmapi / shell32 / kernel32 / advapi32 so the logic can be tested on any system."""
 
     def __init__(self):
         self.calls: list[tuple] = []
@@ -73,12 +80,18 @@ class FakeApi:
         self.keys_down: set[int] = set()
         self.hotkey_ok = True
         self.flush_gate: threading.Event | None = None
+        self.sys_colours: dict[int, int] = {}  # GetSysColor index: COLORREF (0x00BBGGRR)
+        # Our token's TokenElevation and TokenElevationType (an administrator's normal start while
+        # UAC is on: not elevated, limited); None: OpenProcessToken refuses.
+        self.token: dict[int, int] | None = {native.TOKEN_ELEVATION: 0, native.TOKEN_ELEVATION_TYPE: 3}
+        self.open_tokens: set[int] = set()
         self.user32 = SimpleNamespace(
             SetWindowDisplayAffinity=self._affinity, GetWindowRect=self._get_window_rect,
             GetForegroundWindow=lambda: self.foreground[0], GetWindowThreadProcessId=self._thread_process,
             GetAsyncKeyState=lambda vk: 0x8000 if vk in self.keys_down else 0,
             RegisterHotKey=self._register, UnregisterHotKey=lambda hwnd, hotkey_id: self.calls.append(("unregister", hotkey_id)) or 1,
             AllowSetForegroundWindow=lambda process_id: self.calls.append(("allow_foreground", process_id)) or 1,
+            GetSysColor=lambda index: self.sys_colours.get(index, 0),
         )
         self.dwmapi = SimpleNamespace(
             DwmSetWindowAttribute=self._set_attribute, DwmGetWindowAttribute=self._get_attribute, DwmFlush=self._flush,
@@ -86,6 +99,28 @@ class FakeApi:
         self.shell32 = SimpleNamespace(
             SetCurrentProcessExplicitAppUserModelID=lambda app_id: self.calls.append(("app_id", app_id)) or 0,
         )
+        self.kernel32 = SimpleNamespace(GetCurrentProcess=lambda: PROCESS, CloseHandle=self._close)
+        self.advapi32 = SimpleNamespace(OpenProcessToken=self._open_token, GetTokenInformation=self._token_information)
+
+    def _open_token(self, process, access, token):
+        assert process is PROCESS and access == native.TOKEN_QUERY  # our own token, only to read
+        if self.token is None:
+            return 0
+        token._obj.value = TOKEN
+        self.open_tokens.add(TOKEN)
+        return 1
+
+    def _token_information(self, token, information, buffer, size, returned):
+        assert token.value in self.open_tokens and size == ctypes.sizeof(wintypes.DWORD)
+        if information not in self.token:
+            return 0
+        buffer._obj.value = self.token[information]
+        returned._obj.value = size
+        return 1
+
+    def _close(self, handle):
+        self.open_tokens.discard(handle.value)
+        return 1
 
     @staticmethod
     def _fill(target, values) -> None:
@@ -172,6 +207,47 @@ def test_is_elevated_asks_windows_and_never_raises(api):
 @real_windows
 def test_is_elevated_answers_on_windows():
     assert native.is_elevated() in (True, False)
+
+
+def test_always_elevated_reads_the_tokens_elevation_type(api):
+    """ELEVATED-UAC-OFF: elevated with no limited token beside it (UAC off): no other way of starting helps."""
+    assert native.always_elevated() is False  # an administrator's normal start while UAC is on
+    api.token = {native.TOKEN_ELEVATION: 1, native.TOKEN_ELEVATION_TYPE: native.ELEVATION_TYPE_DEFAULT}
+    assert native.always_elevated() is True  # UAC off, or Windows' built-in Administrator
+    api.token[native.TOKEN_ELEVATION_TYPE] = 2  # full: started 「管理者として実行」 while UAC is on
+    assert native.always_elevated() is False
+    api.token = {native.TOKEN_ELEVATION: 0, native.TOKEN_ELEVATION_TYPE: native.ELEVATION_TYPE_DEFAULT}
+    assert native.always_elevated() is False  # a standard user: no raised rights at all
+    api.token = {native.TOKEN_ELEVATION: 1}  # Windows does not tell the type
+    assert native.always_elevated() is False
+    api.token = None  # nor opens the token
+    assert native.always_elevated() is False
+    assert api.open_tokens == set()  # every token that was opened is closed again
+
+    def broken(*args):
+        raise OSError("advapi32 refused")
+
+    api.token = {native.TOKEN_ELEVATION: 1, native.TOKEN_ELEVATION_TYPE: native.ELEVATION_TYPE_DEFAULT}
+    api.advapi32.GetTokenInformation = broken
+    assert native.always_elevated() is False and api.open_tokens == set()
+
+
+def test_system_colours_are_windows_own(api):
+    """HC-HIGHLIGHT: a contrast theme's colours, as GetSysColor gives them (COLORREF: 0x00BBGGRR)."""
+    api.sys_colours = {5: 0x202020, 8: 0xFFFFFF, 13: 0xF0E38E, 14: 0x503B26, 17: 0xA6A6A6, 26: 0xFCE975}  # 水生
+    assert native.system_colours() == {
+        "window": "#202020", "window_text": "#FFFFFF", "highlight": "#8EE3F0", "highlight_text": "#263B50",
+        "gray_text": "#A6A6A6", "hotlight": "#75E9FC",
+    }
+
+
+@real_windows
+def test_system_colours_and_the_elevation_type_answer_on_windows():
+    colours = native.system_colours()
+    assert set(colours) == {name for name, _index in native.SYSTEM_COLOURS}
+    assert all(len(colour) == 7 and colour.startswith("#") for colour in colours.values())
+    if native.always_elevated():  # (the CI runners: UAC off)
+        assert native.is_elevated()  # every program of the account, so this one too
 
 
 def test_round_corners_asks_for_rounded_corners(api):
@@ -408,6 +484,58 @@ def test_manager_registers_and_reports_press_and_release(hotkeys, qtbot):
     assert hotkeys.dispatch(hotkey_id) is True
     assert hotkeys.presses == ["talk", "talk"]
     assert hotkeys.dispatch(999) is False  # somebody else's hot key
+
+
+def test_a_hot_key_counts_as_down_until_its_modifiers_are_up_too(hotkeys, qtbot):
+    """Space usually comes up a moment before Ctrl and Alt: whoever waits for the release (the
+    agent's input does) must not go on while they are still held."""
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.system.down.update({0x20, 0x11, 0x12})  # Space, Ctrl, Alt
+    assert hotkeys.dispatch(1)
+    hotkeys.system.down.discard(0x20)  # Space comes up first
+    qtbot.wait(150)
+    assert hotkeys.releases == []
+    hotkeys.system.down.discard(0x11)
+    qtbot.wait(100)
+    assert hotkeys.releases == []  # Alt is still down
+    hotkeys.system.down.discard(0x12)
+    qtbot.waitUntil(lambda: hotkeys.releases == ["summon"], timeout=2000)
+    assert not hotkeys._poll.isActive()
+
+
+def test_a_modifier_that_stays_down_keeps_a_hot_key_down_for_a_limited_time(hotkeys, qtbot, monkeypatch):
+    """Ctrl held on for another shortcut, or reported down by mistake, does not keep the key down
+    (and the agent waiting) for good."""
+    monkeypatch.setattr(hotkeys_module, "MODIFIER_RELEASE_WAIT_MS", 300)
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.system.down.update({0x20, 0x11})
+    assert hotkeys.dispatch(1)
+    hotkeys.system.down.discard(0x20)
+    started = time.monotonic()
+    qtbot.waitUntil(lambda: hotkeys.releases == ["summon"], timeout=2000)
+    assert time.monotonic() - started >= 0.25
+    assert not hotkeys._poll.isActive()
+
+
+def test_the_main_key_pressed_again_while_its_modifiers_are_held_is_one_press(hotkeys, qtbot):
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.system.down.update({0x20, 0x11, 0x12})
+    assert hotkeys.dispatch(1)
+    hotkeys.system.down.discard(0x20)
+    qtbot.wait(100)
+    hotkeys.system.down.add(0x20)  # Space again, Ctrl+Alt never came up
+    assert hotkeys.dispatch(1)
+    hotkeys.system.down -= {0x20, 0x11, 0x12}
+    qtbot.waitUntil(lambda: hotkeys.releases == ["summon"], timeout=2000)
+    assert hotkeys.presses == ["summon"]
+
+
+def test_modifiers_that_are_not_part_of_the_hot_key_do_not_keep_it_down(hotkeys, qtbot):
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.system.down.update({0x20, 0x10, 0x5B, 0x5C})  # Shift and both Win keys
+    assert hotkeys.dispatch(1)
+    hotkeys.system.down.discard(0x20)
+    qtbot.waitUntil(lambda: hotkeys.releases == ["summon"], timeout=500)
 
 
 def test_manager_keeps_the_old_binding_when_the_new_one_is_taken(hotkeys):
@@ -1284,6 +1412,61 @@ def test_the_autostart_box_shows_what_windows_will_do_at_sign_in(store, host, qt
     assert registry.get(autostart.APPROVED_KEY) is None and autostart.is_enabled()
     dialog.autostart.click()
     assert registry.get(autostart.RUN_KEY) is None and not dialog.autostart.isChecked()
+
+
+def test_a_reopened_settings_window_shows_windows_switch_as_it_is_now(store, host, qtbot, registry):
+    """AUTOSTART-STALE: the app keeps one settings window per run; Windows' switch changes outside Hayate."""
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    window = SettingsDialog(store, host)
+    qtbot.addWidget(window)
+    window.open_at(None)
+    assert window.autostart.isChecked() and not shown(window.autostart_note)
+    window.hide()
+    registry.put(autostart.APPROVED_KEY, OFF)  # meanwhile switched off in Task Manager's スタートアップ tab
+    window.open_at(None)  # what HayateApp._show_settings does with its one window
+    assert not window.autostart.isChecked()
+    assert shown(window.autostart_note) and window.autostart_note.text() == T.AUTOSTART_OFF_IN_WINDOWS
+    window.autostart.click()  # one click switches it on again (before, it deleted the Run value)
+    assert window.autostart.isChecked() and autostart.is_enabled() and not shown(window.autostart_note)
+    assert registry.get(autostart.RUN_KEY) == autostart.command_line() and registry.get(autostart.APPROVED_KEY) is None
+    window.hide()
+    registry.put(autostart.APPROVED_KEY, OFF)
+    window.open_at(None)
+    window.hide()
+    registry.put(autostart.APPROVED_KEY, ON)  # and switched on there again while the window is closed
+    window.open_at(None)
+    assert window.autostart.isChecked() and not shown(window.autostart_note)
+
+
+def test_the_settings_window_reads_the_switch_again_when_it_comes_back_to_the_front(store, host, qtbot, registry, monkeypatch):
+    """The note sends the user to Windows' own list; back from there, the window shows what they did."""
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    registry.put(autostart.APPROVED_KEY, OFF)
+    window = SettingsDialog(store, host)
+    qtbot.addWidget(window)
+    window.open_at(None)
+    assert not window.autostart.isChecked() and shown(window.autostart_note)
+    registry.put(autostart.APPROVED_KEY, ON)  # switched on in 設定 → スタートアップ アプリ, the window left open
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    QApplication.sendEvent(window, QEvent(QEvent.Type.ActivationChange))  # the user comes back to it
+    assert window.autostart.isChecked() and not shown(window.autostart_note)
+
+
+def test_a_failed_write_gives_way_to_the_state_when_the_window_opens_again(store, host, qtbot, registry):
+    registry.put(autostart.RUN_KEY, autostart.command_line())
+    registry.put(autostart.APPROVED_KEY, OFF)
+    window = SettingsDialog(store, host)
+    qtbot.addWidget(window)
+    window.open_at(None)
+    registry.refuse_writes = True
+    window.autostart.click()
+    assert not window.autostart.isChecked() and "Access is denied" in window.autostart_note.text()
+    assert window.autostart_note.property("tone") == "warn"
+    window.hide()
+    registry.refuse_writes = False
+    window.open_at(None)
+    assert window.autostart_note.text() == T.AUTOSTART_OFF_IN_WINDOWS and window.autostart_note.property("tone") == "muted"
+    assert not window.autostart.isChecked()
 
 
 def test_voice_tab_without_the_optional_packages(store, host, qtbot, monkeypatch):
