@@ -38,11 +38,12 @@ def wait_for(condition, timeout=10.0, what="condition", interval=0.03):
 class Target:
     """The practice window, running in its own process."""
 
-    def __init__(self, tmp_path: Path, pos=(60, 50)):
+    def __init__(self, tmp_path: Path, pos=(60, 50), ime: bool = False):
         self.path = tmp_path / "target.json"
         env = dict(os.environ)
         env.pop("QT_QPA_PLATFORM", None)  # the window has to be on the real display
-        self.process = subprocess.Popen([sys.executable, str(TARGET), str(self.path), "--pos", f"{pos[0]},{pos[1]}"], env=env)
+        command = [sys.executable, str(TARGET), str(self.path), "--pos", f"{pos[0]},{pos[1]}"]
+        self.process = subprocess.Popen(command + (["--ime"] if ime else []), env=env)
         self.wait(lambda s: s["active"] and "name" in s["geometry"], what="the practice window", timeout=30)
         time.sleep(0.4)  # let the window manager finish placing it
 

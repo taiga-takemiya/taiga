@@ -1,11 +1,14 @@
 """A small practice window that Hayate operates in the end-to-end checks.
 
-usage: python target_app.py STATE.json [--pos X,Y]
+usage: python target_app.py STATE.json [--pos X,Y] [--ime]
 
 It has an ordinary Japanese form, a pad that records every mouse and key event it receives,
 a long list to scroll and three coloured markers. After every change it writes its whole
 state to STATE.json, including where each control is on the screen (in physical pixels), so a
 check can tell exactly what arrived without reading pixels.
+
+With ``--ime`` (Windows) it switches its own keyboard to Japanese with the IME on, the state a
+Japanese user's window is usually in, and reports the IME state and any text being composed.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -38,6 +41,60 @@ TITLE = "ハヤテ練習帳 - 顧客メモ"
 MARKERS = {"m1": (255, 0, 128), "m2": (0, 200, 255), "m3": (255, 200, 0)}
 BUTTONS = {Qt.LeftButton: "left", Qt.RightButton: "right", Qt.MiddleButton: "middle"}
 MAX_EVENTS = 300
+
+
+class Ime:
+    """The Japanese IME of this window, through the classic IMM interface (Windows only)."""
+
+    WM_IME_CONTROL, GET_OPEN, SET_OPEN, SET_MODE = 0x0283, 0x0005, 0x0006, 0x0002
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+        self.user32.LoadKeyboardLayoutW.argtypes = [wintypes.LPCWSTR, wintypes.UINT]
+        self.user32.LoadKeyboardLayoutW.restype = wintypes.HANDLE
+        self.user32.ActivateKeyboardLayout.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.user32.ActivateKeyboardLayout.restype = wintypes.HANDLE
+        self.user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+        self.user32.GetKeyboardLayout.restype = wintypes.HANDLE
+        self.user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        self.user32.SendMessageW.restype = ctypes.c_ssize_t
+        self.imm32.ImmGetDefaultIMEWnd.argtypes = [wintypes.HWND]
+        self.imm32.ImmGetDefaultIMEWnd.restype = wintypes.HWND
+
+    def layout(self) -> str:
+        return f"{(self.user32.GetKeyboardLayout(0) or 0) & 0xFFFF:04x}"
+
+    def switch_on(self, hwnd: int) -> None:
+        layout = self.user32.LoadKeyboardLayoutW("00000411", 1)
+        if layout:
+            self.user32.ActivateKeyboardLayout(layout, 0)
+        window = self.imm32.ImmGetDefaultIMEWnd(hwnd)
+        if window:
+            self.user32.SendMessageW(window, self.WM_IME_CONTROL, self.SET_OPEN, 1)
+            self.user32.SendMessageW(window, self.WM_IME_CONTROL, self.SET_MODE, 0x0001 | 0x0008)  # hiragana, full width
+
+    def is_open(self, hwnd: int) -> bool:
+        window = self.imm32.ImmGetDefaultIMEWnd(hwnd)
+        return bool(window and self.user32.SendMessageW(window, self.WM_IME_CONTROL, self.GET_OPEN, 0))
+
+
+class Composing(QObject):
+    """Remembers the text an input method is composing in the watched fields (not yet committed)."""
+
+    def __init__(self, on_change):
+        super().__init__()
+        self.text = ""
+        self.on_change = on_change
+
+    def eventFilter(self, _watched, event):
+        if event.type() == QEvent.InputMethod:
+            self.text = event.preeditString()
+            self.on_change()
+        return False
 
 
 def modifiers_of(event) -> list[str]:
@@ -118,9 +175,12 @@ class Pad(QWidget):
 
 
 class Form(QWidget):
-    def __init__(self, state_path: Path):
+    def __init__(self, state_path: Path, ime: bool = False):
         super().__init__()
         self.state_path = state_path
+        self.ime = Ime() if ime and sys.platform == "win32" else None
+        self.ime_requested = ime
+        self.composing = Composing(self.changed)
         self.setWindowTitle(TITLE)
         self.seq = 0
         self.saved = 0
@@ -193,6 +253,7 @@ class Form(QWidget):
 
         for widget in (self.name, self.mail, self.memo):
             widget.textChanged.connect(self.changed)
+            widget.installEventFilter(self.composing)
         self.category.currentIndexChanged.connect(self.changed)
         self.important.toggled.connect(self.changed)
         self.rows.verticalScrollBar().valueChanged.connect(self.changed)
@@ -262,8 +323,15 @@ class Form(QWidget):
             "saved": self.saved, "deleted": self.deleted, "items": list(self.items),
             "scroll": self.rows.verticalScrollBar().value(),
             "events": list(self.pad.events), "keys": list(self.pad.keys),
+            "composing": self.composing.text,
+            "ime": {"layout": self.ime.layout(), "open": self.ime.is_open(int(self.winId()))} if self.ime else None,
             "geometry": geometry,
         }
+
+    def switch_ime_on(self) -> None:
+        if self.ime is not None:
+            self.ime.switch_on(int(self.winId()))
+            self.changed()
 
     def changed(self, *_):
         QTimer.singleShot(0, self.dump)
@@ -295,12 +363,13 @@ def main(argv: list[str]) -> int:
         x, y = argv[argv.index("--pos") + 1].split(",")
         pos = (int(x), int(y))
     app = QApplication(argv[:1])
-    form = Form(state_path)
+    form = Form(state_path, ime="--ime" in argv)
     form.resize(820, 520)
     form.move(*pos)
     form.show()
     form.raise_()
     form.activateWindow()
+    QTimer.singleShot(400, form.switch_ime_on)
     return app.exec()
 
 
