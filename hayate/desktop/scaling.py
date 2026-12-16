@@ -5,7 +5,10 @@ larger than the model's limits it is silently downscaled and every coordinate sh
 we always send an image that already fits and convert coordinates ourselves.
 
 An image costs ``ceil(w / 28) * ceil(h / 28)`` visual tokens. Current models accept a long
-edge up to 2576 px and 4784 visual tokens; we stay within that for every preset.
+edge up to 2576 px and 4784 visual tokens, but the binding limit is Claude Code's: it shrinks a
+tool-result image to 2000 px on its long edge unless a remote feature flag lifts that cap, and it
+tells nobody. A picture it shrank would no longer match our viewport and every click would land
+short of its target, so no preset sends more than 2000 px on either edge.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ from dataclasses import dataclass
 from .base import Rect
 
 PATCH = 28
-MODEL_MAX_EDGE = 2576
+MODEL_MAX_EDGE = 2000  # Claude Code's own cap for tool-result images (the model itself takes 2576)
 MODEL_MAX_TOKENS = 4784
 
 

@@ -73,7 +73,7 @@ def test_saver_and_max_quality():
     fb = FakeBackend(2560, 1440)
     assert ScreenObserver(fb, Policy(), quality="saver").observe().image_size == (1456, 819)
     w, h = ScreenObserver(fb, Policy(), quality="max").observe().image_size
-    assert (w, h) == (2560, 1440)
+    assert (w, h) == (1988, 1118)  # Claude Code would shrink anything over 2000 px behind our back
 
 
 def test_hidpi_auto_quality_uses_logical_size():
