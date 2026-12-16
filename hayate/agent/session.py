@@ -841,7 +841,8 @@ class AgentController:
         # What the session reports about itself; when it says nothing either way, the
         # sign-in check of this same attempt has to have proven the plan.
         is_plan, named = account_is_plan(info.get("account"), proven=status.plan_login)
-        is_plan = is_plan and not status.denies_plan
+        if is_plan and status.denies_plan:
+            is_plan, named = False, status.source  # the check found what really authenticates: name that
         if not is_plan:
             source = named or (status.source if status.logged_in else "")
             log.warning("the session does not prove the plan sign-in (%s)", source or "nothing named")

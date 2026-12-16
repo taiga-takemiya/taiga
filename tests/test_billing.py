@@ -6,6 +6,7 @@ import threading
 import time
 
 import pytest
+from claude_agent_sdk import SystemMessage
 
 from hayate import strings as S
 from hayate.agent import auth as auth_module
@@ -500,6 +501,65 @@ def test_switching_plan_only_on_stops_a_request_running_on_credits_at_once(make_
     nxt = rig.finished(2)
     assert (nxt.outcome, nxt.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
     assert len(rig.hub.sent_texts) == 1
+
+
+def test_switching_plan_only_on_in_the_store_alone_holds_at_the_last_moment(make_rig, monkeypatch):
+    # The settings dialog saves before it tells the controller: the store already says
+    # "plan only" while the request takes its first look.
+    rig = make_rig(plan_only=False).start()
+    reset = int(time.time()) + 3600
+
+    @rig.script
+    async def on_credits(client):
+        yield credits_report(reset)
+        yield assistant("済みました")
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "done"
+    rig.idle()
+    executor = rig.controller._executor
+    look = executor.look
+
+    def look_while_saved(*args, **kwargs):
+        rig.store.update(plan_only=True)  # no apply_settings() (yet)
+        return look(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "look", look_while_saved)
+    rig.controller.submit("二つ目")
+    second = rig.finished(2)
+    assert (second.outcome, second.summary) == ("limit", S.CREDITS_HOLD.format(until=until_reset(reset)))
+    assert len(rig.hub.sent_texts) == 1
+
+
+def test_switching_plan_only_on_in_the_store_alone_holds_for_a_key_the_session_reports(make_rig):
+    rig = make_rig(plan_only=False).start()
+    saved = threading.Event()
+
+    @rig.script
+    async def on_a_key(client):
+        yield assistant("作業中")
+        while not saved.is_set():
+            await asyncio.sleep(0.005)
+        yield SystemMessage(subtype="init", data={"apiKeySource": "ANTHROPIC_API_KEY", "tools": []})
+        yield assistant("続けます")
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: rig.hub.sent_texts, what="the request sent")
+    rig.store.update(plan_only=True)  # no apply_settings()
+    saved.set()
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("error", S.NOT_PLAN_LOGIN.format(found="（環境変数 ANTHROPIC_API_KEY の APIキー）"))
+    assert rig.hub.clients[0].interrupts == 1
+    rig.wait(lambda: rig.controller.phase == Phase.ERROR, what="the session dropped")
+
+
+def test_a_sign_in_check_that_finds_a_key_outweighs_the_plan_the_session_names(make_rig):
+    key = AuthStatus("/fake/claude", logged_in=True, method="claude.ai", provider="firstParty", api_key_source="ANTHROPIC_API_KEY")
+    rig = make_rig(auth=key, plan_only=False).start()  # PLAN_INFO: the session names Claude Max
+    ready = rig.log.of(SessionReady)[-1]
+    assert ready.plan_login is False and ready.plan == ""
+    assert [n for n in rig.log.of(Notice) if n.message == S.NOT_PLAN_WARNING.format(found="（環境変数 ANTHROPIC_API_KEY の APIキー）")]
 
 
 def test_switching_plan_only_on_stops_a_request_on_another_credential(make_rig):
