@@ -65,7 +65,7 @@ jobs:
       - name: Report
         if: always()
         shell: cmd
-        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "display" display.txt --text "desktop" desktop.txt
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "display" display.txt --text "desktop" desktop.txt --text "notes from the desktop checks" desktop-notes.txt
 
       - name: Screenshot
         if: always()

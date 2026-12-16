@@ -12,3 +12,4 @@ report.xml
 *.log
 uv.lock.bak
 desktop-failures/
+desktop-notes.txt
