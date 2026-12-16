@@ -1,0 +1,209 @@
+"""The few Win32 calls the UI shell needs, through ctypes.
+
+Every function is safe to call on any platform: off Windows it returns False / None /
+0 or does nothing, so callers never need their own platform checks. Nothing happens at
+import time; the DLLs are loaded and prototyped on first use. Handles are pointer
+sized, so every function gets explicit ``argtypes`` / ``restype``.
+
+All rectangles are physical pixels (Qt makes the process per-monitor-v2 DPI aware).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import logging
+import os
+import sys
+import threading
+from ctypes import wintypes
+from types import SimpleNamespace
+
+from ..desktop.base import Rect
+
+log = logging.getLogger("hayate.native")
+
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+MIN_BUILD_CAPTURE_EXCLUSION = 19041  # Windows 10 2004; older builds show a black box instead
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_ROUND = 2
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY = 0x0312
+
+_HRESULT = ctypes.c_long  # plain integer: a failing HRESULT must not raise
+
+
+def is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+@functools.cache
+def _api() -> SimpleNamespace | None:
+    """user32 / dwmapi / shell32 with prototypes, or None off Windows."""
+    if not is_windows():
+        return None
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+    def proto(function, restype, *argtypes):
+        function.restype = restype
+        function.argtypes = list(argtypes)
+
+    proto(user32.SetWindowDisplayAffinity, wintypes.BOOL, wintypes.HWND, wintypes.DWORD)
+    proto(user32.GetWindowRect, wintypes.BOOL, wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    proto(user32.GetForegroundWindow, wintypes.HWND)
+    proto(user32.GetWindowThreadProcessId, wintypes.DWORD, wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    proto(user32.GetAsyncKeyState, ctypes.c_short, ctypes.c_int)
+    proto(user32.RegisterHotKey, wintypes.BOOL, wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
+    proto(user32.UnregisterHotKey, wintypes.BOOL, wintypes.HWND, ctypes.c_int)
+    proto(dwmapi.DwmSetWindowAttribute, _HRESULT, wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+    proto(dwmapi.DwmGetWindowAttribute, _HRESULT, wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+    proto(dwmapi.DwmFlush, _HRESULT)
+    proto(shell32.SetCurrentProcessExplicitAppUserModelID, _HRESULT, wintypes.LPCWSTR)
+    return SimpleNamespace(user32=user32, dwmapi=dwmapi, shell32=shell32)
+
+
+def _last_error() -> int:
+    """The calling thread's last Win32 error code (0 where there is none to ask for)."""
+    get = getattr(ctypes, "get_last_error", None)
+    return int(get()) if get is not None else 0
+
+
+def windows_build() -> int:
+    """The Windows build number (19041 = Windows 10 2004, 22000 = Windows 11); 0 off Windows."""
+    if not is_windows():
+        return 0
+    return int(sys.getwindowsversion().build)
+
+
+def exclude_from_capture(hwnd: int) -> bool:
+    """Keep a top-level window of this process out of screenshots and screen sharing.
+
+    The window stays visible on the monitor. False when Windows refuses, or on builds
+    where the call would blank the window to a black box instead of removing it.
+    """
+    api = _api()
+    if api is None or not hwnd or windows_build() < MIN_BUILD_CAPTURE_EXCLUSION:
+        return False
+    if api.user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE):
+        return True
+    log.warning("SetWindowDisplayAffinity failed (error %d)", _last_error())
+    return False
+
+
+def round_corners(hwnd: int) -> None:
+    """Ask Windows 11 to round the corners of a frameless window (a hint; errors are ignored)."""
+    api = _api()
+    if api is None or not hwnd:
+        return
+    preference = ctypes.c_int(DWMWCP_ROUND)
+    api.dwmapi.DwmSetWindowAttribute(
+        wintypes.HWND(hwnd), DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(preference), ctypes.sizeof(preference),
+    )
+
+
+def window_rect(hwnd: int) -> Rect | None:
+    """Visible bounds of a window (without the invisible resize border), or None."""
+    api = _api()
+    if api is None or not hwnd:
+        return None
+    rect = wintypes.RECT()
+    result = api.dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect),
+    )
+    if result != 0 or rect.right <= rect.left or rect.bottom <= rect.top:
+        # DWM has no bounds for a window that is not shown yet: the plain rectangle then.
+        if not api.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            return None
+    if rect.right <= rect.left or rect.bottom <= rect.top:
+        return None
+    return Rect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+
+
+def foreground_handle() -> int | None:
+    """Handle of the foreground window when it belongs to another process, else None."""
+    api = _api()
+    if api is None:
+        return None
+    hwnd = api.user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD(0)
+    api.user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    if pid.value == 0 or pid.value == os.getpid():
+        return None
+    return int(hwnd)
+
+
+_flush_busy = threading.Lock()
+
+
+def dwm_flush(timeout: float = 0.1) -> None:
+    """Wait for the next desktop composition, but never longer than ``timeout`` seconds.
+
+    ``DwmFlush`` can block for a long time while the display is asleep, so it runs on
+    a helper thread; while one call is still stuck, later calls return at once.
+    """
+    api = _api()
+    if api is None or not _flush_busy.acquire(blocking=False):
+        return
+
+    def flush() -> None:
+        try:
+            api.dwmapi.DwmFlush()
+        finally:
+            _flush_busy.release()
+
+    thread = threading.Thread(target=flush, name="hayate-dwm-flush", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:  # no more threads: skip this wait rather than block every later one
+        _flush_busy.release()
+        return
+    thread.join(timeout)
+
+
+def set_app_id(app_id: str) -> None:
+    """Give the process its own taskbar identity (otherwise it is grouped under Python)."""
+    api = _api()
+    if api is None:
+        return
+    result = api.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    if result != 0:
+        log.debug("SetCurrentProcessExplicitAppUserModelID failed (0x%08X)", result & 0xFFFFFFFF)
+
+
+def key_is_down(vk: int) -> bool:
+    """Is the key with this virtual-key code physically held right now?"""
+    api = _api()
+    if api is None:
+        return False
+    return bool(api.user32.GetAsyncKeyState(int(vk)) & 0x8000)
+
+
+def register_hotkey(hotkey_id: int, modifiers: int, vk: int) -> bool:
+    """Register a system-wide hot key for the calling thread (``WM_HOTKEY`` goes to its queue).
+
+    False when Windows refuses, typically because another program owns the combination.
+    """
+    api = _api()
+    if api is None:
+        return False
+    if api.user32.RegisterHotKey(None, int(hotkey_id), int(modifiers) | MOD_NOREPEAT, int(vk)):
+        return True
+    log.info("RegisterHotKey refused (error %d)", _last_error())
+    return False
+
+
+def unregister_hotkey(hotkey_id: int) -> None:
+    """Must run on the thread that registered the hot key."""
+    api = _api()
+    if api is not None:
+        api.user32.UnregisterHotKey(None, int(hotkey_id))

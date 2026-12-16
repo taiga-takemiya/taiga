@@ -493,11 +493,12 @@ def _fold(name: str) -> str:
     return unicodedata.normalize("NFKC", name).casefold().strip()
 
 
-def match_apps(query: str, entries: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+def match_apps(query: str, entries: Iterable[tuple[str, str]], *, exact: bool = False) -> list[tuple[str, str]]:
     """Best matches for an application name among (display name, target) entries.
 
     An exact name wins; otherwise the names starting with the query; otherwise the names
-    containing it. One entry per distinct name. Callers open the result only if it is unique.
+    containing it (``exact`` stops after the first rule). One entry per distinct name, the
+    first one given. Callers open the result only if it is unique.
     """
     wanted = _fold(query)
     if not wanted:
@@ -507,6 +508,8 @@ def match_apps(query: str, entries: Iterable[tuple[str, str]]) -> list[tuple[str
         by_name.setdefault(_fold(name), (name, target))
     if wanted in by_name:
         return [by_name[wanted]]
+    if exact:
+        return []
     for matches in (str.startswith, str.__contains__):
         found = [entry for name, entry in by_name.items() if matches(name, wanted)]
         if found:

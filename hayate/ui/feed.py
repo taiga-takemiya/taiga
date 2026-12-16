@@ -1,0 +1,449 @@
+"""The activity feed: what was asked, what the agent did step by step, and what it answered.
+
+``FeedModel`` turns agent events into rows (and decides what is shown once); ``FeedView``
+shows one small widget per row inside a scroll area.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetricsF, QPainter
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
+
+from . import icons, strings as S, theme
+from .widgets import ElidedLabel, IconView, RoundBox, TextBlock, paint_spinner, refresh_layout
+
+MAX_ROWS = 300
+
+_OUTCOME_TONE = {"stopped": "muted", "takeover": "warn", "limit": "warn", "error": "danger"}
+_OUTCOME_ICON = {"stopped": "stop", "takeover": "warning", "limit": "warning", "error": "warning"}
+
+
+@dataclass(eq=False)  # rows are looked up by identity; two rows may hold the same text
+class Row:
+    kind: str  # "request" | "step" | "text" | "outcome" | "meta"
+    task_id: int
+    text: str = ""  # request / assistant text / outcome summary / meta line
+    step_id: int = 0
+    icon: str = ""  # step kind
+    title: str = ""
+    detail: str = ""
+    state: str = ""  # step: running | ok | failed | ended; text: streaming | ""
+    note: str = ""
+    outcome: str = ""
+    old: bool = False  # belongs to an earlier request (shown dimmed)
+
+
+def first_line(text: str) -> str:
+    """The first non-empty line, for one-line summaries."""
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
+
+
+class FeedModel(QObject):
+    """Rows of the feed. Events for requests it does not show are ignored."""
+
+    inserted = Signal(int)  # a row was added at this index
+    changed = Signal(int)  # the row at this index has new content
+    removed = Signal(int)  # this many rows were dropped from the top
+    cleared = Signal()
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self.rows: list[Row] = []
+        self._tasks: set[int] = set()
+        self._streaming: Row | None = None  # the text row deltas are appended to
+
+    # ----------------------------------------------------------------- queries
+    def knows(self, task_id: int) -> bool:
+        return task_id in self._tasks
+
+    def activity(self, task_id: int) -> str:
+        """One line about what is happening right now: the running step, else the reply so far."""
+        last = next((row for row in reversed(self.rows) if row.task_id == task_id), None)
+        if last is None:
+            return ""
+        if last.kind == "step" and last.state == "running":
+            return f"{last.title} {last.detail}".strip()
+        if last.kind == "text":
+            return first_line(last.text)
+        return ""
+
+    # ------------------------------------------------------------------ events
+    def clear(self) -> None:
+        self.rows.clear()
+        self._tasks.clear()
+        self._streaming = None
+        self.cleared.emit()
+
+    def start_task(self, task_id: int, text: str) -> None:
+        self._streaming = None
+        for index, row in enumerate(self.rows):
+            if not row.old:
+                row.old = True
+                if row.kind == "step" and row.state == "running":
+                    row.state = "ended"
+                self.changed.emit(index)
+        self._tasks.add(task_id)
+        self._append(Row("request", task_id, text=text))
+
+    def step_started(self, task_id: int, step_id: int, kind: str, title: str, detail: str = "") -> None:
+        if not self.knows(task_id):
+            return
+        self._close_stream()
+        index = self._step_index(task_id, step_id)
+        if index is None:
+            self._append(Row("step", task_id, step_id=step_id, icon=kind, title=title, detail=detail, state="running"))
+            return
+        row = self.rows[index]
+        row.icon, row.title, row.detail = kind, title, detail
+        self.changed.emit(index)
+
+    def step_finished(self, task_id: int, step_id: int, ok: bool, note: str = "") -> None:
+        index = self._step_index(task_id, step_id) if self.knows(task_id) else None
+        if index is None:
+            return
+        row = self.rows[index]
+        row.state, row.note = ("ok" if ok else "failed"), note.strip()
+        self.changed.emit(index)
+
+    def delta(self, task_id: int, text: str) -> None:
+        if not self.knows(task_id) or not text:
+            return
+        row = self._streaming
+        if row is None or row.task_id != task_id:
+            self._streaming = Row("text", task_id, text=text, state="streaming")
+            self._append(self._streaming)
+            return
+        row.text += text
+        self.changed.emit(self.rows.index(row))
+
+    def assistant_text(self, task_id: int, text: str) -> None:
+        """A finished block of text: replaces what was streamed for it."""
+        if not self.knows(task_id) or not text.strip():
+            return
+        row = self._streaming
+        if row is not None and row.task_id == task_id:
+            row.text, row.state = text, ""
+            self._streaming = None
+            self.changed.emit(self.rows.index(row))
+        elif self._last_text(task_id) != text.strip():
+            self._append(Row("text", task_id, text=text))
+
+    def finish(self, task_id: int, outcome: str, summary: str = "", duration_s: float = 0.0, steps: int = 0) -> None:
+        if not self.knows(task_id):
+            return
+        self.end_task(task_id)
+        summary = summary.strip()
+        shown = self._last_text(task_id)
+        if outcome == "done":
+            if summary and summary != shown:
+                self._append(Row("text", task_id, text=summary))
+        else:
+            rest = summary[len(shown):].strip() if shown and summary.startswith(shown) else summary
+            label = S.OUTCOME_LABEL.get(outcome, S.OUTCOME_LABEL["error"])
+            self._append(Row("outcome", task_id, text=rest or label, outcome=outcome))
+        meta = S.meta_text(outcome, duration_s, steps)
+        if meta:
+            self._append(Row("meta", task_id, text=meta, outcome=outcome))
+
+    def end_task(self, task_id: int) -> None:
+        """Nothing more will happen in this request: no step keeps spinning, no text keeps streaming."""
+        self._close_stream()
+        for index, row in enumerate(self.rows):
+            if row.task_id == task_id and row.kind == "step" and row.state == "running":
+                row.state = "ended"
+                self.changed.emit(index)
+
+    # ---------------------------------------------------------------- internals
+    def _append(self, row: Row) -> None:
+        self.rows.append(row)
+        self.inserted.emit(len(self.rows) - 1)
+        extra = len(self.rows) - MAX_ROWS
+        if extra > 0:
+            del self.rows[:extra]
+            self.removed.emit(extra)
+
+    def _close_stream(self) -> None:
+        row, self._streaming = self._streaming, None
+        if row is not None and row in self.rows:
+            row.state = ""
+            self.changed.emit(self.rows.index(row))
+
+    def _step_index(self, task_id: int, step_id: int) -> int | None:
+        for index in range(len(self.rows) - 1, -1, -1):
+            row = self.rows[index]
+            if row.kind == "step" and row.task_id == task_id and row.step_id == step_id:
+                return index
+        return None
+
+    def _last_text(self, task_id: int) -> str:
+        for row in reversed(self.rows):
+            if row.task_id == task_id and row.kind == "text":
+                return row.text.strip()
+        return ""
+
+
+# ================================================================================ rows
+class _RequestRow(QWidget):
+    """What the user asked: a quiet bubble, two lines at most (the tool tip has all of it)."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(0, 0, 0, 2)
+        bubble = RoundBox(lambda p: p.surface)
+        inner = QVBoxLayout(bubble)
+        inner.setContentsMargins(10, 5, 10, 6)
+        self.label = TextBlock(tone="muted", max_lines=2)
+        inner.addWidget(self.label)
+        self._outer.addWidget(bubble)
+
+    def set_first(self, first: bool) -> None:
+        """Requests after the first one keep a little distance from what is above them."""
+        self._outer.setContentsMargins(0, 0 if first else 10, 0, 2)
+
+    def apply(self, row: Row) -> None:
+        self.label.set_text(" ".join(row.text.split()))
+        self.setToolTip(row.text)
+
+
+class _StepRow(QWidget):
+    """One action: icon, title, detail and how it went."""
+
+    LINE = 24
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.row: Row | None = None
+        self.angle = 0.0
+        self._font = theme.ui_font()
+        self._note_font = theme.ui_font(theme.SMALL_PT)
+        self._note_height = math.ceil(QFontMetricsF(self._note_font).height()) + 2
+        self.setFixedHeight(self.LINE)
+
+    def apply(self, row: Row) -> None:
+        self.row = row
+        failed_note = row.state == "failed" and bool(row.note)
+        self.setFixedHeight(self.LINE + (self._note_height if failed_note else 0))
+        tip = f"{row.title} {row.detail}".strip()
+        self.setToolTip(f"{tip}\n{row.note}" if row.note else tip)
+        self.update()
+
+    def paintEvent(self, _event: object) -> None:
+        row = self.row
+        if row is None:
+            return
+        p = theme.palette()
+        painter = QPainter(self)
+        width = self.width()
+        text_color = p.tone("muted" if row.old else "text")
+        icons.paint(painter, icons.step_icon(row.icon), QRectF(0, (self.LINE - 16) / 2, 16, 16), p.tone("muted"))
+
+        mark = QRectF(width - 16, (self.LINE - 14) / 2, 14, 14)
+        if row.state == "running":
+            paint_spinner(painter, mark, p.tone("accent"), self.angle)
+        elif row.state == "ok":
+            icons.paint(painter, "check", mark, p.tone("muted" if row.old else "ok"))
+        elif row.state == "failed":
+            icons.paint(painter, "cross", mark, p.tone("muted" if row.old else "danger"))
+
+        painter.setFont(self._font)
+        metrics = QFontMetricsF(self._font)
+        left, right = 24.0, width - 22.0
+        title = metrics.elidedText(row.title, Qt.TextElideMode.ElideRight, right - left)
+        painter.setPen(text_color)
+        line = QRectF(left, 0, right - left, self.LINE)
+        painter.drawText(line, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        used = metrics.horizontalAdvance(title) + 6.0
+        if row.detail and right - left - used > 24:
+            detail = metrics.elidedText(row.detail, Qt.TextElideMode.ElideRight, right - left - used)
+            painter.setPen(p.tone("muted"))
+            painter.drawText(line.adjusted(used, 0, 0, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, detail)
+
+        if row.state == "failed" and row.note:
+            painter.setFont(self._note_font)
+            note_metrics = QFontMetricsF(self._note_font)
+            note = note_metrics.elidedText(" ".join(row.note.split()), Qt.TextElideMode.ElideRight, width - left)
+            painter.setPen(p.tone("muted" if row.old else "danger"))
+            painter.drawText(
+                QRectF(left, self.LINE - 2, width - left, self._note_height),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, note,
+            )
+
+
+class _TextRow(TextBlock):
+    """The assistant's words."""
+
+    def apply(self, row: Row) -> None:
+        text = row.text.strip()
+        self.set_text(text)
+        self.set_tone("muted" if row.old else "text")
+        self.setVisible(bool(text))  # never an empty line while only white space has arrived
+
+
+class _OutcomeRow(QWidget):
+    """How a request ended when it did not simply finish."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(8)
+        self.icon = IconView("warning", "warn", 14)
+        holder = QVBoxLayout()
+        holder.setContentsMargins(1, 3, 1, 0)
+        holder.addWidget(self.icon)
+        holder.addStretch(1)
+        layout.addLayout(holder)
+        self.label = TextBlock()
+        layout.addWidget(self.label, 1)
+
+    def apply(self, row: Row) -> None:
+        tone = "muted" if row.old else _OUTCOME_TONE.get(row.outcome, "danger")
+        self.icon.set_icon(_OUTCOME_ICON.get(row.outcome, "warning"), tone)
+        self.label.set_text(row.text)
+        self.label.set_tone(tone)
+
+
+class _MetaRow(QWidget):
+    """The tiny line under a finished request: "完了・3.2秒・4手順"."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 2)
+        layout.setSpacing(4)
+        self.icon = IconView("check", "ok", 12)
+        self.label = ElidedLabel(tone="muted", point_size=theme.TINY_PT)
+        layout.addWidget(self.icon)
+        layout.addWidget(self.label, 1)
+
+    def apply(self, row: Row) -> None:
+        self.icon.setVisible(row.outcome == "done")
+        self.icon.set_icon("check", "muted" if row.old else "ok")
+        self.label.setText(row.text)
+
+
+_ROW_WIDGETS = {"request": _RequestRow, "step": _StepRow, "text": _TextRow, "outcome": _OutcomeRow, "meta": _MetaRow}
+
+
+# ================================================================================ view
+class FeedView(QScrollArea):
+    """Shows the model's rows; follows the newest row unless the user has scrolled up."""
+
+    SPACING = 2
+    RIGHT_GAP = 2  # between the rows and the scroll bar
+
+    def __init__(self, model: FeedModel, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.model = model
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Always on: the rows keep their width when the feed starts to scroll.
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._content = QWidget()
+        self._layout = QVBoxLayout(self._content)
+        self._layout.setContentsMargins(0, 0, self.RIGHT_GAP, 0)
+        self._layout.setSpacing(self.SPACING)
+        self._layout.addStretch(1)
+        self.setWidget(self._content)
+        self._content.setAutoFillBackground(False)  # setWidget() switched it on
+        self.viewport().setAutoFillBackground(False)
+        self.widgets: list[QWidget] = []  # one per model row, same order
+
+        self._follow = True
+        bar = self.verticalScrollBar()
+        bar.valueChanged.connect(self._on_scrolled)
+        bar.rangeChanged.connect(self._on_range_changed)
+
+        self._spin = QTimer(self)
+        self._spin.setInterval(80)
+        self._spin.timeout.connect(self._advance_spinners)
+
+        model.inserted.connect(self._insert)
+        model.changed.connect(self._update)
+        model.removed.connect(self._remove)
+        model.cleared.connect(self._clear)
+        for index in range(len(model.rows)):
+            self._insert(index)
+
+    # ------------------------------------------------------------------- sizing
+    def content_height(self, width: int) -> int:
+        """Height all rows need when the feed is ``width`` wide (0 for an empty feed)."""
+        if not self.widgets:
+            return 0
+        inner = width - theme.SCROLLBAR
+        refresh_layout(self._layout)
+        if self._layout.hasHeightForWidth():
+            return self._layout.totalHeightForWidth(inner)
+        return self._layout.totalSizeHint().height()
+
+    # --------------------------------------------------------------- model slots
+    def _insert(self, index: int) -> None:
+        row = self.model.rows[index]
+        widget = _ROW_WIDGETS[row.kind]()
+        self._layout.insertWidget(index, widget)
+        widget.show()  # at once, not on the next event-loop turn: the panel sizes itself right after this
+        widget.apply(row)
+        self.widgets.insert(index, widget)
+        self._mark_first()
+        self._sync_spinner()
+
+    def _update(self, index: int) -> None:
+        self.widgets[index].apply(self.model.rows[index])
+        self._sync_spinner()
+
+    def _remove(self, count: int) -> None:
+        for widget in self.widgets[:count]:
+            self._layout.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        del self.widgets[:count]
+        self._mark_first()
+        self._sync_spinner()
+
+    def _clear(self) -> None:
+        self._remove(len(self.widgets))
+        self._follow = True
+
+    def _mark_first(self) -> None:
+        for index, widget in enumerate(self.widgets):
+            if isinstance(widget, _RequestRow):
+                widget.set_first(index == 0)
+
+    # ---------------------------------------------------------------- scrolling
+    def _on_scrolled(self, value: int) -> None:
+        self._follow = value >= self.verticalScrollBar().maximum() - 2
+
+    def _on_range_changed(self, _minimum: int, maximum: int) -> None:
+        if self._follow:
+            self.verticalScrollBar().setValue(maximum)
+
+    # ----------------------------------------------------------------- spinners
+    def _running(self) -> list[_StepRow]:
+        return [w for w in self.widgets if isinstance(w, _StepRow) and w.row is not None and w.row.state == "running"]
+
+    def _sync_spinner(self) -> None:
+        run = self.isVisible() and bool(self._running())
+        if run and not self._spin.isActive():
+            self._spin.start()
+        elif not run and self._spin.isActive():
+            self._spin.stop()
+
+    def _advance_spinners(self) -> None:
+        for widget in self._running():
+            widget.angle = (widget.angle + 30.0) % 360.0
+            widget.update()
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)
+        self._sync_spinner()
+
+    def hideEvent(self, event: object) -> None:
+        super().hideEvent(event)
+        self._sync_spinner()

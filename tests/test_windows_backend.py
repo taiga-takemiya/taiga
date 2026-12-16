@@ -1,0 +1,722 @@
+"""The Windows backend on a real Windows desktop.
+
+Windows only and, like the other desktop checks, only with ``HAYATE_DESKTOP_TESTS=1``: the
+checks use the real pointer, keyboard and clipboard (GitHub's Windows machines run them; on
+a PC, keep your hands off meanwhile). Targets are Qt widgets in small always-on-top windows
+of this process, so a check can compare what a widget received with what the backend sent.
+
+The backend lives on one worker thread, as in the app, while the test thread keeps Qt's
+event loop turning: a widget only receives input while events are processed.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PureWindowsPath
+from typing import Any, Callable, Iterator
+
+import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
+from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+
+from hayate.desktop import win32
+from hayate.desktop.base import BackendError, Rect, UserInput, WindowInfo
+from hayate.desktop.keys import NAMED_KEYS
+from hayate.desktop.windows import WindowsBackend
+
+pytestmark = [
+    pytest.mark.windows,
+    pytest.mark.desktop,
+    pytest.mark.skipif(sys.platform != "win32", reason="needs a Windows desktop"),
+    pytest.mark.skipif(os.environ.get("HAYATE_DESKTOP_TESTS") != "1", reason="moves the real pointer; set HAYATE_DESKTOP_TESTS=1"),
+]
+
+WM_CLOSE = 0x0010
+BUTTONS = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right", Qt.MouseButton.MiddleButton: "middle"}
+PRIVACY_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
+
+#: Named keys that do nothing in an empty widget, with the key Qt must report for each.
+HARMLESS_KEYS = {
+    "enter": Qt.Key.Key_Return, "esc": Qt.Key.Key_Escape, "space": Qt.Key.Key_Space, "backspace": Qt.Key.Key_Backspace,
+    "delete": Qt.Key.Key_Delete, "insert": Qt.Key.Key_Insert, "home": Qt.Key.Key_Home, "end": Qt.Key.Key_End,
+    "pageup": Qt.Key.Key_PageUp, "pagedown": Qt.Key.Key_PageDown, "up": Qt.Key.Key_Up, "down": Qt.Key.Key_Down,
+    "left": Qt.Key.Key_Left, "right": Qt.Key.Key_Right, "f2": Qt.Key.Key_F2, "f9": Qt.Key.Key_F9,
+}  # fmt: skip
+
+
+# ----------------------------------------------------------------------------- helpers
+def pump(seconds: float = 0.0) -> None:
+    """Let Qt process events for ``seconds`` (at least once)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        QApplication.processEvents()
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.005)
+
+
+def wait_until(condition: Callable[[], Any], what: str, timeout: float = 3.0, got: Callable[[], Any] | None = None) -> Any:
+    """Process Qt events until ``condition`` holds; returns its value. ``got`` describes a failure."""
+    deadline = time.monotonic() + timeout
+    while True:
+        QApplication.processEvents()
+        value = condition()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}" + (f"; got {got()!r}" if got else ""))
+        time.sleep(0.01)
+
+
+class Worker:
+    """The backend's thread. ``call`` keeps Qt alive while the backend works."""
+
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="backend")
+
+    def call(self, function: Callable[..., Any], *args: Any, timeout: float = 40.0) -> Any:
+        future = self._pool.submit(function, *args)
+        deadline = time.monotonic() + timeout
+        while not future.done():
+            QApplication.processEvents()
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{getattr(function, '__name__', function)} did not return")
+            time.sleep(0.002)
+        return future.result()
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+
+
+def to_physical(screen: Any, x: float, y: float) -> tuple[int, int]:
+    """Qt's device-independent position on ``screen`` -> the physical pixel the backend calls it."""
+    origin, ratio = screen.geometry().topLeft(), screen.devicePixelRatio()
+    return (round((x - origin.x()) * ratio) + origin.x(), round((y - origin.y()) * ratio) + origin.y())
+
+
+def screen_rect(widget: QWidget) -> Rect:
+    """Where a widget is on the screen, in physical pixels."""
+    screen = widget.screen()
+    top_left = widget.mapToGlobal(QPoint(0, 0))
+    bottom_right = widget.mapToGlobal(QPoint(widget.width(), widget.height()))
+    left, top = to_physical(screen, top_left.x(), top_left.y())
+    right, bottom = to_physical(screen, bottom_right.x(), bottom_right.y())
+    return Rect(left, top, right - left, bottom - top)
+
+
+def near(point: tuple[int, int], wanted: tuple[int, int], slack: int = 1) -> bool:
+    """Equal up to the rounding between Qt's scaled coordinates and physical pixels."""
+    return abs(point[0] - wanted[0]) <= slack and abs(point[1] - wanted[1]) <= slack
+
+
+class Recorder(QWidget):
+    """Remembers the mouse and key events it receives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple] = []
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumSize(240, 140)
+
+    def _mouse(self, kind: str, event: Any) -> None:
+        position = event.globalPosition()
+        self.events.append((kind, BUTTONS.get(event.button(), ""), to_physical(self.screen(), position.x(), position.y())))
+
+    def mousePressEvent(self, event: Any) -> None:
+        self._mouse("press", event)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        self._mouse("release", event)
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        self._mouse("double", event)
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        self._mouse("move", event)
+
+    def contextMenuEvent(self, event: Any) -> None:
+        event.accept()  # a right click must not open anything
+
+    def keyPressEvent(self, event: Any) -> None:
+        if not event.isAutoRepeat():
+            keypad = bool(event.modifiers() & Qt.KeyboardModifier.KeypadModifier)
+            self.events.append(("key", event.key(), keypad))
+
+    def of(self, *kinds: str) -> list[tuple]:
+        return [event for event in self.events if event[0] in kinds]
+
+
+class Colour(QWidget):
+    """A flat block of one colour to look for in a screen capture."""
+
+    def __init__(self, rgb: tuple[int, int, int]) -> None:
+        super().__init__()
+        self._colour = QColor(*rgb)
+        self.setMinimumSize(200, 120)
+
+    def paintEvent(self, _event: Any) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self._colour)
+        painter.end()
+
+
+def give_focus(widget: QWidget) -> None:
+    widget.setFocus()
+    wait_until(widget.hasFocus, "the widget to get the keyboard focus")
+
+
+def click(backend: Any, worker: Worker, point: tuple[int, int], button: str = "left", times: int = 1) -> None:
+    worker.call(backend.move, *point)
+    for _ in range(times):
+        worker.call(backend.mouse_down, button)
+        try:
+            pump(0.02)
+        finally:
+            worker.call(backend.mouse_up, button)
+        pump(0.02)
+
+
+def tap(backend: Any, worker: Worker, *keys: str) -> None:
+    """Press ``keys`` together, modifiers first, and release them in reverse order."""
+    held: list[str] = []
+    try:
+        for key in keys:
+            worker.call(backend.key_down, key)
+            held.append(key)
+        pump(0.02)
+    finally:
+        for key in reversed(held):
+            worker.call(backend.key_up, key)
+
+
+def poll_from_another_thread(backend: Any) -> UserInput:
+    """What the takeover watchdog would see: it does not run on the backend's thread."""
+    seen: list[UserInput] = []
+    thread = threading.Thread(target=lambda: seen.append(backend.poll_user_input()))
+    thread.start()
+    thread.join(5)
+    assert seen, "poll_user_input did not return"
+    return seen[0]
+
+
+def close_window(handle: int) -> None:
+    """Ask a window of another program to close, as its close button would."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.PostMessageW.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+    user32.PostMessageW.restype = ctypes.c_int
+    user32.PostMessageW(handle, WM_CLOSE, 0, 0)
+
+
+def create_shortcut(path: Path, target: str) -> bool:
+    """Write a .lnk file the way installers do (through the Windows Script Host)."""
+    script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:HAYATE_LNK); $s.TargetPath = $env:HAYATE_LNK_TARGET; $s.Save()"
+    environment = dict(os.environ, HAYATE_LNK=str(path), HAYATE_LNK_TARGET=target)
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return path.exists()
+
+
+# ---------------------------------------------------------------------------- fixtures
+@pytest.fixture(scope="module")
+def app() -> QApplication:
+    return QApplication.instance() or QApplication(sys.argv[:1])
+
+
+@pytest.fixture(scope="module")
+def worker(app: QApplication) -> Iterator[Worker]:
+    worker = Worker()
+    yield worker
+    worker.close()
+
+
+@pytest.fixture(scope="module")
+def backend(worker: Worker) -> Iterator[Any]:
+    backend = worker.call(WindowsBackend)
+    yield backend
+    worker.call(backend.close)
+
+
+@pytest.fixture(autouse=True)
+def nothing_stays_pressed(backend: Any, worker: Worker) -> Iterator[None]:
+    """Whatever a check does, it must not leave a key down on the machine."""
+    yield
+    for key in list(backend._held):
+        try:
+            worker.call(backend.key_up, key)
+        except BackendError:
+            pass
+
+
+@pytest.fixture
+def make_window(app: QApplication, backend: Any, worker: Worker) -> Iterator[Callable[..., QWidget]]:
+    """Shows small always-on-top windows in front of everything; closes them afterwards."""
+    windows: list[QWidget] = []
+
+    def make(*widgets: QWidget, title: str = "", position: tuple[int, int] = (40, 40)) -> QWidget:
+        window = QWidget()
+        window.setWindowTitle(title or f"hayate-check-{uuid.uuid4().hex[:8]}")
+        window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        layout = QVBoxLayout(window)
+        for widget in widgets:
+            layout.addWidget(widget)
+        window.move(*position)
+        window.resize(420, 300)
+        window.show()
+        windows.append(window)
+        wait_until(lambda: window.windowHandle() is not None and window.windowHandle().isExposed(), "the window to appear")
+        assert worker.call(backend.focus_window, int(window.winId())), "the window did not come to the front"
+        wait_until(window.isActiveWindow, "the window to become active")
+        pump(0.3)  # the opening animation still blends the window with what is behind it
+        return window
+
+    yield make
+    for window in windows:
+        window.close()
+        window.deleteLater()
+    pump(0.05)
+
+
+@pytest.fixture
+def keep_clipboard(backend: Any, worker: Worker) -> Iterator[None]:
+    """Put back the text that was on the clipboard: on a PC its owner may still want it."""
+    try:
+        before = worker.call(backend.get_clipboard_text)
+    except BackendError:
+        before = None
+    yield
+    if before is not None:
+        try:
+            worker.call(backend.set_clipboard_text, before)
+        except BackendError:
+            pass
+
+
+@pytest.fixture
+def new_notepads(backend: Any, worker: Worker) -> Iterator[Callable[[], list[WindowInfo]]]:
+    """A function listing the Notepad windows opened since; they are closed afterwards."""
+    before = {window.handle for window in worker.call(backend.list_windows)}
+
+    def opened() -> list[WindowInfo]:
+        listed = worker.call(backend.list_windows)
+        return [window for window in listed if window.handle not in before and window.app.lower() == "notepad.exe"]
+
+    yield opened
+    for window in opened():
+        close_window(window.handle)
+    try:
+        wait_until(lambda: not opened(), "Notepad to close", timeout=15)
+    except AssertionError:
+        pass  # leaving a window behind is not worth failing a check that passed
+
+
+# ------------------------------------------------------------------------------ screen
+def test_the_process_is_per_monitor_dpi_aware(backend, worker):
+    assert backend.dpi_awareness in ("per_monitor_v2", "per_monitor")
+    assert worker.call(win32.ensure_dpi_awareness) == backend.dpi_awareness  # asking again changes nothing
+    assert backend.name == "windows"
+
+
+def test_monitors_match_the_screens_qt_reports(backend, worker, app):
+    monitors = worker.call(backend.monitors)
+    assert len(monitors) == len(QGuiApplication.screens())
+    assert [monitor.index for monitor in monitors] == list(range(len(monitors)))
+    assert [monitor.primary for monitor in monitors] == [True] + [False] * (len(monitors) - 1)
+    assert all(monitor.name and monitor.rect.area > 0 for monitor in monitors)
+    primary, screen = monitors[0], QGuiApplication.primaryScreen()
+    ratio = screen.devicePixelRatio()
+    assert (primary.rect.left, primary.rect.top) == (0, 0)
+    assert abs(primary.rect.width - screen.geometry().width() * ratio) <= 2
+    assert abs(primary.rect.height - screen.geometry().height() * ratio) <= 2
+    assert primary.scale == pytest.approx(ratio, abs=0.01)
+    whole = worker.call(backend.virtual_rect)
+    assert all(whole.intersection(monitor.rect) == monitor.rect for monitor in monitors)
+
+
+def test_capture_returns_the_pixels_of_the_requested_area(backend, worker, make_window):
+    colour = (255, 0, 128)
+    block = Colour(colour)
+    make_window(block)
+    area = screen_rect(block)
+    inner = Rect(area.left + 4, area.top + 4, area.width - 8, area.height - 8)
+
+    def is_block(image: Any) -> bool:
+        return all(abs(low - wanted) <= 2 and abs(high - wanted) <= 2 for (low, high), wanted in zip(image.getextrema(), colour))
+
+    def captured() -> Any:
+        image = worker.call(backend.capture, inner)
+        return image if is_block(image) else None
+
+    image = wait_until(captured, "the colour block to show in the capture")
+    assert (image.mode, image.size) == ("RGB", (inner.width, inner.height))
+
+    monitor = worker.call(backend.monitor_at, *area.center)
+    screen = worker.call(backend.capture, monitor.rect)
+    assert (screen.mode, screen.size) == ("RGB", (monitor.rect.width, monitor.rect.height))
+    inside = Rect(inner.left - monitor.rect.left, inner.top - monitor.rect.top, inner.width, inner.height)
+    assert is_block(screen.crop((inside.left, inside.top, inside.right, inside.bottom)))
+    above = screen.getpixel((inside.center[0], inside.top - 10))  # in the window's margin, 6 px above the block
+    assert max(abs(channel - wanted) for channel, wanted in zip(above, colour)) > 40, above
+
+    with pytest.raises(BackendError):
+        worker.call(backend.capture, Rect(0, 0, 0, 10))
+
+
+# ----------------------------------------------------------------------------- pointer
+def test_the_pointer_lands_exactly_where_it_is_sent(backend, worker):
+    area = worker.call(backend.primary_monitor).rect
+    before = worker.call(backend.cursor_pos)
+    points = [(area.left, area.top), (area.right - 1, area.bottom - 1), (area.left, area.bottom - 1), area.center]
+    points += [(area.left + x, area.top + y) for y in (1, area.height // 3, area.height - 2) for x in range(3, area.width, 97)]
+    points += [(area.left + x, area.top + area.height // 2) for x in range(area.width // 2, area.width // 2 + 48)]
+    try:
+        for point in points:
+            worker.call(backend.move, *point)
+            assert worker.call(backend.cursor_pos) == point
+            assert poll_from_another_thread(backend).cursor == point
+    finally:
+        worker.call(backend.move, *before)
+
+
+def test_moving_the_pointer_is_real_mouse_input(backend, worker, make_window):
+    recorder = Recorder()
+    make_window(recorder)
+    area = screen_rect(recorder)
+    start, end = (area.left + 12, area.top + 12), (area.right - 12, area.bottom - 12)
+    worker.call(backend.move, *start)
+    wait_until(lambda: any(near(event[2], start) for event in recorder.of("move")), "the first mouse-move event")
+    worker.call(backend.move, *end)
+    wait_until(lambda: any(near(event[2], end) for event in recorder.of("move")), "the second mouse-move event")
+
+
+def test_left_right_middle_and_double_clicks(backend, worker, make_window, app):
+    recorder = Recorder()
+    make_window(recorder)
+    point = screen_rect(recorder).center
+    apart = app.doubleClickInterval() / 1000 + 0.15  # longer than this and two clicks are not a double click
+
+    def clicks() -> list[tuple[str, str]]:
+        return [(kind, button) for kind, button, _position in recorder.of("press", "release", "double")]
+
+    for button in ("left", "right", "middle"):
+        recorder.events.clear()
+        click(backend, worker, point, button)
+        wait_until(lambda: clicks() == [("press", button), ("release", button)], f"a {button} click", got=clicks)
+        assert all(near(position, point) for _kind, _button, position in recorder.of("press", "release"))
+        pump(apart)
+
+    recorder.events.clear()
+    click(backend, worker, point, times=2)
+    wanted = [("press", "left"), ("release", "left"), ("double", "left"), ("release", "left")]
+    wait_until(lambda: clicks() == wanted, "a double click", got=clicks)
+
+    with pytest.raises(BackendError):
+        worker.call(backend.mouse_down, "side")
+
+
+def test_the_wheel_scrolls_content_in_the_documented_directions(backend, worker, make_window):
+    edit = QPlainTextEdit()
+    edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+    edit.setPlainText("\n".join(f"{row:03d} " + "wide " * 80 for row in range(200)))
+    make_window(edit)
+    vertical, horizontal = edit.verticalScrollBar(), edit.horizontalScrollBar()
+    assert vertical.maximum() > 0 and horizontal.maximum() > 0 and (vertical.value(), horizontal.value()) == (0, 0)
+    worker.call(backend.move, *screen_rect(edit.viewport()).center)
+
+    worker.call(backend.scroll, 0, 1)
+    wait_until(lambda: vertical.value() > 0, "the text to scroll down")
+    down = vertical.value()
+    worker.call(backend.scroll, 0, -1)
+    wait_until(lambda: vertical.value() < down, "the text to scroll back up")
+    assert horizontal.value() == 0
+
+    worker.call(backend.scroll, 1, 0)
+    wait_until(lambda: horizontal.value() > 0, "the text to scroll right")
+    right = horizontal.value()
+    worker.call(backend.scroll, -1, 0)
+    wait_until(lambda: horizontal.value() < right, "the text to scroll back left")
+
+
+# ---------------------------------------------------------------------------- keyboard
+@pytest.mark.parametrize(
+    "text, shown",
+    [
+        ("Hello, World! (1+1=2) #@~^`|\\", "Hello, World! (1+1=2) #@~^`|\\"),
+        ("日本語のテキスト、全角　スペース。ｶﾀｶﾅ①", "日本語のテキスト、全角　スペース。ｶﾀｶﾅ①"),
+        ("one\ntwo\r\nthree\tend\r", "one\ntwo\nthree\tend"),
+        ("".join(chr(0x3042 + index % 80) for index in range(330)), "".join(chr(0x3042 + index % 80) for index in range(330))),
+    ],
+    ids=["ascii", "japanese", "newlines-and-tabs", "longer-than-one-batch"],
+)
+def test_text_is_typed_exactly_as_given(backend, worker, make_window, text, shown):
+    edit = QPlainTextEdit()
+    make_window(edit)
+    give_focus(edit)
+    worker.call(backend.type_text, text)
+    wait_until(lambda: edit.toPlainText() == shown, "the typed text to arrive", timeout=10, got=edit.toPlainText)
+
+
+def test_characters_outside_the_basic_plane_are_typed_whole(backend, worker, make_window):
+    text = "😀👍 𠮷野家"
+    edit = QPlainTextEdit()
+    make_window(edit)
+    give_focus(edit)
+    worker.call(backend.type_text, text)
+    wait_until(lambda: edit.toPlainText() == text, "the emoji to arrive", timeout=10, got=edit.toPlainText)
+
+
+def test_shortcuts_select_and_copy(backend, worker, make_window, keep_clipboard):
+    text = "copy me 複写"
+    edit = QPlainTextEdit(text)
+    make_window(edit)
+    give_focus(edit)
+    worker.call(backend.set_clipboard_text, "")
+    tap(backend, worker, "ctrl", "a")
+    wait_until(lambda: edit.textCursor().selectedText() == text, "Ctrl+A to select everything", got=edit.toPlainText)
+    tap(backend, worker, "ctrl", "c")
+    wait_until(lambda: worker.call(backend.get_clipboard_text) == text, "Ctrl+C to copy the selection")
+    assert edit.toPlainText() == text  # nothing was typed into the field
+
+
+def test_printable_keys_follow_the_keyboard_layout(backend, worker, make_window):
+    field = QLineEdit()
+    make_window(field)
+    give_focus(field)
+    for key in ("a", "7", "?", "!", "/", "-", "~", "{", "space", "z"):
+        tap(backend, worker, key)
+    # Caps Lock may be on: only the case of the letters depends on it
+    wait_until(lambda: field.text().lower() == "a7?!/-~{ z", "the keys to arrive", got=field.text)
+    field.clear()
+    tap(backend, worker, "shift", "?")  # Shift is already held by the assistant: no second one
+    tap(backend, worker, "shift", "a")
+    wait_until(lambda: field.text().lower() == "?a", "the shifted keys to arrive", got=field.text)
+
+    for unknown in ("nosuchkey", "", "あ"):
+        with pytest.raises(BackendError):
+            worker.call(backend.key_down, unknown)
+    pump(0.1)
+    assert field.text().lower() == "?a"
+
+
+def test_every_named_key_resolves_to_its_virtual_key(backend, worker):
+    for name in sorted(NAMED_KEYS):
+        press = worker.call(backend._plan_press, name)
+        virtual_key, extended = win32.KEY_TABLE[name]
+        assert press.shift is None, name
+        assert (press.down.ki.wVk, press.up.ki.wVk) == (virtual_key, virtual_key), name
+        assert bool(press.down.ki.dwFlags & win32.KEYEVENTF_EXTENDEDKEY) == extended, name
+        assert press.up.ki.dwFlags == press.down.ki.dwFlags | win32.KEYEVENTF_KEYUP, name
+    scan_codes = {name: worker.call(backend._plan_press, name).down.ki.wScan for name in ("enter", "esc", "left", "f1", "printscreen")}
+    assert scan_codes == {"enter": 0x1C, "esc": 0x01, "left": 0x4B, "f1": 0x3B, "printscreen": 0x37}
+
+
+def test_harmless_named_keys_arrive_as_the_right_keys(backend, worker, make_window):
+    recorder = Recorder()
+    make_window(recorder)
+    give_focus(recorder)
+    for name, qt_key in HARMLESS_KEYS.items():
+        recorder.events.clear()
+        tap(backend, worker, name)
+        # the keypad flag would mean that an arrow or editing key went out without its extended bit
+        wait_until(lambda: recorder.of("key") == [("key", qt_key, False)], f"the {name} key", got=lambda: recorder.of("key"))
+
+
+# -------------------------------------------------------------------------- user input
+def test_poll_user_input_from_a_second_thread(backend, worker, make_window):
+    recorder = Recorder()
+    make_window(recorder)
+    give_focus(recorder)  # the Esc below goes to this window and nowhere else
+    point = screen_rect(recorder).center
+    worker.call(backend.move, *point)
+    assert poll_from_another_thread(backend) == UserInput(point, False)
+    worker.call(backend.key_down, "esc")
+    try:
+        wait_until(lambda: poll_from_another_thread(backend).escape_down, "the held Esc key to be seen")
+    finally:
+        worker.call(backend.key_up, "esc")
+    wait_until(lambda: not poll_from_another_thread(backend).escape_down, "the released Esc key to be seen")
+
+
+# --------------------------------------------------------------------------- clipboard
+def test_clipboard_round_trip_with_other_programs(backend, worker, app, keep_clipboard):
+    for text in ("plain", "日本語のテキスト 😀", "two\r\nlines", ""):
+        worker.call(backend.set_clipboard_text, text)
+        assert worker.call(backend.get_clipboard_text) == text
+    worker.call(backend.set_clipboard_text, "Qtが読む文")
+    wait_until(lambda: app.clipboard().text() == "Qtが読む文", "Qt to see the text the backend set")
+    app.clipboard().setText("Qtが書いた文")
+    wait_until(lambda: worker.call(backend.get_clipboard_text) == "Qtが書いた文", "the backend to see the text Qt set")
+
+    picture = QImage(4, 4, QImage.Format.Format_RGB32)
+    picture.fill(QColor(10, 20, 30))
+    app.clipboard().setImage(picture)
+    wait_until(lambda: worker.call(backend.get_clipboard_text) is None, "a clipboard without text to read as None")
+
+
+def test_clipboard_text_is_marked_as_not_for_history_or_cloud(backend, worker, keep_clipboard):
+    worker.call(backend.set_clipboard_text, "hayate check")
+    user32 = win32.user32()
+    for name in PRIVACY_FORMATS:
+        assert user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(name)), name
+    assert user32.IsClipboardFormatAvailable(win32.CF_UNICODETEXT)
+
+
+# ----------------------------------------------------------------------------- windows
+def test_windows_are_listed_described_and_brought_to_the_front(backend, worker, make_window):
+    tag = uuid.uuid4().hex[:8]
+    first = make_window(Recorder(), title=f"hayate-check 一番 {tag}")
+    second = make_window(Recorder(), title=f"hayate-check 二番 {tag}", position=(150, 130))
+    first_handle, second_handle = int(first.winId()), int(second.winId())
+    own_names = {PureWindowsPath(path).name.lower() for path in (sys.executable, getattr(sys, "_base_executable", sys.executable))}
+
+    def ours() -> list[WindowInfo]:
+        return [window for window in worker.call(backend.list_windows) if window.handle in (first_handle, second_handle)]
+
+    listed = ours()
+    assert [window.handle for window in listed] == [second_handle, first_handle]  # front-most first
+    assert [window.foreground for window in listed] == [True, False]
+    for info, window in zip(listed, (second, first)):
+        assert info.title == window.windowTitle()
+        assert info.pid == os.getpid() and info.app.lower() in own_names
+        assert not info.minimized and not info.maximized
+        client, ratio = screen_rect(window), window.screen().devicePixelRatio()
+        assert info.rect.intersection(client) == client  # the frame surrounds the client area ...
+        assert info.rect.width <= client.width + 40 * ratio and info.rect.height <= client.height + 80 * ratio  # ... closely
+
+    front = worker.call(backend.foreground_window)
+    assert (front.handle, front.title, front.foreground, front.pid) == (second_handle, second.windowTitle(), True, os.getpid())
+
+    assert worker.call(backend.focus_window, first_handle) is True
+    wait_until(first.isActiveWindow, "the first window to become active")
+    assert worker.call(backend.foreground_window).handle == first_handle
+    assert [window.handle for window in ours()] == [first_handle, second_handle]
+
+    second.showMinimized()
+    wait_until(lambda: [window.minimized for window in ours() if window.handle == second_handle] == [True], "the minimised window")
+    assert worker.call(backend.focus_window, second_handle) is True
+    wait_until(lambda: second.isActiveWindow() and not second.isMinimized(), "the minimised window to come back")
+    assert [(window.handle, window.minimized) for window in ours()] == [(second_handle, False), (first_handle, False)]
+
+    second.showMaximized()
+    wait_until(lambda: [window.maximized for window in ours() if window.handle == second_handle] == [True], "the maximised window")
+    second.showNormal()
+
+    assert worker.call(backend.focus_window, 0) is False
+    assert worker.call(backend.focus_window, 0x7FFFFFF0) is False  # no such window
+
+
+# ------------------------------------------------------------------------------- shell
+def test_open_target_starts_notepad(backend, worker, new_notepads):
+    worker.call(backend.open_target, "notepad")
+    opened = wait_until(new_notepads, "a Notepad window", timeout=30)
+    assert opened[0].title and opened[0].pid != os.getpid()
+
+
+def test_open_target_rejects_what_does_not_exist(backend, worker):
+    name = f"hayate-no-such-thing-{uuid.uuid4().hex[:8]}"
+    with pytest.raises(BackendError, match="Could not find anything named"):
+        worker.call(backend.open_target, name)
+    with pytest.raises(BackendError, match="Could not find anything named"):
+        worker.call(backend.open_target, f"C:\\{name}\\missing.txt")
+    with pytest.raises(BackendError):
+        worker.call(backend.open_target, "   ")
+
+
+def test_open_target_finds_a_start_menu_shortcut_by_its_japanese_name(backend, worker, new_notepads, tmp_path, monkeypatch):
+    programs = tmp_path / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "ハヤテ"
+    programs.mkdir(parents=True)
+    notepad = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "notepad.exe")
+    if not create_shortcut(programs / "ハヤテ試験用メモ帳.lnk", notepad):
+        pytest.skip("could not create a shortcut file on this machine")
+    monkeypatch.setenv("AppData", str(tmp_path))  # the per-user Start menu, for this check only
+    worker.call(backend.open_target, "ハヤテ試験用メモ帳")
+    wait_until(new_notepads, "Notepad, opened through the shortcut", timeout=30)
+
+
+def test_start_menu_applications_are_listed_and_open_through_the_apps_folder(backend, worker, new_notepads):
+    entries = worker.call(backend._start_app_entries)
+    assert entries, "PowerShell's Get-StartApps returned nothing usable"
+    assert all(name and target.startswith("shell:AppsFolder\\") for name, target in entries)
+    notepad = [target for _name, target in entries if target.lower().endswith(("\\notepad.exe", "microsoft.windowsnotepad_8wekyb3d8bbwe!app"))]
+    if not notepad:
+        pytest.skip("Notepad is not among the Start-menu applications here")
+    assert worker.call(backend._shell_execute, notepad[0]) == 0
+    wait_until(new_notepads, "Notepad, opened through the apps folder", timeout=30)
+
+
+# ----------------------------------------------------------------------- accessibility
+def test_ui_automation_names_the_button_under_a_point(backend, worker, make_window):
+    button = QPushButton("保存する")
+    make_window(button)
+    area = screen_rect(button)
+    element = worker.call(backend.element_at, *area.center)
+    if element is None:
+        pytest.skip("UI Automation gave no answer on this machine")
+    assert (element.role, element.name) == ("Button", "保存する")
+    assert element.enabled and not element.is_password and element.value is None
+    assert element.rect is not None and element.rect.contains(*area.center)
+
+
+def test_ui_automation_reads_a_field_but_never_a_password(backend, worker, make_window):
+    field, secret = QLineEdit("見える値"), QLineEdit("hunter2")
+    field.setAccessibleName("宛先")
+    secret.setAccessibleName("暗証")
+    secret.setEchoMode(QLineEdit.EchoMode.Password)
+    make_window(field, secret)
+    shown = worker.call(backend.element_at, *screen_rect(field).center)
+    hidden = worker.call(backend.element_at, *screen_rect(secret).center)
+    if shown is None or hidden is None:
+        pytest.skip("UI Automation gave no answer on this machine")
+    assert (shown.role, shown.name, shown.value, shown.is_password) == ("Edit", "宛先", "見える値", False)
+    assert (hidden.role, hidden.is_password, hidden.value) == ("Edit", True, None)
+
+    give_focus(field)
+    focused = worker.call(backend.focused_element)
+    if focused is None:
+        pytest.skip("UI Automation did not report the focused control")
+    assert (focused.role, focused.name) == ("Edit", "宛先")
+
+
+# -------------------------------------------------------------------------- privileges
+def test_the_backend_knows_its_privileges_and_its_desktop(backend, worker):
+    is_admin = bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
+    assert backend._elevated is is_admin
+    assert worker.call(backend._process_elevated, os.getpid()) is is_admin
+    assert worker.call(backend._process_name, os.getpid()).lower().endswith(".exe")
+    assert worker.call(backend._on_default_desktop) is True  # not the lock screen, not a UAC prompt
+
+
+# --------------------------------------------------------------------------- lifecycle
+def test_close_releases_held_keys_and_can_be_repeated(app, make_window):
+    own_worker = Worker()
+    try:
+        backend = own_worker.call(WindowsBackend)
+        make_window(Recorder())  # the Shift below goes to a window of ours
+        assert own_worker.call(backend.capture, Rect(0, 0, 16, 16)).size == (16, 16)
+        own_worker.call(backend.key_down, "shift")
+
+        def shift_down() -> bool:
+            return bool(win32.user32().GetAsyncKeyState(win32.VK_SHIFT) & 0x8000)
+
+        try:
+            wait_until(shift_down, "the held Shift key")
+        finally:
+            own_worker.call(backend.close)
+        wait_until(lambda: not shift_down(), "Shift to be released by close()")
+        own_worker.call(backend.close)
+        assert own_worker.call(backend.element_at, 10, 10) is None
+    finally:
+        own_worker.close()

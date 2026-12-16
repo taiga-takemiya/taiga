@@ -1,0 +1,611 @@
+"""The app shell: builds every part of Hayate on the GUI thread and wires them together.
+
+``HayateApp`` owns the panel, the pointer effects, the tray icon, the hot keys, the
+settings window and the agent controller, and is the only place where they meet. Each
+part is created through ``Parts``, so tests build the whole app with fakes and never
+start Claude.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from PySide6.QtCore import QLockFile, QObject, QRect, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from . import APP_NAME, __version__
+from .config import SettingsStore, app_dir
+from .desktop.base import DesktopBackend
+from .events import Notice, PhaseChanged, SessionReady
+from .logsetup import close_logging, log_path, setup_logging
+from .ui import native
+from .ui import shell_strings as T
+from .ui.bridge import EventBridge, ExclusionProbe, GuiCalls, OwnWindows, QtUiBridge
+from .ui.hotkeys import HotkeyError, HotkeyManager, parse_hotkey
+from .ui.tray import Tray
+
+log = logging.getLogger("hayate.app")
+
+APP_ID = "Hayate.Assistant"  # groups the app's windows and notifications on the task bar
+LOCK_NAME = "hayate.lock"
+FOCUS_POLL_MS = 300
+SUMMON, TALK = "summon", "talk"  # hot key names
+_HOTKEY_NAMES = {"hotkey_summon": SUMMON, "hotkey_talk": TALK}
+#: Settings that only the UI reads; a change to any other field is passed on to the agent.
+UI_ONLY_FIELDS = frozenset({
+    "show_pointer_effects", "show_screen_border", "hotkey_summon", "hotkey_talk", "voice_enabled",
+    "voice_auto_send", "voice_device", "compact_while_working", "panel_anchor", "panel_pos", "first_run_done",
+})
+
+
+# ======================================================================== parts
+def _make_panel(store: SettingsStore, actions: Any, voice: Any) -> Any:
+    from .ui.panel import Panel
+
+    return Panel(store, actions, voice=voice)
+
+
+def _make_effects(store: SettingsStore) -> Any:
+    from .ui.effects import PointerEffects
+
+    return PointerEffects(store)
+
+
+def _make_border(store: SettingsStore) -> Any:
+    from .ui.effects import ScreenBorder
+
+    return ScreenBorder(store)
+
+
+def _make_voice(store: SettingsStore, parent: QObject) -> Any:
+    from .voice.controller import create_voice  # ImportError here means: no voice input
+
+    return create_voice(store, parent)
+
+
+def _make_controller(store: SettingsStore, emit: Callable[[Any], None], **wiring: Any) -> Any:
+    from .agent.session import AgentController
+
+    return AgentController(store, emit, **wiring)
+
+
+def _make_backend() -> DesktopBackend:
+    from .desktop.factory import create_backend
+
+    return create_backend()
+
+
+def _make_tray(parent: QObject, panel_visible: Callable[[], bool]) -> Tray:
+    return Tray(parent, panel_visible=panel_visible)
+
+
+def _open_path(path: Path) -> bool:
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+
+@dataclass
+class Parts:
+    """How each piece is built. The defaults are the real ones; tests replace them."""
+
+    panel: Callable[[SettingsStore, Any, Any], Any] = _make_panel  # (store, actions, voice)
+    effects: Callable[[SettingsStore], Any] = _make_effects
+    border: Callable[[SettingsStore], Any] = _make_border
+    voice: Callable[[SettingsStore, QObject], Any] = _make_voice  # may return None or raise ImportError
+    controller: Callable[..., Any] = _make_controller  # (store, emit, backend_factory=, bridge=, own_rects=)
+    backend: Callable[[], DesktopBackend] = _make_backend  # called on the desktop worker thread
+    hotkeys: Callable[[QObject], HotkeyManager] = HotkeyManager
+    tray: Callable[[QObject, Callable[[], bool]], Tray] = _make_tray
+    foreground: Callable[[], int | None] = native.foreground_handle
+    open_path: Callable[[Path], bool] = _open_path
+
+
+def default_parts() -> Parts:
+    return Parts()
+
+
+# ====================================================================== actions
+class _Actions:
+    """The panel's ``PanelActions``.
+
+    The panel needs the controller and the controller's bridge needs the panel, so the
+    panel gets this object first and it forwards to the controller once that exists.
+    """
+
+    def __init__(self) -> None:
+        self.controller: Any = None
+
+    def _forward(self, name: str, *args: Any) -> None:
+        controller = self.controller
+        if controller is None:
+            log.warning("%s ignored: the agent does not exist yet", name)
+            return
+        getattr(controller, name)(*args)
+
+    def submit(self, text: str) -> None:
+        self._forward("submit", text)
+
+    def stop(self) -> None:
+        self._forward("stop")
+
+    def answer_confirm(self, request_id: int, approved: bool) -> None:
+        self._forward("answer_confirm", request_id, approved)
+
+    def answer_question(self, request_id: int, text: str | None) -> None:
+        self._forward("answer_question", request_id, text)
+
+    def new_conversation(self) -> None:
+        self._forward("new_conversation")
+
+    def open_login(self) -> None:
+        self._forward("open_login")
+
+    def recheck_login(self) -> None:
+        self._forward("recheck_login")
+
+
+def _hotkey_label(combo: str) -> str:
+    try:
+        return parse_hotkey(combo).label
+    except HotkeyError:
+        return combo
+
+
+def _same_hotkey(first: str, second: str) -> bool:
+    try:
+        return parse_hotkey(first).text == parse_hotkey(second).text
+    except HotkeyError:
+        return False
+
+
+# ========================================================================== app
+class HayateApp(QObject):
+    """Everything of one running Hayate. Create it, call ``start()``; ``shutdown()`` undoes both."""
+
+    _selftest_done = Signal(str)
+
+    def __init__(
+        self,
+        app: QApplication,
+        store: SettingsStore,
+        *,
+        parts: Parts | None = None,
+        hidden: bool = False,
+    ):
+        super().__init__()
+        self._app = app
+        self.store = store
+        self._parts = parts or default_parts()
+        self._hidden = hidden
+        self._started = False
+        self._closed = False
+        self._backend: DesktopBackend | None = None  # set on the desktop worker thread
+        self._last_phase: PhaseChanged | None = None
+        self._last_session: SessionReady | None = None
+        self._selftest_thread: threading.Thread | None = None
+        self.settings_dialog: Any = None  # created when first opened
+
+        settings = store.get()
+        self.bridge = EventBridge(self)
+        self.calls = GuiCalls(self)
+        self.own = OwnWindows(self)
+        self.own.install(app)  # before any window shows: each one must be excluded from capture
+        self.voice: Any = self._create_voice() if settings.voice_enabled else None
+        self._actions = _Actions()
+        self.panel = self._parts.panel(store, self._actions, self.voice)
+        self.effects = self._parts.effects(store)
+        self.border = self._parts.border(store)
+        self.tray = self._parts.tray(self, self._panel_visible)
+        self.hotkeys = self._parts.hotkeys(self)
+        self.ui_bridge = QtUiBridge(self.calls, self.panel, self.effects, self.own)
+        self.controller = self._parts.controller(
+            store, self.bridge,
+            backend_factory=self._create_backend, bridge=self.ui_bridge, own_rects=self.own.own_rects,
+        )
+        self._actions.controller = self.controller
+
+        self.bridge.event.connect(self._on_event)
+        self.own.exclusion_failed.connect(self._on_exclusion_failed)
+        self.hotkeys.pressed.connect(self._on_hotkey_pressed)
+        self.hotkeys.released.connect(self._on_hotkey_released)
+        self.tray.toggle_requested.connect(self.toggle_panel)
+        self.tray.new_conversation_requested.connect(self.new_conversation)
+        self.tray.settings_requested.connect(self.open_settings)
+        self.tray.selftest_requested.connect(self.open_selftest)
+        self.tray.open_log_requested.connect(self.open_log)
+        self.tray.quit_requested.connect(self.quit)
+        self.panel.settings_requested.connect(self.open_settings)
+        self.panel.quit_requested.connect(self.quit)
+        self._selftest_done.connect(self._on_selftest_done)
+        self._app.aboutToQuit.connect(self.shutdown)
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setInterval(FOCUS_POLL_MS)
+        self._focus_timer.timeout.connect(self._sample_foreground)
+
+    # ============================================================ life cycle
+    def start(self) -> None:
+        """Register the hot keys, start the agent and show the panel."""
+        if self._started or self._closed:
+            return
+        self._started = True
+        self._register_hotkeys(announce=True)
+        self.controller.start()
+        self._focus_timer.start()
+        settings = self.store.get()
+        reachable = self.tray.available or self.hotkeys.registered(SUMMON) is not None
+        if self._hidden and reachable and settings.first_run_done:
+            pass  # started with Windows: stay out of the way until called
+        elif self._hidden or settings.first_run_done:
+            self.panel.show()  # without activating: the user's own work keeps the keyboard
+        else:
+            self.panel.summon()
+        if self.voice is not None:
+            self.voice.prepare()
+        log.info("Hayate %s started (hidden=%s, tray=%s)", __version__, self._hidden, self.tray.available)
+
+    def quit(self) -> None:
+        """Shut everything down and leave the event loop."""
+        self.shutdown()
+        self._app.quit()
+
+    def shutdown(self) -> None:
+        """Stop the agent and release everything. Safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        log.info("shutting down")
+        try:
+            self._app.aboutToQuit.disconnect(self.shutdown)
+        except (RuntimeError, TypeError):
+            pass
+        self._focus_timer.stop()
+        self._guarded("hot keys", self.hotkeys.unregister_all)
+        # Everything visible goes first: stopping the agent can take a few seconds.
+        if self.settings_dialog is not None:
+            self._guarded("settings window", self.settings_dialog.hide)
+        self._guarded("effects", self.effects.hide_now)
+        self._guarded("border", self.border.hide_now)
+        self._guarded("panel", self.panel.hide)
+        self._guarded("tray", self.tray.close)
+        voice, self.voice = self.voice, None
+        if voice is not None:
+            self._guarded("voice", voice.shutdown)
+        # The agent's threads may be waiting for the GUI thread, which is about to wait
+        # for them: let those calls return first, and drop events nobody will show.
+        self.calls.close()
+        self.bridge.close()
+        self._guarded("agent", self.controller.shutdown)
+        self.own.uninstall()
+
+    @staticmethod
+    def _guarded(what: str, step: Callable[[], Any]) -> None:
+        try:
+            step()
+        except Exception:
+            log.exception("shutdown: %s failed", what)
+
+    # ================================================================ events
+    def _on_event(self, event: object) -> None:
+        """Every agent event, on the GUI thread."""
+        if self._closed:
+            return
+        if isinstance(event, PhaseChanged):
+            self._last_phase = event
+        elif isinstance(event, SessionReady):
+            self._last_session = event
+        for target in (self.panel, self.effects, self.border, self.tray, self.settings_dialog):
+            if target is None:
+                continue
+            try:
+                target.handle_event(event)
+            except Exception:  # one broken view must not starve the others
+                log.exception("%s could not handle %s", type(target).__name__, type(event).__name__)
+
+    def _notify(self, level: str, message: str) -> None:
+        """Show a message from the shell where the agent's notices appear (the panel)."""
+        self._on_event(Notice(level, message))  # type: ignore[arg-type]
+
+    # ============================================================== hot keys
+    def _on_hotkey_pressed(self, name: str) -> None:
+        if name == SUMMON:
+            self.panel.toggle()
+        elif name == TALK:
+            self.panel.start_talk()
+
+    def _on_hotkey_released(self, name: str) -> None:
+        if name == TALK:
+            self.panel.end_talk()
+
+    def _register_hotkeys(self, *, announce: bool) -> None:
+        settings = self.store.get()
+        failed: list[str] = []
+        if not self.hotkeys.register(SUMMON, settings.hotkey_summon):
+            failed.append(settings.hotkey_summon)
+        if self.voice is None:
+            self.hotkeys.unregister(TALK)  # nothing to talk to: leave the keys to other programs
+        elif not self.hotkeys.register(TALK, settings.hotkey_talk):
+            failed.append(settings.hotkey_talk)
+        if failed and announce and self.hotkeys.supported:
+            self._notify("warn", T.HOTKEY_FAILED.format(keys="、".join(_hotkey_label(combo) for combo in failed)))
+
+    # ============================================================ tray, panel
+    def _panel_visible(self) -> bool:
+        return bool(self.panel.isVisible())
+
+    def toggle_panel(self) -> None:
+        """Tray click. (Not ``panel.toggle()``: clicking the tray has already deactivated the panel.)"""
+        if not self.panel.isVisible():
+            self.panel.summon()
+        elif self.panel.busy:
+            # Stop must stay in sight while the agent works: ask like a window close does,
+            # and the panel shrinks to its slim bar instead of going away.
+            self.panel.close()
+        else:
+            self.panel.hide()
+
+    def new_conversation(self) -> None:
+        """Tray: start over. The panel's own handler also empties its feed, so prefer it."""
+        for name in ("new_conversation", "_new_conversation"):
+            clear = getattr(self.panel, name, None)
+            if callable(clear):
+                clear()  # tells the agent through its actions
+                return
+        self.controller.new_conversation()
+
+    def open_settings(self) -> None:
+        self._show_settings(None)
+
+    def open_selftest(self) -> None:
+        dialog = self._show_settings(_about_tab())
+        if dialog is not None:
+            dialog.start_selftest()
+
+    def _show_settings(self, tab: int | None) -> Any:
+        if self._closed:
+            return None
+        if self.panel.busy:  # no window of ours may open on top of the work
+            self._notify("info", T.SETTINGS_WHILE_BUSY)
+            return None
+        if self.settings_dialog is None:
+            from .ui.settings_dialog import SettingsDialog
+
+            dialog = SettingsDialog(self.store, self)
+            for event in (self._last_phase, self._last_session):
+                if event is not None:
+                    dialog.handle_event(event)
+            self.settings_dialog = dialog
+        self.settings_dialog.open_at(self._panel_rect(), tab=tab)
+        return self.settings_dialog
+
+    def _panel_rect(self) -> QRect | None:
+        return self.panel.frameGeometry() if self.panel.isVisible() else None
+
+    def _sample_foreground(self) -> None:
+        handle = self._parts.foreground()
+        if handle:
+            self.controller.set_focus_hint(handle)
+
+    # ========================================== settings window (SettingsHost)
+    def apply_settings(self, **changes: Any) -> None:
+        """Store the changes and pass them on to whoever uses them."""
+        if not changes:
+            return
+        before = self.store.get()
+        after = self.store.update(**changes)
+        changed = {name for name in changes if getattr(before, name) != getattr(after, name)}
+        if not changed:
+            return
+        log.info("settings changed: %s", ", ".join(sorted(changed)))  # names only, never values
+        if changed - UI_ONLY_FIELDS:
+            self.controller.apply_settings()
+        if "voice_enabled" in changed:
+            self._sync_voice()
+        self.panel.refresh_settings()
+
+    def set_hotkey(self, field: str, combo: str) -> bool:
+        """Switch a hot key to ``combo`` and store it; False (nothing changed) when it cannot be used."""
+        name = _HOTKEY_NAMES.get(field)
+        if name is None:
+            return False
+        settings = self.store.get()
+        if any(_same_hotkey(combo, getattr(settings, other)) for other in _HOTKEY_NAMES if other != field):
+            return False  # the two keys must differ, also while one of them is not registered
+        if not self.hotkeys.register(name, combo):
+            return False
+        if name == TALK and self.voice is None:
+            self.hotkeys.unregister(TALK)  # proven usable; it is taken again once voice input is on
+        self.store.update(**{field: combo})
+        self.panel.refresh_settings()
+        return True
+
+    def hotkeys_supported(self) -> bool:
+        return self.hotkeys.supported
+
+    def open_login(self) -> None:
+        self.controller.open_login()
+
+    def recheck_login(self) -> None:
+        self.controller.recheck_login()
+
+    def current_voice(self) -> Any:
+        return self.voice
+
+    def run_selftest(self) -> None:
+        """Run the self-test in the background; the report goes to the settings window."""
+        if self._selftest_thread is not None and self._selftest_thread.is_alive():
+            return
+        active = {field: self.hotkeys.registered(name) is not None for field, name in _HOTKEY_NAMES.items()}
+        if self.voice is None:
+            del active["hotkey_talk"]  # not held by us: let the self-test try it for real
+        if not self.hotkeys.supported:
+            active = {}
+        self._selftest_thread = threading.Thread(
+            target=self._selftest_work, args=(active,), name="hayate-selftest", daemon=True,
+        )
+        self._selftest_thread.start()
+
+    def open_log(self) -> None:
+        path = log_path()
+        try:
+            opened = path.exists() and self._parts.open_path(path)
+        except Exception:
+            log.exception("could not open the log")
+            opened = False
+        if not opened:
+            self._notify("warn", T.LOG_OPEN_FAILED.format(path=path))
+
+    def _selftest_work(self, hotkeys_active: dict[str, bool]) -> None:
+        from . import selftest
+
+        try:
+            checks = selftest.run_selftest(gui=self.calls, hotkeys_active=hotkeys_active, store=self.store)
+            report = selftest.format_report(checks)
+        except Exception as e:
+            log.exception("the self-test could not run")
+            report = T.SELFTEST_CRASHED.format(error=type(e).__name__)
+        try:
+            self._selftest_done.emit(report)
+        except RuntimeError:  # the app went away meanwhile
+            pass
+
+    def _on_selftest_done(self, report: str) -> None:
+        if self.settings_dialog is not None and not self._closed:
+            self.settings_dialog.show_selftest_report(report)
+
+    # ================================================================= voice
+    def _create_voice(self) -> Any:
+        try:
+            return self._parts.voice(self.store, self)
+        except ImportError:
+            log.info("voice input is not available (optional packages are not installed)")
+        except Exception:
+            log.exception("voice input could not be created")
+        return None
+
+    def _sync_voice(self) -> None:
+        """Create or shut down the voice input after ``voice_enabled`` changed."""
+        if self.store.get().voice_enabled:
+            if self.voice is None:
+                self.voice = self._create_voice()
+                if self.voice is not None:
+                    self.panel.set_voice(self.voice)
+                    self.voice.prepare()
+        elif self.voice is not None:
+            voice, self.voice = self.voice, None
+            self.panel.set_voice(None)
+            self._guarded("voice", voice.shutdown)
+            delete_later = getattr(voice, "deleteLater", None)
+            if callable(delete_later):
+                delete_later()
+        self._register_hotkeys(announce=False)
+
+    # ============================================================== backend
+    def _create_backend(self) -> DesktopBackend:
+        """The controller's backend factory. Runs on the desktop worker thread.
+
+        Decides, once, whether the app's windows are really missing from screenshots.
+        If that cannot be proven, the agent side paints them out of every screenshot
+        and the click ripple is hidden before each capture.
+        """
+        backend = self._parts.backend()
+        excluded = bool(backend.supports_capture_exclusion) and native.is_windows() and self.own.excluded_ok
+        if excluded:
+            excluded = ExclusionProbe(self.calls, near=self._panel_rect).run(backend.capture)
+            if not excluded:
+                log.warning("capture exclusion is not reliable here: own windows will be painted out of screenshots")
+        if not excluded and backend.supports_capture_exclusion:
+            backend.supports_capture_exclusion = False
+        self._backend = backend
+        self.ui_bridge.capture_excluded = excluded and self.own.excluded_ok
+        log.info("desktop backend %s ready (capture exclusion %s)", type(backend).__name__, "on" if excluded else "off")
+        return backend
+
+    def _on_exclusion_failed(self) -> None:
+        """Windows refused to exclude one of our windows: stop relying on exclusion."""
+        self.ui_bridge.capture_excluded = False
+        backend = self._backend
+        if backend is not None:
+            backend.supports_capture_exclusion = False
+        log.warning("capture exclusion switched off for this run")
+
+
+def _about_tab() -> int:
+    from .ui.settings_dialog import TAB_ABOUT
+
+    return TAB_ABOUT
+
+
+# ========================================================================= main
+def instance_lock(path: Path | None = None) -> QLockFile | None:
+    """Take the single-instance lock; None when another Hayate holds it."""
+    lock = QLockFile(str(path or (app_dir() / LOCK_NAME)))
+    lock.setStaleLockTime(0)  # only a lock whose process is gone counts as stale
+    return lock if lock.tryLock(0) else None
+
+
+def _message_box(text: str, detail: str = "") -> None:
+    """A small message for the moments when there is no panel to show it in."""
+    box = QMessageBox(QMessageBox.Icon.Information, T.APP_TITLE, text)
+    if detail:
+        box.setInformativeText(detail)
+    box.exec()
+
+
+def _prepare_application() -> QApplication:
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        # Qt makes the process per-monitor DPI aware here; no DPI call of our own.
+        app = QApplication([APP_NAME])
+    app.setQuitOnLastWindowClosed(False)  # the panel hides; the app lives on in the tray
+    app.setApplicationName(APP_NAME)  # no display name: Qt would append it to every window title
+    try:
+        from .ui.icons import app_icon
+        from .ui.theme import apply_theme
+
+        app.setWindowIcon(app_icon())
+        apply_theme(app)
+    except Exception:
+        log.exception("the theme could not be applied")
+    return app
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the app until the user quits. ``argv``: the flags without the program name."""
+    parser = argparse.ArgumentParser(prog=APP_NAME.lower(), add_help=False)
+    parser.add_argument("--hidden", action="store_true")
+    args, _unknown = parser.parse_known_args(argv or [])
+
+    path = setup_logging()
+    lock: QLockFile | None = None
+    shell: HayateApp | None = None
+    try:
+        native.set_app_id(APP_ID)
+        app = _prepare_application()
+        lock = instance_lock()
+        if lock is None:
+            log.info("another instance is running; leaving")
+            _message_box(T.ALREADY_RUNNING, T.ALREADY_RUNNING_HINT)
+            return 0
+        shell = HayateApp(app, SettingsStore(), parts=default_parts(), hidden=args.hidden)
+        shell.start()
+        return int(app.exec())
+    except Exception:
+        log.exception("Hayate stopped because of an error")
+        if QApplication.instance() is not None:
+            _message_box(T.START_FAILED, T.START_FAILED_HINT.format(path=path))
+        return 1
+    finally:
+        try:
+            if shell is not None:
+                shell.shutdown()
+                shell.deleteLater()
+            if lock is not None:
+                lock.unlock()
+        except Exception:
+            log.exception("clean-up failed")
+        close_logging()

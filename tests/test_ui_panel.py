@@ -1,0 +1,2354 @@
+"""The floating panel: events in, actions out, views, focus rules, sizes, position and voice."""
+
+from __future__ import annotations
+
+import pytest
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import QInputMethodEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QLabel
+
+from hayate.config import SettingsStore
+from hayate.events import (
+    AssistantDelta, AssistantText, ConfirmRequested, Notice, Phase, PhaseChanged, PointerFeedback, QuestionAsked,
+    RequestClosed, SessionReady, StepFinished, StepStarted, TaskFinished, TaskStarted, UsageChanged,
+)
+from hayate.ui import coords, feed, strings as S, theme
+from hayate.ui.coords import ScreenBox
+from hayate.ui.feed import FeedModel
+from hayate.ui.panel import Panel
+from hayate.ui.widgets import ConfirmCard, ErrorCard, QuestionCard, SignInCard, TextBlock, WelcomeCard
+
+FULL_HD = ScreenBox(0, 0, 1920, 1080, 1.0, (0, 0, 1920, 1040), True)
+LAPTOP = ScreenBox(0, 0, 1366, 768, 1.0, (0, 0, 1366, 728), True)
+NO_FOCUS = Qt.WindowType.WindowDoesNotAcceptFocus
+LEFT = Qt.MouseButton.LeftButton
+
+
+# ================================================================================ helpers
+class FakeActions:
+    """Records what the panel asks of the agent."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def submit(self, text: str) -> None:
+        self.calls.append(("submit", text))
+
+    def stop(self) -> None:
+        self.calls.append(("stop",))
+
+    def answer_confirm(self, request_id: int, approved: bool) -> None:
+        self.calls.append(("answer_confirm", request_id, approved))
+
+    def answer_question(self, request_id: int, text: str | None) -> None:
+        self.calls.append(("answer_question", request_id, text))
+
+    def new_conversation(self) -> None:
+        self.calls.append(("new_conversation",))
+
+    def open_login(self) -> None:
+        self.calls.append(("open_login",))
+
+    def recheck_login(self) -> None:
+        self.calls.append(("recheck_login",))
+
+
+class FakeVoice(QObject):
+    """Same signals and methods as ``hayate.voice.controller.VoiceInput``; no audio."""
+
+    state_changed = Signal(str)
+    level = Signal(float)
+    partial = Signal(str)
+    final = Signal(str)
+    error = Signal(str)
+    progress = Signal(float)
+
+    def __init__(self, state: str = "ready") -> None:
+        super().__init__()
+        self._state = state
+        self.calls: list[tuple] = []
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def set(self, state: str) -> None:
+        self._state = state
+        self.state_changed.emit(state)
+
+    def prepare(self) -> None:
+        self.calls.append(("prepare",))
+
+    def download_model(self) -> None:
+        self.calls.append(("download_model",))
+        self.set("downloading")
+
+    def cancel_download(self) -> None:
+        self.calls.append(("cancel_download",))
+        self.set("needs_model")
+
+    def start(self, *, auto_stop: bool = False) -> None:
+        self.calls.append(("start", auto_stop))
+        self.set("listening")
+
+    def stop(self) -> None:
+        self.calls.append(("stop",))
+        self.set("transcribing")
+
+    def cancel(self) -> None:
+        self.calls.append(("cancel",))
+        self.set("ready")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def themed(qapp):
+    """The panel is tested with its theme; afterwards the shared application looks as before."""
+    sheet = qapp.styleSheet()
+    qapp.setStyleSheet("")  # with a style sheet the style is wrapped and has no name
+    style_name = qapp.style().name()
+    look = (qapp.palette(), qapp.font())
+    state = (bool(qapp.property(theme._CONNECTED)), theme._forced, theme._current)
+    theme.apply_theme(qapp, dark=True)
+    yield
+    if not state[0]:
+        try:
+            qapp.styleHints().colorSchemeChanged.disconnect(theme._on_scheme_changed)
+        except (RuntimeError, TypeError):
+            pass
+        qapp.setProperty(theme._CONNECTED, False)
+    theme._forced, theme._current = state[1], state[2]
+    qapp.setStyleSheet("")
+    if style_name:
+        qapp.setStyle(style_name)
+    qapp.setPalette(look[0])
+    qapp.setFont(look[1])
+    qapp.setStyleSheet(sheet)
+
+
+@pytest.fixture
+def screens(monkeypatch):
+    """Pretend the desktop consists of these screens (one full-HD screen with a task bar by default)."""
+    current = [FULL_HD]
+
+    def use(*boxes: ScreenBox) -> None:
+        current[:] = boxes
+
+    monkeypatch.setattr(coords, "screen_boxes", lambda: list(current))
+    return use
+
+
+@pytest.fixture
+def make(qtbot, tmp_path, screens, monkeypatch):
+    """Factory: ``panel, actions, store = make(...)``; the panel is shown unless ``show=False``."""
+    monkeypatch.setattr(Panel, "_begin_system_move", lambda self: False)  # drags are simulated by hand
+    count = [0]
+
+    def build(*, voice: FakeVoice | None = None, show: bool = True, store: SettingsStore | None = None, **settings):
+        if store is None:
+            count[0] += 1
+            store = SettingsStore(tmp_path / f"settings{count[0]}.json")
+            store.update(**{"first_run_done": True, **settings})
+        actions = FakeActions()
+        panel = Panel(store, actions, voice=voice)
+        qtbot.addWidget(panel)
+        if show:
+            panel.show()
+        return panel, actions, store
+
+    return build
+
+
+def settle() -> None:
+    for _ in range(4):
+        QApplication.processEvents()
+
+
+def idle(panel: Panel) -> None:
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    panel.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.0", "Claude Max"))
+
+
+def start(panel: Panel, task: int = 1, text: str = "メモ帳を開いて") -> None:
+    """A request starts the way the agent reports it."""
+    panel.handle_event(TaskStarted(task, text))
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+
+
+def finish(panel: Panel, task: int = 1, outcome: str = "done", summary: str = "終わりました。", steps: int = 1) -> None:
+    panel.handle_event(TaskFinished(task, outcome, summary, 3.2, steps))
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+
+
+def rows(panel: Panel) -> list[feed.Row]:
+    return panel._feed_model.rows
+
+
+def kinds(panel: Panel) -> list[str]:
+    return [row.kind for row in rows(panel)]
+
+
+def no_activate(panel: Panel) -> bool:
+    return bool(panel.windowHandle().flags() & NO_FOCUS)
+
+
+def corner(panel: Panel, anchor: str) -> tuple[int, int]:
+    g = panel.geometry()
+    return coords.anchor_point(g.x(), g.y(), g.width(), g.height(), anchor)
+
+
+def inside(panel: Panel, area: tuple[int, int, int, int]) -> bool:
+    g = panel.geometry()
+    ax, ay, aw, ah = area
+    return g.x() >= ax and g.y() >= ay and g.x() + g.width() <= ax + aw and g.y() + g.height() <= ay + ah
+
+
+def mouse(widget, kind: QEvent.Type, global_pos: QPoint, button, buttons) -> None:
+    local = widget.mapFromGlobal(global_pos)
+    QApplication.sendEvent(widget, QMouseEvent(kind, QPointF(local), QPointF(global_pos), button, buttons, Qt.KeyboardModifier.NoModifier))
+
+
+def drag(widget, delta: QPoint, start_at: QPoint = QPoint(120, 20)) -> None:
+    """Press on ``widget``, move by ``delta`` in a few steps, release."""
+    origin = widget.mapToGlobal(start_at)
+    mouse(widget, QEvent.Type.MouseButtonPress, origin, LEFT, LEFT)
+    for step in range(1, 6):
+        mouse(widget, QEvent.Type.MouseMove, origin + delta * step / 5, Qt.MouseButton.NoButton, LEFT)
+    mouse(widget, QEvent.Type.MouseButtonRelease, origin + delta, LEFT, Qt.MouseButton.NoButton)
+
+
+def active_timers(panel: Panel) -> list[QTimer]:
+    return [timer for timer in panel.findChildren(QTimer) if timer.isActive()]
+
+
+# ========================================================================== events -> feed
+def test_a_full_request_is_shown_once(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel, 1, "メモ帳を開いて、買い物リストを書いて")
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "(120, 80)"))
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「ファイル」メニュー"))  # same id: a better detail
+    panel.handle_event(StepFinished(1, 1, True))
+    panel.handle_event(StepStarted(1, 2, "type", "入力", "「牛乳、卵」"))
+    panel.handle_event(StepFinished(1, 2, True))
+    for chunk in ("買い物リストを", "書いて", "おきました"):
+        panel.handle_event(AssistantDelta(1, chunk))
+    final = "買い物リストを書いておきました。"
+    panel.handle_event(AssistantText(1, final))  # replaces what was streamed
+    finish(panel, 1, "done", final, steps=2)
+
+    assert kinds(panel) == ["request", "step", "step", "text", "meta"]
+    request, first, second, text, meta = rows(panel)
+    assert request.text == "メモ帳を開いて、買い物リストを書いて"
+    assert (first.title, first.detail, first.state) == ("クリック", "「ファイル」メニュー", "ok")
+    assert (second.icon, second.detail, second.state) == ("type", "「牛乳、卵」", "ok")
+    assert text.text == final
+    assert sum(row.text.strip() == final for row in rows(panel)) == 1  # the summary equals the last text: shown once
+    assert meta.text == "完了・3.2秒・2手順"
+    assert len(panel._feed.widgets) == len(rows(panel))
+    assert panel._feed.isVisibleTo(panel)
+    assert not panel.busy
+
+
+def test_streamed_text_appears_while_it_arrives(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(AssistantDelta(1, "まず、"))
+    panel.handle_event(AssistantDelta(1, "メモ帳を開きます。"))
+    assert kinds(panel) == ["request", "text"]
+    assert rows(panel)[1].text == "まず、メモ帳を開きます。"
+    assert panel._feed.widgets[1].text() == "まず、メモ帳を開きます。"
+    # A step ends the block; text after it is a new row.
+    panel.handle_event(StepStarted(1, 1, "open", "開く", "メモ帳"))
+    panel.handle_event(AssistantDelta(1, "開きました。"))
+    assert kinds(panel) == ["request", "text", "step", "text"]
+
+
+def test_done_summary_that_differs_from_the_last_text_is_added(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(AssistantText(1, "途中の説明です。"))
+    panel.handle_event(StepStarted(1, 1, "key", "キー操作", "Ctrl+S"))
+    panel.handle_event(StepFinished(1, 1, True))
+    finish(panel, 1, "done", "保存しました。")
+    assert [row.text for row in rows(panel) if row.kind == "text"] == ["途中の説明です。", "保存しました。"]
+
+
+@pytest.mark.parametrize(
+    "outcome, summary, shown",
+    [
+        ("stopped", "停止しました。", "停止しました。"),
+        ("takeover", "マウス操作を検知したので停止しました", "マウス操作を検知したので停止しました"),
+        ("limit", "プランの利用上限に達しました。18:30 にリセットされます。", "プランの利用上限に達しました。18:30 にリセットされます。"),
+        ("error", "エラーで中断しました: connection reset", "エラーで中断しました: connection reset"),
+        ("stopped", "", "停止しました"),  # never an empty line: the label stands in
+        ("takeover", "  ", "中断しました"),
+        ("limit", "", "上限に達しました"),
+        ("error", "", "エラー"),
+    ],
+)
+def test_other_outcomes_show_the_summary(make, outcome, summary, shown):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「送信」"))
+    panel.handle_event(TaskFinished(1, outcome, summary, 65.0, 0))
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    assert kinds(panel) == ["request", "step", "outcome", "meta"]
+    line = rows(panel)[2]
+    assert (line.text, line.outcome) == (shown, outcome)
+    assert rows(panel)[1].state == "ended"  # the step no longer spins
+    assert rows(panel)[3].text == "1分05秒"  # no "完了", and no step count when it is 0
+    assert panel._feed.widgets[2].label.text() == shown
+    assert all(row.text.strip() or row.kind == "step" for row in rows(panel))
+
+
+def test_outcome_line_does_not_repeat_the_reply(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(AssistantText(1, "ここまで進めました。"))
+    panel.handle_event(TaskFinished(1, "limit", "ここまで進めました。\n\n手順の上限（40）に達しました。", 9.0, 40))
+    assert [(row.kind, row.text) for row in rows(panel)[1:3]] == [
+        ("text", "ここまで進めました。"), ("outcome", "手順の上限（40）に達しました。"),
+    ]
+
+
+def test_unknown_tasks_and_unknown_events_are_ignored(make):
+    panel, actions, _store = make()
+    idle(panel)
+    for event in (
+        StepStarted(99, 1, "click", "クリック"), StepFinished(99, 1, True), AssistantDelta(99, "x"),
+        AssistantText(99, "x"), TaskFinished(99, "done", "x", 1.0, 1), RequestClosed(5),
+        PointerFeedback(1, 2, "click"), object(), "text", None, 42,
+    ):
+        panel.handle_event(event)
+    assert rows(panel) == [] and panel._feed.widgets == []
+    assert panel._feed.isHidden()  # an empty feed takes no space
+    assert not panel.busy and actions.calls == []
+
+    # A finished step for a step that never started is ignored too.
+    start(panel)
+    panel.handle_event(StepFinished(1, 7, True))
+    assert kinds(panel) == ["request"]
+
+
+def test_new_conversation_clears_the_feed_and_later_events_are_ignored(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    panel._header.new.click()
+    assert actions.calls == [("new_conversation",)]
+    assert rows(panel) == [] and panel._feed.isHidden()
+    panel.handle_event(StepFinished(1, 1, True))
+    panel.handle_event(AssistantText(1, "まだ来る"))
+    panel.handle_event(TaskFinished(1, "stopped", "停止しました。", 1.0, 1))
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    assert rows(panel) == []
+    assert not panel.busy
+    assert panel._bar_text() == S.PHASE_TEXT[Phase.IDLE]  # no outcome of a request that is not shown
+
+
+def test_older_requests_stay_above_dimmed(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel, 1, "一つ目")
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    finish(panel, 1, "done", "一つ目が終わりました。")
+    start(panel, 2, "二つ目")
+    panel.handle_event(AssistantText(2, "二つ目です。"))
+    old = [row for row in rows(panel) if row.task_id == 1]
+    new = [row for row in rows(panel) if row.task_id == 2]
+    assert old and all(row.old for row in old)
+    assert new and not any(row.old for row in new)
+    assert panel._feed.widgets[kinds(panel).index("text")].tone == "muted"
+    assert panel._feed.widgets[-1].tone == "text"
+
+
+def test_a_replaced_request_is_stopped_and_the_new_one_shown(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel, 1, "古い依頼")
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    panel.handle_event(PhaseChanged(Phase.STOPPING))
+    panel.handle_event(TaskFinished(1, "stopped", "停止しました。", 1.0, 1))
+    assert panel._view == "bar"  # no flash of the full view between the two requests
+    panel.handle_event(TaskStarted(2, "新しい依頼"))
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+    assert panel.busy and panel._view == "bar"
+    assert [row.kind for row in rows(panel) if row.task_id == 1] == ["request", "step", "outcome", "meta"]
+    assert rows(panel)[-1].text == "新しい依頼"
+
+
+def test_failed_step_shows_its_note(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "key", "キー操作", "Ctrl+S"))
+    widget = panel._feed.widgets[1]
+    before = widget.height()
+    panel.handle_event(StepFinished(1, 1, False, "保存ダイアログが表示されませんでした"))
+    row = rows(panel)[1]
+    assert (row.state, row.note) == ("failed", "保存ダイアログが表示されませんでした")
+    assert widget.height() > before  # the note has its own line
+    assert "保存ダイアログが表示されませんでした" in widget.toolTip()
+
+
+def test_request_text_is_two_lines_at_most_with_the_full_text_as_tool_tip(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    text = "明日の予定をカレンダーに追加して。" * 8
+    start(panel, 1, text)
+    settle()
+    widget = panel._feed.widgets[0]
+    assert widget.toolTip() == text
+    assert widget.label.truncated
+    assert widget.label.height() == 2 * widget.label.line_height()
+
+
+def test_feed_keeps_at_most_300_rows(qapp):
+    model = FeedModel()
+    view = feed.FeedView(model)
+    model.start_task(1, "たくさん")
+    for index in range(400):
+        model.step_started(1, index, "click", "クリック", str(index))
+        model.step_finished(1, index, True)
+    assert len(model.rows) == feed.MAX_ROWS == 300
+    assert len(view.widgets) == 300
+    assert model.rows[-1].detail == "399" and model.rows[0].detail == "100"
+    view.deleteLater()
+
+
+def test_feed_follows_the_newest_row_unless_scrolled_up(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    for index in range(30):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", f"項目 {index}"))
+        panel.handle_event(StepFinished(1, index, True))
+    settle()
+    bar = panel._feed.verticalScrollBar()
+    assert bar.maximum() > 0
+    assert bar.value() == bar.maximum()
+
+    bar.setValue(0)  # the user scrolls up to read
+    panel.handle_event(StepStarted(1, 100, "click", "クリック", "あとから"))
+    settle()
+    assert bar.value() == 0
+
+    bar.setValue(bar.maximum())  # back at the end: following again
+    panel.handle_event(StepStarted(1, 101, "click", "クリック", "さらに"))
+    settle()
+    assert bar.value() == bar.maximum()
+
+
+# ============================================================================ the editor
+def test_enter_sends_the_trimmed_text_and_clears_the_field(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    panel._edit.setPlainText("  メモ帳を開いて \n")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    assert actions.calls == [("submit", "メモ帳を開いて")]
+    assert panel._edit.toPlainText() == ""
+
+
+def test_shift_enter_inserts_a_newline(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    qtbot.keyClicks(panel._edit, "one")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    qtbot.keyClicks(panel._edit, "two")
+    assert panel._edit.toPlainText() == "one\ntwo"
+    assert actions.calls == []
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Enter)  # the keypad key sends as well
+    assert actions.calls == [("submit", "one\ntwo")]
+
+
+def test_empty_input_is_not_sent(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    assert not panel._send.isEnabled()
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    panel._edit.setPlainText("   \n  ")
+    assert not panel._send.isEnabled()
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    panel._send.click()
+    assert actions.calls == []
+    panel._edit.setPlainText("x")
+    assert panel._send.isEnabled()
+
+
+def test_enter_does_not_send_while_the_input_method_is_composing(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    edit = panel._edit
+    QApplication.sendEvent(edit, QInputMethodEvent("にほんご", []))  # pre-edit text, not yet confirmed
+    assert edit.composing
+    qtbot.keyClick(edit, Qt.Key.Key_Return)  # this Enter confirms the conversion; it must not send
+    assert actions.calls == []
+
+    commit = QInputMethodEvent()
+    commit.setCommitString("日本語")
+    QApplication.sendEvent(edit, commit)
+    assert not edit.composing
+    assert edit.toPlainText() == "日本語"
+    qtbot.keyClick(edit, Qt.Key.Key_Return)
+    assert actions.calls == [("submit", "日本語")]
+
+
+def test_up_arrow_in_the_empty_field_recalls_the_last_request(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Up)
+    assert panel._edit.toPlainText() == ""  # nothing sent yet
+    panel._edit.setPlainText("天気を調べて")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Up)
+    assert panel._edit.toPlainText() == "天気を調べて"
+    panel._edit.setPlainText("別の文")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Up)  # not empty: the arrow key only moves the cursor
+    assert panel._edit.toPlainText() == "別の文"
+    assert actions.calls == [("submit", "天気を調べて")]
+
+
+def test_send_button_becomes_stop_while_a_request_runs(make):
+    panel, actions, _store = make(compact_while_working=False)
+    idle(panel)
+    assert panel._send.icon_name == "send" and panel._send.toolTip() == "送信"
+    panel._edit.setPlainText("メモ帳を開いて")
+    panel._send.click()
+    assert actions.calls == [("submit", "メモ帳を開いて")]
+
+    start(panel)
+    assert panel._send.icon_name == "stop" and panel._send.fill == "danger"
+    assert panel._send.isEnabled() and panel._send.toolTip() == "停止"  # always enabled, also with an empty field
+    panel._send.click()
+    assert actions.calls[-1] == ("stop",)
+
+    finish(panel)
+    assert panel._send.icon_name == "send" and not panel._send.isEnabled()
+
+
+def test_bar_has_a_stop_button_while_a_request_runs(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    assert panel._view == "bar"
+    assert panel._bar.stop.isVisible() and panel._bar.stop.text() == "停止"
+    panel._bar.stop.click()
+    assert actions.calls == [("stop",)]
+    assert panel._view == "bar"  # stopping is not expanding
+    finish(panel, 1, "stopped", "停止しました。")
+    panel._choose_view("bar")
+    assert not panel._bar.stop.isVisible()
+
+
+@pytest.mark.parametrize(
+    "phase, placeholder",
+    [
+        (Phase.STARTING, S.PLACEHOLDER_STARTING),
+        (Phase.NEEDS_LOGIN, "サインインすると使えます"),
+        (Phase.ERROR, S.PLACEHOLDER_ERROR),
+    ],
+)
+def test_editor_is_disabled_with_an_explanation_when_unavailable(make, qtbot, phase, placeholder):
+    panel, actions, _store = make()
+    panel.handle_event(PhaseChanged(phase, "x"))
+    assert not panel._edit.isEnabled()
+    assert panel._edit.placeholderText() == placeholder
+    assert not panel._send.isEnabled()
+    panel._edit.setPlainText("無視される")
+    panel._send_editor()
+    assert actions.calls == []
+    idle(panel)
+    assert panel._edit.isEnabled()
+    assert panel._edit.placeholderText() == "やってほしいことを入力（Enterで送信）"
+
+
+def test_editor_grows_to_four_lines_then_scrolls(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    settle()
+    one = panel._edit.height()
+    heights = []
+    for lines in range(1, 8):
+        panel._edit.setPlainText("\n".join("行" for _ in range(lines)))
+        heights.append(panel._edit.height())
+    assert heights[0] == one
+    assert heights[0] < heights[1] < heights[2] < heights[3]
+    assert heights[3] == heights[4] == heights[6]  # four lines at most
+    assert panel._edit.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+    panel._edit.setPlainText("")
+    assert panel._edit.height() == one
+    assert panel._edit.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+
+def test_long_text_wraps_in_the_editor_and_the_panel_grows_with_it(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    settle()
+    before = panel.height()
+    bottom_right = corner(panel, "br")
+    panel._edit.setPlainText("デスクトップにある請求書フォルダーを開いて、今月分のPDFを日付順に並べ替えて")
+    settle()
+    assert panel.height() > before
+    assert corner(panel, "br") == bottom_right  # it grows upwards from the anchored corner
+
+
+# ================================================================================== cards
+def confirm(panel: Panel, request_id: int = 7, source: str = "model", detail: str = "宛先: tanaka@example.com") -> None:
+    panel.handle_event(ConfirmRequested(request_id, "メールを送信", detail, source))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_confirmation_card_answers_and_waits_for_the_request_to_close(make, approved):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel)
+    card = panel._card
+    assert isinstance(card, ConfirmCard)
+    assert card.isVisibleTo(panel)
+    assert card.title.text() == "メールを送信" and card.detail.text() == "宛先: tanaka@example.com"
+    assert (card.approve.text(), card.deny.text()) == ("実行する", "やめる")
+    assert card.approve.property("kind") == "primary"
+
+    (card.approve if approved else card.deny).click()
+    assert actions.calls == [("answer_confirm", 7, approved)]
+    assert not card.approve.isEnabled() and not card.deny.isEnabled()
+    card.approve.click()
+    card.deny.click()
+    assert len(actions.calls) == 1  # a second click does nothing
+    assert panel._card is card  # it stays until the agent closes the request
+
+    panel.handle_event(RequestClosed(7))
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert panel._card is None
+
+
+def test_no_key_approves_a_confirmation(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel)
+    card = panel._card
+    for button in (card.approve, card.deny):
+        assert button.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert not button.autoDefault() and not button.isDefault()
+        assert button.shortcut().isEmpty()
+    for target in (panel, card, panel._edit):
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space, Qt.Key.Key_Y):
+            qtbot.keyClick(target, key)
+    assert not [call for call in actions.calls if call[0] == "answer_confirm"]
+    assert panel._card is card
+
+
+@pytest.mark.parametrize("source, tag", [("model", "確認"), ("policy", "安全確認"), ("every_step", "毎回確認")])
+def test_confirmation_card_names_its_source(make, source, tag):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel, source=source)
+    assert [label.text() for label in panel._card.findChildren(QLabel)] == [tag]
+
+
+def test_confirmation_without_detail_and_with_a_very_long_one(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel, detail="")
+    assert panel._card.detail.isHidden()
+    short = panel._card.height()
+
+    long_detail = "\n".join(f"{index} 行目の説明です。" for index in range(40))
+    confirm(panel, request_id=8, detail=long_detail)
+    settle()
+    card = panel._card
+    assert card.request_id == 8
+    assert short < card.height() <= theme.CARD_MAX_HEIGHT  # the detail scrolls instead of the card growing
+    shown = card.detail.height() / card.detail.block.line_height()
+    assert shown == int(shown) and 2 <= shown <= 6  # whole lines only
+    assert card.detail.verticalScrollBar().maximum() > 0
+    assert card.approve.isVisibleTo(panel) and card.geometry().contains(card.approve.geometry())
+
+
+def question(panel: Panel, request_id: int = 9, options: tuple[str, ...] = ("ドキュメント", "デスクトップ")) -> None:
+    panel.handle_event(QuestionAsked(request_id, "保存先はどこにしますか？", options))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+
+
+def test_question_card_option_answers_with_its_text(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel)
+    card = panel._card
+    assert isinstance(card, QuestionCard)
+    assert card.question.text() == "保存先はどこにしますか？"
+    assert [button.text() for button in card.option_buttons] == ["ドキュメント", "デスクトップ"]
+    card.option_buttons[1].click()
+    assert actions.calls == [("answer_question", 9, "デスクトップ")]
+    assert not any(button.isEnabled() for button in card.option_buttons)
+    assert not card.field.isEnabled() and not card.dismiss.isEnabled()
+    panel.handle_event(RequestClosed(9))
+    assert panel._card is None
+
+
+def test_question_card_free_text(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel, options=())
+    card = panel._card
+    assert card.option_buttons == []
+    assert not card.send.isEnabled()
+    card.send.click()
+    qtbot.keyClick(card.field, Qt.Key.Key_Return)
+    assert actions.calls == []  # nothing typed: nothing sent
+
+    qtbot.keyClicks(card.field, " D:/reports ")
+    assert card.send.isEnabled()
+    qtbot.keyClick(card.field, Qt.Key.Key_Return)
+    assert actions.calls == [("answer_question", 9, "D:/reports")]
+
+    question(panel, request_id=10, options=())
+    card = panel._card
+    card.field.setText("ボタンで送る")
+    card.send.click()
+    assert actions.calls[-1] == ("answer_question", 10, "ボタンで送る")
+
+
+def test_question_card_field_respects_the_input_method(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel, options=())
+    field = panel._card.field
+    QApplication.sendEvent(field, QInputMethodEvent("かいぎしつ", []))
+    qtbot.keyClick(field, Qt.Key.Key_Return)
+    assert actions.calls == []
+    commit = QInputMethodEvent()
+    commit.setCommitString("会議室")
+    QApplication.sendEvent(field, commit)
+    qtbot.keyClick(field, Qt.Key.Key_Return)
+    assert actions.calls == [("answer_question", 9, "会議室")]
+
+
+def test_question_card_dismiss_answers_none(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel)
+    assert panel._card.dismiss.text() == "やめる"
+    panel._card.dismiss.click()
+    assert actions.calls == [("answer_question", 9, None)]
+
+
+def test_request_field_answers_an_open_question(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel)
+    assert panel._edit.isEnabled()
+    panel._edit.setPlainText(" 前回と同じ場所 ")
+    assert panel._send.icon_name == "send"  # with an answer typed, the button sends it
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    assert actions.calls == [("answer_question", 9, "前回と同じ場所")]
+    assert panel._edit.toPlainText() == ""
+    assert not panel._card.field.isEnabled()
+    # A second text is a new request, not a second answer.
+    panel._edit.setPlainText("やっぱり別のことをして")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    assert actions.calls[-1] == ("submit", "やっぱり別のことをして")
+
+
+def test_a_newer_request_replaces_the_card_and_other_ids_do_not_close_it(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel, request_id=1)
+    first = panel._card
+    question(panel, request_id=2)
+    second = panel._card
+    assert second is not first and isinstance(second, QuestionCard)
+    panel.handle_event(RequestClosed(1))  # the old request closing must not remove the new card
+    assert panel._card is second
+    panel.handle_event(RequestClosed(2))
+    assert panel._card is None
+
+
+def test_card_leaves_when_the_request_ends(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel)
+    finish(panel, 1, "stopped", "停止しました。")
+    assert panel._card is None
+
+    start(panel, 2)
+    question(panel)
+    panel.handle_event(TaskStarted(3, "次の依頼"))  # replaced before it was answered
+    assert panel._card is None
+
+
+def test_sign_in_card(make):
+    panel, actions, _store = make()
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, "Claude にサインインしていません。"))
+    card = panel._card
+    assert isinstance(card, SignInCard) and card.isVisibleTo(panel)
+    assert card.detail.text() == "Claude にサインインしていません。" and not card.detail.isHidden()
+    assert (card.login.text(), card.recheck.text()) == ("サインインする", "もう一度確認")
+    card.login.click()
+    card.recheck.click()
+    assert actions.calls == [("open_login",), ("recheck_login",)]
+
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, ""))  # the same card, the detail goes away
+    assert panel._card is card and card.detail.isHidden()
+    idle(panel)
+    assert panel._card is None
+
+
+def test_sign_in_card_texts():
+    assert S.SIGNIN_TITLE == "Claude にサインインしてください"
+    assert "ブラウザー" in S.SIGNIN_BODY and "プラン" in S.SIGNIN_BODY
+
+
+def test_error_card(make):
+    panel, actions, _store = make()
+    panel.handle_event(PhaseChanged(Phase.ERROR, "Claude Code が見つかりません。"))
+    card = panel._card
+    assert isinstance(card, ErrorCard)
+    assert card.detail.text() == "Claude Code が見つかりません。"
+    assert card.retry.text() == "再試行"
+    card.retry.click()
+    assert actions.calls == [("recheck_login",)]
+    panel.handle_event(PhaseChanged(Phase.ERROR, "別のエラーです。"))
+    assert panel._card is card and card.detail.text() == "別のエラーです。"
+    panel.handle_event(PhaseChanged(Phase.ERROR, ""))
+    assert card.detail.text() == S.ERROR_FALLBACK  # never an empty card
+    panel.handle_event(PhaseChanged(Phase.STARTING))
+    assert panel._card is None
+
+
+def test_welcome_card_until_the_user_starts(make):
+    panel, _actions, store = make(first_run_done=False)
+    assert panel._card is None  # not while starting
+    idle(panel)
+    card = panel._card
+    assert isinstance(card, WelcomeCard) and card.isVisibleTo(panel)
+    assert S.WELCOME_TITLE == "ハヤテへようこそ" and len(S.WELCOME_LINES) == 4
+    assert card.start.text() == "はじめる"
+    card.start.click()
+    assert store.get().first_run_done is True
+    assert panel._card is None
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    assert panel._card is None
+
+
+def test_welcome_card_only_on_first_run_and_only_when_idle(make):
+    panel, _actions, _store = make(first_run_done=True)
+    idle(panel)
+    assert panel._card is None
+
+    panel, _actions, _store = make(first_run_done=False)
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, ""))
+    assert isinstance(panel._card, SignInCard)
+    idle(panel)
+    assert isinstance(panel._card, WelcomeCard)
+
+
+def test_sending_the_first_request_also_ends_the_welcome(make, qtbot):
+    panel, actions, store = make(first_run_done=False)
+    idle(panel)
+    panel._edit.setPlainText("メモ帳を開いて")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    assert actions.calls == [("submit", "メモ帳を開いて")]
+    assert store.get().first_run_done is True
+    start(panel)
+    finish(panel)
+    assert panel._card is None
+
+
+# ================================================================================ notices
+def test_notice_banner_levels_replacement_and_close(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    banner = panel._notice
+    assert banner.isHidden()
+    plain = panel.height()
+
+    panel.handle_event(Notice("warn", "プランの利用上限が近づいています。"))
+    assert banner.isVisibleTo(panel)
+    assert (banner.level, banner.message()) == ("warn", "プランの利用上限が近づいています。")
+    assert not banner._timer.isActive()  # warnings stay until closed or replaced
+    assert panel.height() > plain
+
+    panel.handle_event(Notice("error", "接続できませんでした。"))  # the newest replaces the previous one
+    assert (banner.level, banner.message()) == ("error", "接続できませんでした。")
+    assert not banner._timer.isActive()
+
+    banner.close_button.click()
+    assert banner.isHidden()
+    assert panel.height() == plain
+
+
+def test_info_notice_disappears_by_itself(make, qtbot):
+    panel, _actions, _store = make()
+    idle(panel)
+    banner = panel._notice
+    assert banner.INFO_TIMEOUT_MS == 8000
+    banner._timer.setInterval(30)
+    plain = panel.height()
+    panel.handle_event(Notice("info", "ブラウザーでサインインを完了してください。"))
+    assert banner.isVisibleTo(panel) and banner.level == "info" and banner._timer.isActive()
+    qtbot.waitUntil(banner.isHidden, timeout=2000)
+    settle()
+    assert panel.height() == plain
+
+    # A warning that replaces an info notice cancels the timer.
+    panel.handle_event(Notice("info", "一時的なお知らせ"))
+    panel.handle_event(Notice("warn", "残るお知らせ"))
+    assert not banner._timer.isActive()
+    qtbot.wait(80)
+    assert banner.isVisibleTo(panel) and banner.message() == "残るお知らせ"
+
+
+def test_notice_with_an_unknown_level_and_a_very_long_text(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    panel.handle_event(Notice("strange", "長い文です。" * 60))
+    settle()
+    banner = panel._notice
+    assert banner.level == "info"
+    lines = banner.text.height() / banner.text.block.line_height()
+    assert lines == 4  # four lines, the rest scrolls
+    assert panel.width() == 380
+
+
+# ============================================================================ status texts
+@pytest.mark.parametrize(
+    "phase, text, tone, pulse",
+    [
+        (Phase.STARTING, "起動中…", "muted", "slow"),
+        (Phase.NEEDS_LOGIN, "サインインが必要です", "warn", ""),
+        (Phase.IDLE, "準備OK", "ok", ""),
+        (Phase.THINKING, "考え中…", "accent", "slow"),
+        (Phase.ACTING, "操作中…", "accent", "fast"),
+        (Phase.CONFIRMING, "確認待ち", "warn", ""),
+        (Phase.STOPPING, "停止中…", "muted", ""),
+        (Phase.ERROR, "エラー", "danger", ""),
+    ],
+)
+def test_phase_text_and_dot(make, phase, text, tone, pulse):
+    panel, _actions, _store = make()
+    panel.handle_event(PhaseChanged(phase))
+    assert panel._header.status.text() == text
+    assert (panel._header.dot.tone, panel._header.dot.pulse) == (tone, pulse)
+    assert (panel._bar.dot.tone, panel._bar.dot.pulse) == (tone, pulse)
+    assert panel._bar.text.text() == text
+    assert panel.busy == (phase in (Phase.THINKING, Phase.ACTING, Phase.CONFIRMING, Phase.STOPPING))
+
+
+def test_new_panel_starts_in_the_starting_phase(make):
+    panel, _actions, _store = make()
+    assert panel._header.status.text() == "起動中…"
+    assert not panel._edit.isEnabled()
+    assert not panel.busy
+
+
+@pytest.mark.parametrize(
+    "model, plan, text",
+    [
+        ("claude-sonnet-5-5", "Claude Max", "プラン内で動作中（Claude Max）・Sonnet"),
+        ("claude-opus-5", "Claude Pro", "プラン内で動作中（Claude Pro）・Opus"),
+        ("claude-haiku-5", "", "プラン内で動作中・Haiku"),  # no bracket without a plan name
+        ("sonnet", "Max", "プラン内で動作中（Max）・Sonnet"),
+    ],
+)
+def test_status_line_names_plan_and_model(make, model, plan, text):
+    panel, _actions, _store = make()
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    assert panel._status_line.isHidden()  # nothing to say before the session is ready
+    panel.handle_event(SessionReady(model, True, "2.1.0", plan))
+    line = panel._status_line
+    assert line.isVisibleTo(panel)
+    assert line.plan.text() == text and line.plan.tone == "muted"
+    assert line.plan.toolTip() == ""
+
+
+def test_status_line_warns_when_the_sign_in_is_not_a_plan(make):
+    panel, _actions, _store = make()
+    panel.handle_event(PhaseChanged(Phase.IDLE))
+    panel.handle_event(SessionReady("claude-sonnet-5-5", False, "2.1.0", ""))
+    line = panel._status_line
+    assert line.plan.text() == "プラン以外の認証で動作中"
+    assert line.plan.tone == "warn"
+    assert not line._plan_icon.isHidden()  # the painted warning sign stands for "⚠"
+    tip = line.plan.toolTip()
+    assert "API" in tip and "料金" in tip and "設定" in tip and "プラン内のみ" in tip
+    # Signing in to the plan afterwards clears the warning.
+    panel.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.0", "Claude Max"))
+    assert line.plan.tone == "muted" and line._plan_icon.isHidden() and line.plan.toolTip() == ""
+
+
+@pytest.mark.parametrize(
+    "event, text, tone",
+    [
+        (UsageChanged("allowed", "five_hour", 0.62), "5時間枠 62%", "muted"),
+        (UsageChanged("allowed_warning", "seven_day", 0.91), "週間枠 91%", "warn"),
+        (UsageChanged("rejected", "seven_day_opus", 1.0), "週間枠（Opus） 100%", "danger"),
+        (UsageChanged("allowed", "seven_day_sonnet", 0.055), "週間枠（Sonnet） 6%", "muted"),
+        (UsageChanged("allowed", "overage", 0.3), "追加利用 30%", "muted"),
+        (UsageChanged("allowed", "five_hour", None), "", "muted"),  # no number known: none is invented
+    ],
+)
+def test_status_line_usage(make, event, text, tone):
+    panel, _actions, _store = make()
+    idle(panel)
+    panel.handle_event(event)
+    usage = panel._status_line.usage
+    assert usage.text() == text
+    assert usage.property("tone") == tone
+    assert panel._status_line._usage_icon.isHidden()
+    assert not any(ch.isdigit() for ch in usage.text()) or event.utilization is not None
+
+
+def test_status_line_overage_is_red(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    panel.handle_event(UsageChanged("allowed", "overage", None, None, True))
+    line = panel._status_line
+    assert line.usage.text() == "追加利用（課金）中"
+    assert line.usage.property("tone") == "danger"
+    assert not line._usage_icon.isHidden()
+    panel.handle_event(UsageChanged("allowed", "five_hour", 0.2))
+    assert line.usage.text() == "5時間枠 20%" and line._usage_icon.isHidden()
+
+
+def test_bar_text_priority(make):
+    voice = FakeVoice()
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    assert panel._bar_text() == "準備OK"
+    start(panel)
+    assert panel._bar_text() == "考え中…"  # nothing else yet: the phase
+    panel.handle_event(AssistantDelta(1, "まず、メモ帳を"))
+    panel.handle_event(AssistantDelta(1, "開きます。\nそのあと入力します。"))
+    assert panel._bar_text() == "まず、メモ帳を開きます。"  # first line of the reply so far
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「送信」"))
+    assert panel._bar_text() == "クリック 「送信」"  # the current step wins over the reply
+    assert panel._bar.text.text() == "クリック 「送信」"
+    panel.handle_event(StepFinished(1, 1, True))
+    assert panel._bar_text() == "操作中…"
+
+    voice.set("listening")
+    assert panel._bar_text() == "聞いています…"  # voice wins over everything
+    voice.partial.emit("やっぱり")
+    assert panel._bar_text() == "やっぱり"
+    voice.set("transcribing")
+    assert panel._bar_text() == "文字にしています…"
+    voice.set("ready")
+
+    confirm(panel)
+    assert panel._bar_text() == "確認待ち"
+    panel.handle_event(RequestClosed(7))
+    panel.handle_event(PhaseChanged(Phase.STOPPING))
+    assert panel._bar_text() == "停止中…"
+    finish(panel, 1, "done", "保存しました。\n二行目")
+    assert panel._bar_text() == "保存しました。"  # after the request: how it ended
+    start(panel, 2)
+    assert panel._bar_text() == "考え中…"
+    finish(panel, 2, "takeover", "")
+    assert panel._bar_text() == "中断しました"
+    panel.handle_event(PhaseChanged(Phase.ERROR, "x"))
+    assert panel._bar_text() == "エラー"
+
+
+# ================================================================================== views
+def test_compact_mode_switches_between_bar_and_full(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    assert panel._view == "full"
+    assert (panel.width(), panel._full.isVisible(), panel._bar.isVisible()) == (380, True, False)
+
+    start(panel)  # a request starts: slim bar
+    assert panel._view == "bar"
+    assert (panel.width(), panel.height()) == (340, 40)
+    assert panel._bar.isVisible() and not panel._full.isVisible()
+
+    confirm(panel)  # a card needs the user: full view
+    assert panel._view == "full" and panel._card.isVisibleTo(panel)
+
+    panel._card.approve.click()
+    panel.handle_event(RequestClosed(7))  # answered, the request goes on: bar again
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert panel._view == "bar"
+
+    question(panel)
+    assert panel._view == "full"
+    panel.handle_event(RequestClosed(9))
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+    assert panel._view == "bar"
+
+    finish(panel)  # the result is shown in the full view
+    assert panel._view == "full"
+    assert kinds(panel)[-1] == "meta"
+
+
+def test_result_is_shown_even_without_a_phase_change(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    panel.handle_event(TaskStarted(1, "x"))  # no "thinking" phase reported (not what the agent does, but harmless)
+    assert panel._view == "bar" and panel.busy
+    panel.handle_event(TaskFinished(1, "done", "終わりました。", 1.0, 0))
+    assert panel._view == "full" and not panel.busy
+
+
+def test_request_that_ends_without_task_finished(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    confirm(panel)
+    panel.handle_event(PhaseChanged(Phase.ERROR, "接続が切れました。"))
+    assert not panel.busy and panel._view == "full"
+    assert isinstance(panel._card, ErrorCard)
+    assert rows(panel)[1].state == "ended"
+    assert not no_activate(panel)
+
+
+def test_manual_view_choice_is_respected_until_the_request_ends(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel._bar.expand.click()  # the user wants to watch
+    assert panel._view == "full"
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    confirm(panel)
+    panel.handle_event(RequestClosed(7))
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert panel._view == "full"  # not sent back to the bar
+    finish(panel)
+    assert panel._view == "full"
+
+    start(panel, 2)  # the choice ended with that request
+    assert panel._view == "bar"
+    panel._bar.expand.click()
+    panel._header.collapse.click()  # collapsed by hand
+    assert panel._view == "bar"
+    question(panel)  # a card still comes to the front: it needs the user
+    assert panel._view == "full"
+    panel.handle_event(RequestClosed(9))
+    assert panel._view == "bar"
+    finish(panel, 2)
+    assert panel._view == "full"
+
+
+def test_clicking_the_bar_expands_it(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    bar = panel._bar
+    press = bar.mapToGlobal(QPoint(150, 20))
+    mouse(bar, QEvent.Type.MouseButtonPress, press, LEFT, LEFT)
+    mouse(bar, QEvent.Type.MouseButtonRelease, press, LEFT, Qt.MouseButton.NoButton)
+    assert panel._view == "full"
+    assert actions.calls == []
+
+
+def test_compact_mode_off_keeps_the_view_the_user_chose(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    assert panel._view == "full"
+    confirm(panel)
+    panel.handle_event(RequestClosed(7))
+    finish(panel)
+    assert panel._view == "full"
+
+    panel._header.collapse.click()
+    assert panel._view == "bar"
+    start(panel, 2)
+    panel.handle_event(StepStarted(2, 1, "click", "クリック"))
+    finish(panel, 2)
+    assert panel._view == "bar"  # still what the user chose
+    assert panel._bar.text.text() == "終わりました。"
+
+
+def test_hidden_panel_shows_as_a_bar_when_a_request_starts(make, monkeypatch):
+    panel, _actions, _store = make(show=False, compact_while_working=False)
+    idle(panel)
+    activated = []
+    monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
+    assert not panel.isVisible()
+    start(panel)  # e.g. started with the voice hot key
+    assert panel.isVisible() and panel._view == "bar"  # there is always a visible Stop
+    assert panel._bar.stop.isVisible()
+    assert no_activate(panel) and activated == []
+    assert panel.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+
+def test_summon_shows_the_full_view_and_focuses_the_field_when_idle(make, monkeypatch):
+    panel, _actions, _store = make(show=False)
+    idle(panel)
+    activated = []
+    monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
+    panel._set_view("bar")
+    panel.summon()
+    assert panel.isVisible() and panel._view == "full"
+    assert activated == [True]
+    assert panel.focusWidget() is panel._edit
+
+
+def test_summon_does_not_activate_while_a_request_runs(make, monkeypatch):
+    panel, _actions, _store = make()
+    idle(panel)
+    activated = []
+    monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
+    start(panel)
+    assert panel._view == "bar"
+    panel.summon()
+    assert panel._view == "full" and panel.isVisible()
+    assert activated == [] and no_activate(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    assert panel._view == "full"  # summoned on purpose: stays open until the request ends
+
+
+def test_toggle(make, monkeypatch):
+    panel, _actions, _store = make()
+    idle(panel)
+    active = [True]
+    monkeypatch.setattr(panel, "isActiveWindow", lambda: active[0])
+    monkeypatch.setattr(panel, "activateWindow", lambda: None)
+    panel.toggle()  # visible and active: hide
+    assert not panel.isVisible()
+    panel.toggle()  # hidden: summon
+    assert panel.isVisible() and panel._view == "full"
+    active[0] = False
+    panel._set_view("bar")
+    panel.toggle()  # visible but not active: summon (bring it up), do not hide
+    assert panel.isVisible() and panel._view == "full"
+
+
+def test_toggle_never_hides_while_a_request_runs(make, monkeypatch):
+    panel, _actions, _store = make()
+    idle(panel)
+    monkeypatch.setattr(panel, "isActiveWindow", lambda: True)
+    monkeypatch.setattr(panel, "activateWindow", lambda: None)
+    start(panel)
+    panel.toggle()
+    assert panel.isVisible() and panel._view == "full"
+
+
+def test_escape_hides_the_panel_only_while_idle(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Escape)
+    assert not panel.isVisible()
+
+    panel.show()
+    start(panel)
+    panel._bar.expand.click()
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Escape)  # the agent side stops on Esc by itself
+    assert panel.isVisible()
+    assert actions.calls == []
+
+
+def test_header_buttons_and_menu(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    header = panel._header
+    assert (header.new.toolTip(), header.settings.toolTip(), header.collapse.toolTip()) == ("新しい会話", "設定", "小さくする")
+    assert panel._bar.expand.toolTip() == "開く"
+
+    with qtbot.waitSignal(panel.settings_requested, timeout=500):
+        header.settings.click()
+    header.collapse.click()
+    assert panel._view == "bar"
+    panel._bar.expand.click()
+    assert panel._view == "full"
+
+    menu = panel._build_menu()
+    entries = {action.text(): action for action in menu.actions() if not action.isSeparator()}
+    assert list(entries) == ["新しい会話", "設定", "隠す", "終了"]
+    entries["新しい会話"].trigger()
+    assert actions.calls == [("new_conversation",)]
+    with qtbot.waitSignal(panel.settings_requested, timeout=500):
+        entries["設定"].trigger()
+    with qtbot.waitSignal(panel.quit_requested, timeout=500):
+        entries["終了"].trigger()
+    entries["隠す"].trigger()
+    assert not panel.isVisible()
+
+
+def test_hiding_or_closing_during_a_request_leaves_the_bar(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    assert panel._view == "full"
+    panel._hide_requested()
+    assert panel.isVisible() and panel._view == "bar"  # Stop stays in sight
+    panel._bar.expand.click()
+    panel.close()
+    assert panel.isVisible() and panel._view == "bar"
+    finish(panel)
+    panel.close()
+    assert not panel.isVisible()
+
+
+# ================================================================================== focus
+def test_window_never_activates_by_being_shown(make):
+    panel, _actions, _store = make()
+    flags = panel.windowFlags()
+    assert (flags & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Tool
+    assert flags & Qt.WindowType.FramelessWindowHint
+    assert flags & Qt.WindowType.WindowStaysOnTopHint
+    assert panel.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert not panel.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)  # opaque, for capture exclusion
+
+
+def test_no_activate_mode_follows_the_request(make):
+    panel, _actions, _store = make()
+    assert not no_activate(panel)  # starting
+    idle(panel)
+    assert not no_activate(panel)
+
+    start(panel)
+    assert no_activate(panel)  # thinking
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert no_activate(panel)
+    confirm(panel)
+    assert no_activate(panel)  # a confirmation is clicked without taking the focus
+    panel.handle_event(RequestClosed(7))
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert no_activate(panel)
+
+    question(panel)
+    assert not no_activate(panel)  # a question needs a text field that can take the focus
+    panel.handle_event(RequestClosed(9))
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+    assert no_activate(panel)
+
+    panel.handle_event(PhaseChanged(Phase.STOPPING))
+    assert no_activate(panel)
+    finish(panel, 1, "stopped", "停止しました。")
+    assert not no_activate(panel)
+
+    for phase in (Phase.NEEDS_LOGIN, Phase.ERROR, Phase.STARTING, Phase.IDLE):
+        panel.handle_event(PhaseChanged(phase))
+        assert not no_activate(panel)
+
+
+def test_no_activate_flag_survives_hiding_showing_and_view_changes(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.hide()
+    panel.show()
+    assert no_activate(panel)
+    panel._bar.expand.click()
+    panel._header.collapse.click()
+    assert no_activate(panel)
+
+
+def test_pressing_the_request_field_while_running_stops_and_takes_the_focus(make, qtbot, monkeypatch):
+    panel, actions, _store = make(compact_while_working=False)
+    idle(panel)
+    activated = []
+    monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
+    start(panel)
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert no_activate(panel)
+    assert panel._edit.placeholderText() == S.PLACEHOLDER_BUSY
+
+    qtbot.mouseClick(panel._edit.viewport(), LEFT)  # "I want to change the instruction"
+    assert actions.calls == [("stop",)]
+    assert not no_activate(panel)
+    assert activated == [True]
+    assert panel._edit.placeholderText() == S.PLACEHOLDER
+
+    qtbot.mouseClick(panel._edit.viewport(), LEFT)  # pressing again does not stop twice
+    assert actions.calls == [("stop",)]
+    panel.handle_event(PhaseChanged(Phase.STOPPING))
+    assert not no_activate(panel)  # the user is typing: stay usable until the request has ended
+
+    # The new instruction replaces the request.
+    panel._edit.setPlainText("やっぱり電卓を開いて")
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    assert actions.calls[-1] == ("submit", "やっぱり電卓を開いて")
+    panel.handle_event(TaskFinished(1, "stopped", "停止しました。", 1.0, 0))
+    panel.handle_event(TaskStarted(2, "やっぱり電卓を開いて"))
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+    assert no_activate(panel)  # the next request runs without the panel taking focus again
+
+
+def test_pressing_the_field_does_not_stop_when_idle_or_answering(make, qtbot):
+    panel, actions, _store = make()
+    idle(panel)
+    qtbot.mouseClick(panel._edit.viewport(), LEFT)
+    start(panel)
+    question(panel)
+    qtbot.mouseClick(panel._edit.viewport(), LEFT)  # typing the answer is not "stop"
+    assert actions.calls == []
+
+
+# ================================================================================== sizes
+def work(panel: Panel, title: str = "プログラムを実行します") -> None:
+    """A long feed and a confirmation with a long detail: more than any screen has room for."""
+    start(panel, 1, "とても長い依頼です。" * 12)
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    for index in range(40):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", f"「項目 {index}」のとても長い説明がここに入ります"))
+        panel.handle_event(StepFinished(1, index, index % 7 != 0, "うまくいきませんでした"))
+    panel.handle_event(AssistantText(1, "https://example.com/" + "very/long/path/" * 20 + "\n" + "長い説明です。" * 40))
+    panel.handle_event(ConfirmRequested(3, title, "C:\\Users\\user\\Downloads\\" + "x" * 300 + "\n" + "補足\n" * 30, "policy"))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+
+
+def fill(panel: Panel, voice: FakeVoice | None = None) -> None:
+    """Everything at once: the long work, a long card title, a long notice, a full editor, the voice prompt."""
+    work(panel, title="プログラムを実行します" * 4)
+    panel.handle_event(Notice("warn", "プランの利用上限が近づいています。" * 6))
+    panel._edit.setPlainText("\n".join("長い入力" * 10 for _ in range(8)))
+    if voice is not None:
+        voice.set("needs_model")
+        panel._mic.click()
+
+
+def whole(panel: Panel, widget) -> bool:
+    """The widget is shown and lies completely inside the panel."""
+    top_left = widget.mapTo(panel, QPoint(0, 0))
+    bottom_right = top_left + QPoint(widget.width() - 1, widget.height() - 1)
+    return widget.isVisibleTo(panel) and panel.rect().contains(top_left) and panel.rect().contains(bottom_right)
+
+
+def editor_height(panel: Panel, lines: int) -> int:
+    return round(lines * panel._edit._line_height() + 2 * panel._edit.document().documentMargin())
+
+
+def nothing_squeezed(panel: Panel) -> bool:
+    """The window is as tall as its layout needs, so no part is laid over another or cut off."""
+    return panel._view == "bar" or panel._full.layout().totalSizeHint().height() + 2 == panel.height()
+
+
+@pytest.mark.parametrize("box", [LAPTOP, FULL_HD], ids=["1366x768", "1920x1080"])
+def test_panel_never_exceeds_its_caps(make, screens, box):
+    screens(box)
+    voice = FakeVoice()
+    panel, _actions, _store = make(voice=voice)
+    max_width = min(380, int(box.width * 0.40))
+    max_height = min(560, int(box.available[3] * 0.62))
+    assert Panel.size_limits(box) == (max_width, max_height)
+    assert max_width <= 420 and max_height <= 560
+
+    def check() -> None:
+        settle()
+        assert panel.width() <= max_width and panel.height() <= max_height
+        assert inside(panel, box.available)
+        assert not panel.windowState() & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen)
+        assert nothing_squeezed(panel)
+
+    check()
+    idle(panel)
+    check()
+    fill(panel, voice)
+    check()
+    assert panel.width() == max_width
+    if box is LAPTOP:
+        assert panel.height() == max_height  # this much content hits the cap on the small screen
+    panel._header.collapse.click()
+    check()
+    assert (panel.width(), panel.height()) == (340, 40)
+    finish(panel, 1, "error", "エラーで中断しました: " + "x" * 400)
+    check()
+    assert panel._view == "full"
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, "サインインが必要です。" * 30))
+    check()
+    panel.handle_event(PhaseChanged(Phase.ERROR, "エラーの詳細です。" * 60))
+    check()
+
+
+@pytest.mark.parametrize("box", [LAPTOP, FULL_HD], ids=["1366x768", "1920x1080"])
+def test_when_the_cap_is_hit_the_feed_shrinks_and_the_card_and_editor_keep_their_size(make, screens, box):
+    screens(box)
+    panel, _actions, _store = make()
+    idle(panel)
+    work(panel)
+    panel._edit.setPlainText("一行目\n二行目")
+    settle()
+    assert panel.height() == Panel.size_limits(box)[1] and nothing_squeezed(panel)
+    card, feed_view = panel._card, panel._feed
+    assert feed_view.isVisibleTo(panel)
+    assert 26 <= feed_view.height() < theme.FEED_MAX_HEIGHT  # it gave way ...
+    assert feed_view.verticalScrollBar().maximum() > 0  # ... and it scrolls
+    unlimited = card.fit(panel.width() - 2 - 2 * theme.PAD)  # what the card takes when nothing presses it
+    assert panel._card_area.height() == card.height() == unlimited <= theme.CARD_MAX_HEIGHT
+    assert panel._card_area.verticalScrollBar().maximum() == 0
+    assert card.detail.verticalScrollBar().maximum() > 0  # the long detail scrolls inside the card
+    assert whole(panel, card.approve) and whole(panel, card.deny)
+    assert panel._edit.height() == editor_height(panel, 2)
+    assert whole(panel, panel._box) and whole(panel, panel._send)
+
+
+def test_on_a_crowded_small_screen_the_feed_goes_and_the_card_shows_less_text(make, screens):
+    """1366x768 with a four-line notice, a long confirmation and a full editor: more than the feed can give."""
+    screens(LAPTOP)
+    panel, _actions, _store = make()
+    idle(panel)
+    fill(panel)
+    settle()
+    assert panel.height() <= Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
+    card = panel._card
+    assert not panel._feed.isVisibleTo(panel)
+    assert panel._card_area.height() == card.height()  # the card is not cut ...
+    assert panel._card_area.verticalScrollBar().maximum() == 0
+    assert card.detail.height() == card.detail.block.line_height()  # ... its detail is down to one line
+    assert card.detail.verticalScrollBar().maximum() > 0  # that scrolls
+    assert whole(panel, card.title) and whole(panel, card.approve) and whole(panel, card.deny)
+    assert panel._notice.text.height() == 4 * panel._notice.text.block.line_height()  # the notice was not touched
+    assert panel._edit.height() == editor_height(panel, 4)
+    assert whole(panel, panel._box) and whole(panel, panel._send)
+
+
+def test_with_everything_open_on_a_small_screen_the_notice_and_then_the_card_give_way(make, screens):
+    screens(LAPTOP)
+    voice = FakeVoice()
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    fill(panel, voice)
+    settle()
+    assert panel.height() == Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
+    card, area = panel._card, panel._card_area
+    assert panel._notice.text.height() == panel._notice.text.block.line_height()  # one line, the rest scrolls
+    assert panel._notice.text.verticalScrollBar().maximum() > 0
+    assert 96 <= area.height() < card.height() and area.verticalScrollBar().maximum() > 0  # the card can be scrolled
+    assert whole(panel, panel._voice_prompt) and whole(panel, panel._box) and whole(panel, panel._send)
+    assert panel._edit.height() == editor_height(panel, 4)
+
+    panel._voice_prompt.close_button.click()  # room again: the card is whole, the notice has its lines back
+    panel._edit.setPlainText("")
+    settle()
+    assert area.height() == card.height() and area.verticalScrollBar().maximum() == 0
+    assert panel._notice.text.height() == 4 * panel._notice.text.block.line_height()
+    assert nothing_squeezed(panel)
+
+
+def test_feed_and_card_have_their_own_limits_on_a_large_screen(make, screens):
+    screens(ScreenBox(0, 0, 3840, 2160, 1.0, None, True))
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    for index in range(40):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", str(index)))
+    settle()
+    assert panel._feed.height() == theme.FEED_MAX_HEIGHT == 260
+    assert panel.height() < 560
+    confirm(panel, detail="長い説明\n" * 40)
+    settle()
+    assert panel._card.height() <= theme.CARD_MAX_HEIGHT == 220
+    assert panel.width() == 380 and panel.height() <= 560
+
+
+def test_tiny_screen_scrolls_the_card_instead_of_cutting_it(make, screens):
+    box = ScreenBox(0, 0, 800, 480, 1.0, None, True)
+    screens(box)
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    panel.handle_event(QuestionAsked(4, "どの方法で整理しますか？" * 5, ("撮影日ごとにフォルダーを分ける", "イベントごとにまとめる", "重複だけ削除する", "おまかせ")))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+    settle()
+    assert (panel.width(), panel.height()) == Panel.size_limits(box) == (320, 297)
+    assert inside(panel, box.available)
+    area = panel._card_area
+    assert area.height() < panel._card.height()
+    assert area.verticalScrollBar().maximum() > 0  # everything on the card can still be reached
+    assert panel._edit.isVisibleTo(panel) and panel._send.isVisibleTo(panel)
+
+
+def test_window_height_is_exactly_what_its_content_needs(make):
+    """No stale sizes: right after each event the window is as tall as its layout wants."""
+    voice = FakeVoice("needs_model")
+    panel, _actions, _store = make(voice=voice, compact_while_working=False)
+
+    def check(label: str) -> None:
+        at_once = panel.height()
+        settle()
+        wanted = panel._full.layout().totalSizeHint().height() + 2
+        assert at_once == panel.height() == wanted, label
+
+    check("starting")
+    idle(panel)
+    check("idle")
+    panel.handle_event(UsageChanged("allowed", "five_hour", 0.5))
+    check("usage")
+    panel.handle_event(Notice("warn", "短いお知らせ"))
+    check("notice")
+    panel.handle_event(Notice("warn", "長いお知らせです。" * 12))
+    check("longer notice")
+    panel._notice.close_button.click()
+    check("notice closed")
+    start(panel)
+    check("request")
+    panel.handle_event(StepStarted(1, 1, "key", "キー操作", "Ctrl+S"))
+    check("step")
+    panel.handle_event(StepFinished(1, 1, False, "失敗しました"))
+    check("failed step")
+    panel.handle_event(AssistantText(1, "説明です。" * 20))
+    check("text")
+    confirm(panel)
+    check("confirmation")
+    panel.handle_event(RequestClosed(7))
+    check("confirmation closed")
+    question(panel)
+    check("question")
+    finish(panel, 1, "limit", "上限に達しました。")
+    check("finished")
+    panel._mic.click()
+    check("voice prompt")
+    voice.set("downloading")
+    voice.progress.emit(0.4)
+    check("downloading")
+    voice.set("ready")
+    check("voice ready")
+    panel._edit.setPlainText("一行目\n二行目\n三行目")
+    check("three lines typed")
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, "サインインしてください。"))
+    check("sign-in")
+    panel.handle_event(PhaseChanged(Phase.NEEDS_LOGIN, ""))
+    check("sign-in without detail")
+    panel.handle_event(PhaseChanged(Phase.ERROR, "エラーです。" * 10))
+    check("error")
+
+
+def test_unbreakable_text_wraps_instead_of_widening_the_panel(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel, 1, "C:\\" + "a" * 300)
+    panel.handle_event(AssistantText(1, "https://example.com/" + "x" * 400))
+    panel.handle_event(StepStarted(1, 1, "open", "開く", "y" * 400))
+    confirm(panel, detail="z" * 500)
+    settle()
+    assert panel.width() == 380
+    text_row = panel._feed.widgets[1]
+    assert text_row.height() > 3 * text_row.line_height()
+    assert text_row.width() <= 380
+    for child in panel.findChildren(TextBlock):
+        if child.isVisibleTo(panel):
+            assert child.mapTo(panel, QPoint(child.width(), 0)).x() <= panel.width()
+
+
+def test_maximising_is_undone(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    settle()
+    size = (panel.width(), panel.height())
+    panel.showMaximized()
+    settle()
+    QApplication.processEvents()
+    assert not panel.isMaximized() and not panel.isFullScreen()
+    panel.showFullScreen()
+    settle()
+    assert not panel.isFullScreen()
+    panel._relayout()
+    assert (panel.width(), panel.height()) == size
+
+
+# =============================================================================== position
+def test_default_position_is_inside_the_bottom_right_of_the_available_area(make):
+    panel, _actions, store = make()
+    idle(panel)
+    assert store.get().panel_pos is None
+    assert corner(panel, "br") == (1920 - 16, 1040 - 16)  # above the task bar
+    assert inside(panel, FULL_HD.available)
+
+
+@pytest.mark.parametrize(
+    "anchor, pos",
+    [("br", None), ("tl", [100, 80]), ("tr", [1800, 60]), ("bl", [40, 1000])],
+)
+def test_anchor_corner_stays_put_when_the_size_changes(make, anchor, pos):
+    panel, _actions, _store = make(panel_anchor=anchor, panel_pos=pos, compact_while_working=False)
+    idle(panel)
+    fixed = corner(panel, anchor)
+    if pos is not None:
+        assert fixed == tuple(pos)
+    sizes = {(panel.width(), panel.height())}
+
+    panel._header.collapse.click()
+    assert corner(panel, anchor) == fixed
+    sizes.add((panel.width(), panel.height()))
+    panel._bar.expand.click()
+    assert corner(panel, anchor) == fixed
+
+    start(panel)
+    for index in range(6):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", str(index)))
+        assert corner(panel, anchor) == fixed
+    sizes.add((panel.width(), panel.height()))
+    confirm(panel)
+    assert corner(panel, anchor) == fixed
+    sizes.add((panel.width(), panel.height()))
+    finish(panel)
+    panel._header.new.click()
+    assert corner(panel, anchor) == fixed
+    assert len(sizes) == 4  # the size really changed each time
+    assert inside(panel, FULL_HD.available)
+
+
+def test_drag_moves_the_panel_and_saves_anchor_and_corner(make):
+    panel, _actions, store = make()
+    idle(panel)
+    settle()
+    before = panel.geometry()
+    drag(panel._header, QPoint(-900, -500))
+    after = panel.geometry()
+    assert (after.x(), after.y()) == (before.x() - 900, before.y() - 500)
+    assert after.size() == before.size()
+    # The centre is now in the top-left quarter of the screen: that corner is the anchor.
+    settings = store.get()
+    assert settings.panel_anchor == "tl"
+    assert settings.panel_pos == [after.x(), after.y()]
+    panel._header.collapse.click()
+    assert (panel.x(), panel.y()) == (after.x(), after.y())  # the bar keeps the top-left corner
+
+
+def test_drag_by_the_bar(make):
+    panel, _actions, store = make()
+    idle(panel)
+    start(panel)
+    before = panel.geometry()
+    drag(panel._bar, QPoint(-300, -200), QPoint(100, 20))
+    assert panel._view == "bar"  # a drag is not a click
+    assert (panel.x(), panel.y()) == (before.x() - 300, before.y() - 200)
+    assert store.get().panel_anchor == "br"
+    assert store.get().panel_pos == [panel.x() + 340, panel.y() + 40]
+
+
+@pytest.mark.parametrize(
+    "delta, anchor",
+    [(QPoint(-5000, -5000), "tl"), (QPoint(5000, -5000), "tr"), (QPoint(-5000, 5000), "bl"), (QPoint(5000, 5000), "br")],
+)
+def test_drag_beyond_the_screen_is_clamped(make, delta, anchor):
+    panel, _actions, store = make(panel_anchor="tl", panel_pos=[800, 400])
+    idle(panel)
+    drag(panel._header, delta)
+    assert inside(panel, FULL_HD.available)  # fully on the screen, above the task bar
+    assert store.get().panel_anchor == anchor
+    area_corner = coords.corner_of(FULL_HD.available, anchor, 0)
+    assert corner(panel, anchor) == area_corner
+    assert store.get().panel_pos == list(area_corner)
+
+
+def test_small_mouse_movement_is_a_click_not_a_drag(make):
+    panel, _actions, store = make()
+    idle(panel)
+    before = panel.geometry()
+    drag(panel._header, QPoint(2, 1))
+    assert panel.geometry() == before
+    assert store.get().panel_pos is None
+
+
+def test_position_round_trip_through_the_settings_in_physical_pixels(make, screens, tmp_path):
+    scaled = ScreenBox(0, 0, 1280, 720, 1.5, (0, 0, 1280, 680), True)  # a full-HD screen at 150 %
+    screens(scaled)
+    panel, _actions, store = make()
+    idle(panel)
+    assert corner(panel, "br") == (1280 - 16, 680 - 16)
+    drag(panel._header, QPoint(-700, -300))
+    logical = corner(panel, "tl")
+    assert store.get().panel_anchor == "tl"
+    assert store.get().panel_pos == [round(logical[0] * 1.5), round(logical[1] * 1.5)]  # physical pixels
+    geometry = panel.geometry()
+
+    # A new session reads the file again.
+    reloaded = SettingsStore(store.path)
+    assert reloaded.get().panel_anchor == "tl" and reloaded.get().panel_pos == store.get().panel_pos
+    again, _actions2, _store2 = make(store=reloaded)
+    again.handle_event(PhaseChanged(Phase.IDLE))
+    again.handle_event(SessionReady("claude-sonnet-5-5", True, "2.1.0", "Claude Max"))
+    assert again.geometry() == geometry
+
+
+def test_saved_position_on_a_second_screen(make, screens):
+    left = ScreenBox(-3840, 0, 2560, 1440, 1.5)  # 4K at 150 % left of the primary
+    screens(left, FULL_HD)
+    panel, _actions, _store = make(panel_anchor="bl", panel_pos=[-3840 + 300, 1500])
+    idle(panel)
+    # Physical (-3540, 1500) on that screen is logical (-3640, 1000).
+    assert corner(panel, "bl") == (-3640, 1000)
+    assert inside(panel, left.available)
+
+
+def test_saved_position_outside_every_screen_is_brought_back(make, screens):
+    panel, _actions, _store = make(panel_anchor="br", panel_pos=[9000, 9000])  # e.g. a monitor was unplugged
+    idle(panel)
+    assert inside(panel, FULL_HD.available)
+    assert corner(panel, "br") == (1920, 1040)
+
+
+def test_panel_is_reclamped_when_the_screens_change(make, screens):
+    panel, _actions, _store = make(panel_anchor="br", panel_pos=[1900, 1000])
+    idle(panel)
+    assert corner(panel, "br") == (1900, 1000)
+    screens(LAPTOP)  # the resolution changed
+    panel._screens_changed()
+    assert inside(panel, LAPTOP.available)
+    assert panel.width() <= Panel.size_limits(LAPTOP)[0] and panel.height() <= Panel.size_limits(LAPTOP)[1]
+
+    smaller = ScreenBox(0, 0, 1366, 768, 1.0, (0, 0, 1366, 600), True)  # a taller task bar
+    screens(smaller)
+    panel._screens_changed()
+    assert inside(panel, smaller.available)
+
+
+def test_refresh_settings_applies_a_changed_position_and_compact_mode(make):
+    panel, _actions, store = make(compact_while_working=False)
+    idle(panel)
+    store.update(panel_anchor="tl", panel_pos=[50, 60])
+    panel.refresh_settings()
+    assert corner(panel, "tl") == (50, 60)
+    start(panel)
+    assert panel._view == "full"
+    store.update(compact_while_working=True)
+    panel.refresh_settings()
+    assert panel._view == "bar"
+
+
+def test_system_move_ends_when_the_window_stops_and_the_button_is_up(make, qtbot, monkeypatch):
+    panel, _actions, store = make()
+    idle(panel)
+    monkeypatch.setattr(Panel, "_begin_system_move", lambda self: True)  # the window system drags for us
+    header = panel._header
+    origin = header.mapToGlobal(QPoint(120, 20))
+    mouse(header, QEvent.Type.MouseButtonPress, origin, LEFT, LEFT)
+    mouse(header, QEvent.Type.MouseMove, origin + QPoint(-40, -40), Qt.MouseButton.NoButton, LEFT)
+    assert panel._system_drag
+    panel.move(300, 200)  # what the window system does; no release event reaches the widget
+    assert store.get().panel_pos is None
+    qtbot.waitUntil(lambda: store.get().panel_pos is not None, timeout=3000)
+    assert store.get().panel_anchor == "tl" and store.get().panel_pos == [300, 200]
+    assert not panel._system_drag and not panel._drag_timer.isActive()
+
+
+# ================================================================================== avoid
+def grown_rect(panel: Panel, margin: int = 24):
+    g = panel.geometry()
+    return coords.rect_to_native(coords.screen_boxes()[0], g.x() - margin, g.y() - margin, g.width() + 2 * margin, g.height() + 2 * margin)
+
+
+def test_avoid_moves_away_from_a_point_under_the_panel(make):
+    panel, _actions, store = make()
+    idle(panel)
+    home = panel.geometry()
+    point = (home.center().x(), home.center().y())
+    assert panel.avoid([point]) is True
+    moved = panel.geometry()
+    assert moved != home and moved.size() == home.size()
+    assert not grown_rect(panel).contains(*point)
+    assert inside(panel, FULL_HD.available)
+    # First choice: the same place in the other vertical half of the screen.
+    assert moved.x() == home.x() and moved.y() == 16
+    assert panel.avoid([point]) is False  # already clear
+    assert store.get().panel_pos is None  # a temporary move is not saved
+
+
+def test_avoid_does_nothing_for_points_elsewhere(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    home = panel.geometry()
+    assert panel.avoid([(100, 100), (900, 500)]) is False
+    assert panel.avoid([]) is False
+    assert panel.geometry() == home
+
+
+def test_avoid_keeps_a_margin_around_the_panel(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    home = panel.geometry()
+    assert panel.avoid([(home.left() - 40, home.center().y())]) is False  # 40 px away: fine
+    assert panel.geometry() == home
+    assert panel.avoid([(home.left() - 10, home.center().y())]) is True  # 10 px away: too close
+    assert not grown_rect(panel).contains(home.left() - 10, home.center().y())
+
+
+def test_avoid_tries_the_corners_when_the_other_half_is_taken_too(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    home = panel.geometry()
+    points = [(home.center().x(), home.center().y()), (home.center().x(), 16 + home.height() // 2)]
+    assert panel.avoid(points) is True
+    for point in points:
+        assert not grown_rect(panel).contains(*point)
+    assert inside(panel, FULL_HD.available)
+    assert panel.x() == 16  # a corner on the other side
+
+
+def test_avoid_returns_home_when_the_request_ends(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    home_corner = corner(panel, "br")
+    assert panel.avoid([(panel.geometry().center().x(), panel.geometry().center().y())]) is True
+    assert corner(panel, "br") != home_corner
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))  # content changes do not bring it back early
+    assert corner(panel, "br") != home_corner
+    finish(panel)
+    assert corner(panel, "br") == home_corner
+    assert inside(panel, FULL_HD.available)
+
+
+def test_avoid_works_in_the_bar_view(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    assert panel._view == "bar"
+    home = panel.geometry()
+    point = (home.center().x(), home.center().y())
+    assert panel.avoid([point]) is True
+    assert panel._view == "bar" and (panel.width(), panel.height()) == (340, 40)
+    assert not grown_rect(panel).contains(*point)
+    finish(panel)
+    assert corner(panel, "br") == (1904, 1024)
+
+
+def test_avoid_uses_physical_pixels(make, screens):
+    scaled = ScreenBox(0, 0, 1280, 720, 1.5, (0, 0, 1280, 680), True)
+    screens(scaled)
+    panel, _actions, _store = make()
+    idle(panel)
+    home = panel.geometry()
+    logical_centre = home.center()
+    # The same numbers taken as physical pixels are a different place: not under the panel.
+    assert panel.avoid([(logical_centre.x(), logical_centre.y())]) is False
+    physical = coords.to_native(scaled, logical_centre.x(), logical_centre.y())
+    assert panel.avoid([physical]) is True
+    assert not grown_rect(panel).contains(*physical)
+    assert inside(panel, scaled.available)
+
+
+def test_avoid_ignores_points_on_another_screen(make, screens):
+    left = ScreenBox(-1920, 0, 1920, 1080, 1.0)
+    screens(FULL_HD, left)
+    panel, _actions, _store = make()
+    idle(panel)
+    home = panel.geometry()
+    assert panel.avoid([(-500, 500), (-1900, 1000)]) is False
+    assert panel.geometry() == home
+
+
+def test_avoid_does_nothing_while_hidden(make):
+    panel, _actions, _store = make(show=False)
+    idle(panel)
+    g = panel.geometry()
+    assert panel.avoid([(g.center().x(), g.center().y())]) is False
+
+
+def test_avoid_falls_back_to_the_bar_when_no_place_is_free(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    for index in range(12):
+        panel.handle_event(StepStarted(1, index, "click", "クリック", str(index)))
+    settle()
+    assert panel._view == "full"
+    height = panel.height()
+    # Points wherever the full view could go: all four corners and the mirrored place.
+    points = []
+    for x in (16 + 190, 1904 - 190):
+        for y in (16 + height // 2, 1024 - height // 2):
+            points.append((x, y))
+    assert panel.avoid(points) is True
+    assert panel._view == "bar"  # the slim bar finds room where the full view cannot
+    for point in points:
+        assert not grown_rect(panel).contains(*point)
+    assert inside(panel, FULL_HD.available)
+    finish(panel)
+    assert panel._view == "full" and corner(panel, "br") == (1904, 1024)
+
+
+# ================================================================================== voice
+def test_no_voice_input_no_microphone_button(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    assert panel._mic.isHidden()
+    panel.start_talk()  # the hot key without voice: a notice, no crash
+    assert panel._notice.message() == S.VOICE_UNAVAILABLE
+    panel.end_talk()
+
+
+def test_microphone_button_follows_the_setting_and_the_voice_input(make):
+    voice = FakeVoice()
+    panel, _actions, store = make(voice=voice)
+    idle(panel)
+    assert panel._mic.isVisibleTo(panel)
+    store.update(voice_enabled=False)
+    panel.refresh_settings()
+    assert panel._mic.isHidden()
+    store.update(voice_enabled=True)
+    panel.refresh_settings()
+    assert panel._mic.isVisibleTo(panel)
+    panel.set_voice(None)
+    assert panel._mic.isHidden()
+    voice.set("listening")  # a detached voice input no longer drives the panel
+    assert panel._mic.state == "off"
+    panel.set_voice(voice)
+    assert panel._mic.isVisibleTo(panel) and panel._mic.state == "listening"
+
+
+def test_microphone_button_states_and_level(make):
+    voice = FakeVoice("off")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    mic = panel._mic
+    for state in ("needs_model", "downloading", "loading", "ready", "listening", "transcribing", "error", "off"):
+        voice.set(state)
+        assert mic.state == state
+        spinning = state in ("downloading", "loading", "transcribing")
+        assert mic._timer.isActive() == spinning  # a spinner only while something is in progress
+    voice.set("listening")
+    voice.level.emit(0.7)
+    assert mic.level == pytest.approx(0.7)
+    voice.level.emit(7.0)
+    assert mic.level == 1.0
+    voice.set("ready")
+    assert mic.level == 0.0
+
+
+def test_clicking_the_microphone_starts_and_stops_listening(make):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    panel._mic.click()
+    assert voice.calls == [("start", True)]  # ends by itself after a pause in speech
+    assert panel._edit.placeholderText() == "聞いています…"
+    panel._mic.click()
+    assert voice.calls == [("start", True), ("stop",)]
+    assert panel._edit.placeholderText() == "文字にしています…"
+    panel._mic.click()  # transcribing: nothing to do
+    assert len(voice.calls) == 2
+
+
+@pytest.mark.parametrize("state", ["off", "needs_model"])
+def test_missing_model_opens_the_download_prompt(make, state):
+    voice = FakeVoice(state)
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    prompt = panel._voice_prompt
+    assert prompt.isHidden()
+    plain = panel.height()
+    panel._mic.click()
+    assert prompt.isVisibleTo(panel)
+    assert prompt.text.text() == "音声入力には音声モデル（約160MB）のダウンロードが必要です"
+    assert prompt.download.isVisibleTo(panel) and prompt.download.text() == "ダウンロード"
+    assert prompt.bar.isHidden() and prompt.cancel.isHidden()
+    assert panel.height() > plain
+    assert ("start", True) not in voice.calls
+
+    prompt.download.click()
+    assert ("download_model",) in voice.calls
+    assert prompt.downloading and prompt.bar.isVisibleTo(panel) and prompt.cancel.isVisibleTo(panel)
+    assert prompt.download.isHidden()
+    voice.progress.emit(0.42)
+    assert prompt.bar.value() == 420 and "42%" in prompt.text.text()
+
+    prompt.cancel.click()
+    assert voice.calls[-1] == ("cancel_download",)
+    assert not prompt.downloading and prompt.isVisibleTo(panel)  # back to the offer
+
+    prompt.download.click()
+    voice.progress.emit(1.0)
+    voice.set("loading")
+    assert prompt.isHidden()  # downloaded: the prompt is gone
+    voice.set("ready")
+    settle()
+    assert panel.height() == plain
+
+
+def test_download_prompt_can_be_closed(make):
+    voice = FakeVoice("needs_model")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    panel._mic.click()
+    panel._voice_prompt.close_button.click()
+    assert panel._voice_prompt.isHidden()
+    assert voice.calls == []
+
+
+def test_interim_speech_is_shown_but_is_not_typed_text(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=False)
+    idle(panel)
+    panel._edit.setPlainText("メモ帳を開いて")
+    voice.set("listening")
+    voice.partial.emit("買い物")
+    voice.partial.emit("買い物リストを")
+    assert panel._edit.toPlainText() == "メモ帳を開いて買い物リストを"  # visible in the field ...
+    assert panel._edit.text() == "メモ帳を開いて"  # ... but not content yet
+    assert panel._edit.isReadOnly()
+    interim = panel._edit.textCursor()
+    interim.setPosition(len("メモ帳を開いて") + 1)
+    assert interim.charFormat().foreground().color().name().upper() == theme.palette().muted  # muted colour
+
+    voice.set("transcribing")
+    assert panel._edit.toPlainText() == "メモ帳を開いて買い物リストを"
+    voice.final.emit("買い物リストを書いて")
+    voice.set("ready")
+    assert panel._edit.toPlainText() == "メモ帳を開いて買い物リストを書いて"  # appended to what was there
+    assert not panel._edit.isReadOnly()
+    assert actions.calls == []
+
+
+def test_final_speech_is_sent_like_typed_text_when_auto_send_is_on(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    voice.set("listening")
+    voice.partial.emit("電卓を")
+    voice.set("transcribing")
+    voice.final.emit(" 電卓を開いて ")
+    voice.set("ready")
+    assert actions.calls == [("submit", "電卓を開いて")]
+    assert panel._edit.toPlainText() == ""
+    # It can be recalled like a typed request.
+    assert panel._edit._last_request == "電卓を開いて"
+
+
+def test_final_speech_goes_into_the_field_when_auto_send_is_off(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=False)
+    idle(panel)
+    panel._edit.setPlainText("open")
+    voice.final.emit("notepad")
+    assert panel._edit.toPlainText() == "open notepad"  # a space between two Latin words
+    voice.final.emit("を開いて")
+    assert panel._edit.toPlainText() == "open notepadを開いて"
+    assert actions.calls == []
+    assert panel._send.isEnabled()
+
+
+def test_nothing_heard_is_a_short_hint(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice)
+    idle(panel)
+    voice.final.emit("")
+    assert panel._notice.isVisibleTo(panel)
+    assert (panel._notice.level, panel._notice.message()) == ("info", "聞き取れませんでした")
+    assert actions.calls == [] and panel._edit.toPlainText() == ""
+
+
+def test_voice_does_not_answer_a_confirmation(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    start(panel)
+    confirm(panel)
+    voice.final.emit("はい実行して")
+    assert actions.calls == []  # neither sent nor taken as approval
+    assert panel._edit.toPlainText() == "はい実行して"
+    assert isinstance(panel._card, ConfirmCard) and panel._card.approve.isEnabled()
+
+
+def test_voice_answers_a_question_like_typed_text(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    start(panel)
+    question(panel)
+    voice.final.emit("デスクトップ")
+    assert actions.calls == [("answer_question", 9, "デスクトップ")]
+
+
+def test_spoken_text_shows_the_hidden_panel_when_it_is_not_sent(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=False, show=False)
+    idle(panel)
+    voice.final.emit("メモ帳を開いて")
+    assert panel.isVisible() and panel._view == "full"
+    assert panel._edit.toPlainText() == "メモ帳を開いて" and actions.calls == []
+
+
+def test_hold_to_talk(make):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice, show=False)
+    idle(panel)
+    panel.start_talk()
+    assert voice.calls == [("start", False)]  # no automatic stop: the key decides
+    assert panel.isVisible() and panel._view == "bar"  # something shows that it is listening
+    assert panel._bar.text.text() == "聞いています…"
+    panel.start_talk()  # key repeat while listening
+    assert voice.calls == [("start", False)]
+    panel.end_talk()
+    assert voice.calls == [("start", False), ("stop",)]
+    panel.end_talk()  # released twice: nothing
+    assert len(voice.calls) == 2
+
+
+@pytest.mark.parametrize("state", ["off", "needs_model", "downloading", "loading", "transcribing", "error"])
+def test_hold_to_talk_explains_why_it_cannot_listen(make, state):
+    voice = FakeVoice(state)
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    panel.start_talk()
+    assert voice.calls == []
+    assert panel._notice.isVisibleTo(panel)
+    assert (panel._notice.level, panel._notice.message()) == ("warn", S.VOICE_NOT_READY[state])
+
+
+def test_hold_to_talk_with_voice_switched_off(make):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice, voice_enabled=False, show=False)
+    idle(panel)
+    panel.start_talk()
+    assert voice.calls == []
+    assert panel.isVisible() and panel._notice.message() == S.VOICE_UNAVAILABLE
+
+
+def test_voice_error_is_a_warning_notice(make):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    voice.error.emit("マイクが見つかりません。")
+    voice.set("error")
+    assert (panel._notice.level, panel._notice.message()) == ("warn", "マイクが見つかりません。")
+    panel._mic.click()  # trying again
+    assert voice.calls == [("start", True)]
+
+
+def test_escape_cancels_listening_instead_of_hiding(make, qtbot):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    panel._mic.click()
+    qtbot.keyClick(panel, Qt.Key.Key_Escape)
+    assert voice.calls == [("start", True), ("cancel",)]
+    assert panel.isVisible()
+
+
+# ============================================================================= animations
+def test_no_timer_runs_while_idle_or_hidden(make):
+    voice = FakeVoice("ready")
+    panel, _actions, _store = make(voice=voice, compact_while_working=False)
+    idle(panel)
+    settle()
+    assert active_timers(panel) == []  # idle: nothing ticks
+
+    start(panel)
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    settle()
+    running = active_timers(panel)
+    assert panel._header.dot._timer in running  # the dot pulses
+    assert panel._feed._spin in running  # the running step spins
+    assert panel._bar.dot._timer not in running  # the hidden bar animates nothing
+
+    panel._header.collapse.click()
+    settle()
+    running = active_timers(panel)
+    assert panel._bar.dot._timer in running
+    assert panel._header.dot._timer not in running and panel._feed._spin not in running
+
+    panel.handle_event(StepFinished(1, 1, True))
+    finish(panel)
+    settle()
+    assert active_timers(panel) == []
+
+    panel._bar.expand.click()
+    panel.handle_event(PhaseChanged(Phase.STARTING))  # pulsing again ...
+    assert active_timers(panel) != []
+    panel.hide()  # ... but not while nobody can see it
+    settle()
+    assert active_timers(panel) == []
+    voice.set("loading")
+    assert active_timers(panel) == []
+    panel.show()
+    assert panel._mic._timer.isActive() and panel._header.dot._timer.isActive()
+
+
+# ================================================================================== theme
+def _luminance(color: str) -> float:
+    channels = [int(color.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def contrast(a: str, b: str) -> float:
+    high, low = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.parametrize("p", [theme.DARK, theme.LIGHT], ids=["dark", "light"])
+def test_text_colours_reach_wcag_aa(p):
+    aa = 4.5
+    # Body text and muted text, on every background they are used on.
+    for background in (p.bg, p.surface, p.field, p.hover, p.tint(p.warn), p.tint(p.danger), p.tint(p.accent)):
+        assert contrast(p.text, background) >= aa
+    for background in (p.bg, p.surface, p.field):
+        assert contrast(p.muted, background) >= aa
+    # Coloured text lines (outcomes, failed steps, usage, warnings) are written on the panel background.
+    for colour in (p.warn, p.danger, p.ok, p.accent):
+        assert contrast(colour, p.bg) >= aa
+    # White on the filled buttons.
+    assert contrast(p.on_fill, p.accent_fill) >= aa
+    assert contrast(p.on_fill, p.danger_fill) >= aa
+    # Icons and indicators need 3:1 against what they sit on.
+    for colour in (p.accent, p.ok, p.warn, p.danger, p.muted):
+        for background in (p.bg, p.surface):
+            assert contrast(colour, background) >= 3.0
+
+
+def test_palette_follows_the_requested_scheme(qapp):
+    theme.apply_theme(qapp, dark=False)
+    assert theme.palette() is theme.LIGHT and not theme.palette().dark
+    assert theme.LIGHT.bg in qapp.styleSheet()
+    theme.apply_theme(qapp, dark=True)
+    assert theme.palette() is theme.DARK
+    assert theme.DARK.bg in qapp.styleSheet()
+    qapp.setStyleSheet("")  # with a style sheet the style is wrapped and has no name
+    assert qapp.style().name().lower() == "fusion"
+    theme.apply_theme(qapp, dark=True)
+    font = qapp.font()
+    assert font.families()[:2] == ["Yu Gothic UI", "Meiryo UI"] and font.pointSizeF() == 10.0
+    assert theme.ui_font(5.0).pointSizeF() == 8.5  # nothing below 8.5 pt
+
+
+def test_panel_repaints_in_the_other_scheme(make, qapp):
+    panel, _actions, _store = make()
+    idle(panel)
+    settle()
+    dark = panel.grab().toImage().pixelColor(5, 5).name().upper()
+    theme.apply_theme(qapp, dark=False)
+    settle()
+    light = panel.grab().toImage().pixelColor(5, 5).name().upper()
+    theme.apply_theme(qapp, dark=True)
+    assert (dark, light) == (theme.DARK.bg, theme.LIGHT.bg)
+
+
+# ================================================================================== icons
+def test_icons_are_painted_for_every_name_and_scale(qapp):
+    from PySide6.QtGui import QColor
+
+    from hayate.ui import icons
+
+    for name in ("send", "stop", "mic", "new", "settings", "collapse", "expand", "close", "check", "cross", "warning"):
+        assert name in icons.NAMES
+    for kind in ("click", "type", "key", "scroll", "drag", "wait", "open", "focus", "screenshot", "zoom", "clipboard"):
+        assert icons.step_icon(kind) == kind
+    assert icons.step_icon("something_new") in icons.NAMES  # unknown step kinds still get an icon
+    for name in icons.NAMES:
+        for scale in (1.0, 1.25, 1.5, 2.0):
+            pixmap = icons.pixmap(name, QColor("#FFFFFF"), 16, scale)
+            assert pixmap.width() == round(16 * scale)
+            image = pixmap.toImage()
+            inked = sum(image.pixelColor(x, y).alpha() > 0 for x in range(image.width()) for y in range(image.height()))
+            assert inked > 0, name
+    assert not icons.icon("send").isNull()
+    app_icon = icons.app_icon()
+    assert not app_icon.isNull()
+    assert {16, 32, 48, 256} <= {size.width() for size in app_icon.availableSizes()}

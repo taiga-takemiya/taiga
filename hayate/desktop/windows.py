@@ -619,9 +619,10 @@ class WindowsBackend(DesktopBackend):
     def _frame_rect(self, window: int) -> Rect:
         """Visible bounds; GetWindowRect also covers the invisible resize border."""
         box = win32.RECT()
-        if self._dwmapi.DwmGetWindowAttribute(
+        from_dwm = self._dwmapi.DwmGetWindowAttribute(
             window, win32.DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(box), ctypes.sizeof(box)
-        ) != 0 and not self._user32.GetWindowRect(window, ctypes.byref(box)):
+        )
+        if from_dwm != 0 and not self._user32.GetWindowRect(window, ctypes.byref(box)):
             return Rect(0, 0, 0, 0)
         return Rect(box.left, box.top, box.right - box.left, box.bottom - box.top)
 
@@ -713,16 +714,21 @@ class WindowsBackend(DesktopBackend):
         if code not in win32.NOT_FOUND_ERRORS:
             raise BackendError(win32.shell_error_message(target, code))
         # Not a file, folder, URL or registered program: try it as an application's display name.
-        similar: list[str] = []
-        for entries in (_start_menu_shortcuts, self._start_app_entries):
-            matches = win32.match_apps(target, entries())
-            if len(matches) == 1:
-                if self._shell_execute(matches[0][1]) == 0:
-                    return
-            elif not similar:
-                similar = [name for name, _target in matches[:6]]
-        if similar:
-            raise BackendError(f"Several applications match {target!r}: {', '.join(similar)}. Use the exact name.")
+        # A shortcut with exactly that name is opened right away. Anything vaguer is decided among
+        # all applications, so that "word" never opens WordPad while Word comes from the Store.
+        shortcuts = _start_menu_shortcuts()
+        matches = win32.match_apps(target, shortcuts, exact=True) or win32.match_apps(
+            target, shortcuts + self._start_app_entries()
+        )
+        if len(matches) > 1:
+            names = ", ".join(name for name, _target in matches[:6])
+            raise BackendError(f"Several applications match {target!r}: {names}. Use the exact name.")
+        if matches:
+            code = self._shell_execute(matches[0][1])
+            if code == 0:
+                return
+            if code not in win32.NOT_FOUND_ERRORS:
+                raise BackendError(win32.shell_error_message(matches[0][0], code))
         raise BackendError(f"Could not find anything named {target!r} to open.")
 
     def _shell_execute(self, file: str) -> int:

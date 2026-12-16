@@ -1,0 +1,744 @@
+"""The settings window: a small normal window with tabs; every change applies at once.
+
+The window never talks to the agent, the hot keys or the voice engine directly: it asks
+its ``SettingsHost`` (the app shell), which stores the change and passes it on.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from typing import TYPE_CHECKING, Any, Callable, Protocol
+
+from PySide6.QtCore import QMargins, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QPainter, QPaintEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import __version__
+from ..config import Settings, SettingsStore
+from ..events import Phase, PhaseChanged, SessionReady, TaskStarted
+from ..selftest import VOICE_PACKAGES
+from . import autostart
+from . import shell_strings as T
+from .hotkeys import HotkeyError, parse_hotkey
+
+if TYPE_CHECKING:
+    from ..voice.controller import VoiceInput
+
+WINDOW_SIZE = QSize(468, 460)  # logical px; fixed, so the window can never be maximised
+TAB_ABOUT = 5
+TEXT_APPLY_DELAY_MS = 700  # after the last keystroke in a free-text setting
+GAP_TO_PANEL = 12
+FRAME_GUESS = QMargins(8, 32, 8, 8)  # title bar and borders, until the window system reports the real ones
+_FALLBACK_COLORS = {"ok": "#18794E", "warn": "#AD5700", "muted": "#687076"}  # when no theme is loaded
+_HOTKEY_FIELDS = (
+    ("hotkey_summon", T.HOTKEY_SUMMON, T.HOTKEY_EXAMPLE),
+    ("hotkey_talk", T.HOTKEY_TALK, T.HOTKEY_TALK_NOTE),
+)
+
+
+class SettingsHost(Protocol):
+    """What the settings window needs from the app shell."""
+
+    def apply_settings(self, **changes: Any) -> None:
+        """Store the changes and pass them on (agent, panel, voice)."""
+
+    def set_hotkey(self, field: str, combo: str) -> bool:
+        """Re-register a hot key and store it; False (nothing changed) when it cannot be used."""
+
+    def hotkeys_supported(self) -> bool: ...
+
+    def open_login(self) -> None: ...
+
+    def recheck_login(self) -> None: ...
+
+    def current_voice(self) -> "VoiceInput | None": ...
+
+    def run_selftest(self) -> None:
+        """Start the self-test; the report arrives through ``show_selftest_report``."""
+
+    def open_log(self) -> None: ...
+
+
+def missing_voice_packages() -> list[str]:
+    """Names of the optional speech packages that are not installed."""
+    return [name for name in VOICE_PACKAGES if importlib.util.find_spec(name) is None]
+
+
+def _model_installed() -> bool:
+    """Is the speech model on disk? False when that cannot be told."""
+    try:
+        from ..voice import models
+
+        return bool(models.is_installed())
+    except Exception:
+        return False
+
+
+def _tone_color(tone: str) -> QColor:
+    try:
+        from .theme import palette
+
+        return QColor(getattr(palette(), tone))
+    except Exception:  # this window also works without the panel's theme
+        return QColor(_FALLBACK_COLORS[tone])
+
+
+class _StateDot(QWidget):
+    """A small filled circle in a signal colour, in front of a state text."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._tone = "muted"
+        self.setFixedSize(12, 20)
+
+    def set_tone(self, tone: str) -> None:
+        if tone != self._tone:
+            self._tone = tone
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 (Qt name)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(_tone_color(self._tone))
+        painter.drawEllipse(1, 5, 10, 10)
+        painter.end()
+
+
+def _set_tone(label: QLabel, tone: str) -> None:
+    """Switch a label's colour through the theme's ``tone`` property."""
+    if label.property("tone") != tone:
+        label.setProperty("tone", tone)
+        label.style().unpolish(label)
+        label.style().polish(label)
+
+
+def _note(text: str = "") -> QLabel:
+    """Small explanatory text under a control."""
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setProperty("tone", "muted")
+    font = label.font()
+    font.setPointSizeF(max(font.pointSizeF() - 1.0, 8.5))
+    label.setFont(font)
+    return label
+
+
+def _combo(choices: tuple[tuple[str, str], ...] | list[tuple[str, str]], current: str) -> QComboBox:
+    box = QComboBox()
+    box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    _fill_combo(box, choices, current)
+    return box
+
+
+def _fill_combo(box: QComboBox, choices: tuple[tuple[str, str], ...] | list[tuple[str, str]], current: str) -> None:
+    box.blockSignals(True)
+    box.clear()
+    for value, text in choices:
+        box.addItem(text, value)
+    box.setCurrentIndex(max(box.findData(current), 0))
+    box.blockSignals(False)
+
+
+def _button(text: str, on_click: Callable[[], Any]) -> QPushButton:
+    button = QPushButton(text)
+    button.clicked.connect(lambda _checked=False: on_click())
+    return button
+
+
+def _page() -> tuple[QWidget, QVBoxLayout]:
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(16, 14, 16, 14)
+    layout.setSpacing(8)
+    return page, layout
+
+
+def _form() -> QFormLayout:
+    form = QFormLayout()
+    form.setHorizontalSpacing(12)
+    form.setVerticalSpacing(8)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    return form
+
+
+class SettingsDialog(QWidget):
+    """A plain top-level window (not a ``QDialog``: Enter must never press a default button)."""
+
+    WINDOW_FLAGS = (
+        Qt.WindowType.Window | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint
+        | Qt.WindowType.WindowCloseButtonHint
+    )
+
+    def __init__(self, store: SettingsStore, host: SettingsHost, parent: QWidget | None = None):
+        super().__init__(parent, self.WINDOW_FLAGS)
+        self._store = store
+        self._host = host
+        self._voice: "VoiceInput | None" = None
+        self._voice_percent = 0
+        self._voice_note: tuple[str, str] | None = None  # (text, tone) shown under the model row
+        self._phase = PhaseChanged(Phase.STARTING)
+        self._session: SessionReady | None = None
+        self._text_timer = QTimer(self)
+        self._text_timer.setSingleShot(True)
+        self._text_timer.setInterval(TEXT_APPLY_DELAY_MS)
+        self._text_timer.timeout.connect(self._apply_blocked_windows)
+
+        self.setWindowTitle(T.SETTINGS_TITLE)
+        self.setFixedSize(WINDOW_SIZE)
+        settings = store.get()
+        self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self._account_tab(settings), T.TAB_ACCOUNT)
+        self.tabs.addTab(self._behavior_tab(settings), T.TAB_BEHAVIOR)
+        self.tabs.addTab(self._screen_tab(settings), T.TAB_SCREEN)
+        self.tabs.addTab(self._controls_tab(settings), T.TAB_CONTROLS)
+        self.tabs.addTab(self._voice_tab(settings), T.TAB_VOICE)
+        self.tabs.addTab(self._about_tab(), T.TAB_ABOUT)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 6, 0, 0)
+        outer.addWidget(self.tabs)
+        self._refresh_account()
+        self.refresh_voice()
+
+    # ================================================================ public
+    def handle_event(self, event: object) -> None:
+        """Agent events (GUI thread): keeps the account tab current; hides when work starts."""
+        if isinstance(event, PhaseChanged):
+            self._phase = event
+            self._refresh_account()
+        elif isinstance(event, SessionReady):
+            self._session = event
+            self._refresh_account()
+        elif isinstance(event, TaskStarted):
+            self.hide()  # the agent is about to operate the screen: nothing of ours may sit on it
+
+    def open_at(self, avoid: QRect | None = None, *, tab: int | None = None) -> None:
+        """Show and activate the window, beside ``avoid`` (the panel) rather than under it."""
+        if tab is not None:
+            self.tabs.setCurrentIndex(tab)
+        if not self.isVisible():
+            _fill_combo(self.target_monitor, self._monitor_choices(), self._store.get().target_monitor)
+            self.refresh_voice()
+            self.move(self._position(avoid))
+            # The real frame is known only once the window is up: correct a guess that was too small.
+            QTimer.singleShot(0, self._keep_on_screen)
+            QTimer.singleShot(250, self._keep_on_screen)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def start_selftest(self) -> None:
+        if not self.selftest_button.isEnabled():
+            return  # one is running already
+        self.tabs.setCurrentIndex(TAB_ABOUT)
+        self.selftest_button.setEnabled(False)
+        self.selftest_button.setText(T.ABOUT_SELFTEST_RUNNING)
+        self._host.run_selftest()
+
+    def show_selftest_report(self, report: str) -> None:
+        self.selftest_button.setEnabled(True)
+        self.selftest_button.setText(T.ABOUT_SELFTEST)
+        self.report_view.setPlainText(report)
+        self.report_view.setVisible(True)
+        self.copy_button.setVisible(True)
+        self.about_notes.setVisible(False)  # the report needs the room
+
+    def refresh_voice(self) -> None:
+        """Bring the voice tab in line with the settings and the host's current ``VoiceInput``."""
+        voice = self._host.current_voice()
+        if voice is not self._voice:
+            if self._voice is not None:
+                for signal, slot in self._voice_connections(self._voice):
+                    try:
+                        signal.disconnect(slot)
+                    except (RuntimeError, TypeError):  # the old object is already gone
+                        pass
+            self._voice = voice
+            self._voice_note = None
+            if voice is not None:
+                for signal, slot in self._voice_connections(voice):
+                    signal.connect(slot)
+        settings = self._store.get()
+        missing = missing_voice_packages()
+        self.voice_missing.setVisible(bool(missing))
+        self.voice_command.setVisible(bool(missing))
+        self.voice_enabled.setEnabled(not missing)
+        self.voice_enabled.setChecked(settings.voice_enabled and not missing)
+        self.voice_auto_send.setEnabled(voice is not None)
+        self.voice_device.setEnabled(voice is not None)
+        devices = voice.devices() if voice is not None else []
+        _fill_combo(self.voice_device, devices or [("", T.VOICE_DEFAULT_DEVICE)], settings.voice_device)
+        self._refresh_voice_model()
+
+    # ============================================================== account
+    def _account_tab(self, settings: Settings) -> QWidget:
+        page, layout = _page()
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.account_dot = _StateDot()
+        self.account_state = QLabel()
+        self.account_state.setWordWrap(True)
+        row.addWidget(self.account_dot, 0, Qt.AlignmentFlag.AlignTop)
+        row.addWidget(self.account_state, 1)
+        layout.addLayout(row)
+        self.account_details = _note()
+        layout.addWidget(self.account_details)
+        layout.addSpacing(2)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.relogin_button = _button(T.ACCOUNT_RELOGIN, self._host.open_login)
+        self.recheck_button = _button(T.ACCOUNT_RECHECK, self._host.recheck_login)
+        buttons.addWidget(self.relogin_button)
+        buttons.addWidget(self.recheck_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        layout.addSpacing(12)
+
+        self.plan_only = QCheckBox(T.PLAN_ONLY)
+        self.plan_only.setChecked(settings.plan_only)
+        self.plan_only.toggled.connect(lambda on: self._host.apply_settings(plan_only=bool(on)))
+        layout.addWidget(self.plan_only)
+        layout.addWidget(_note(T.PLAN_ONLY_NOTE))
+        layout.addSpacing(6)
+        layout.addWidget(_note(T.PLAN_SHARED_NOTE))
+        layout.addStretch(1)
+        return page
+
+    def _refresh_account(self) -> None:
+        phase, session = self._phase, self._session
+        details = ""
+        if phase.phase == Phase.NEEDS_LOGIN:
+            tone, text = "warn", phase.detail or T.ACCOUNT_NEEDS_LOGIN
+        elif phase.phase == Phase.ERROR:
+            tone, text = "warn", phase.detail or T.ACCOUNT_ERROR
+        elif phase.phase == Phase.STARTING or session is None:
+            tone, text = "muted", T.ACCOUNT_STARTING
+        else:
+            if session.plan_login:
+                tone = "ok"
+                text = f"{T.ACCOUNT_PLAN_OK}（{session.plan}）" if session.plan else T.ACCOUNT_PLAN_OK
+            else:
+                tone, text = "warn", T.ACCOUNT_NOT_PLAN
+            template = T.ACCOUNT_DETAILS_CLI if session.cli_version else T.ACCOUNT_DETAILS
+            details = template.format(model=session.model, version=session.cli_version)
+        self.account_dot.set_tone(tone)
+        self.account_state.setText(text)
+        _set_tone(self.account_state, "warn" if tone == "warn" else "")
+        self.account_details.setText(details)
+        self.account_details.setVisible(bool(details))
+
+    # ============================================================= behaviour
+    def _behavior_tab(self, settings: Settings) -> QWidget:
+        page, layout = _page()
+        form = _form()
+        self.model = _combo(T.MODEL_CHOICES, settings.model)
+        self.model.activated.connect(lambda _index: self._host.apply_settings(model=self.model.currentData()))
+        form.addRow(T.MODEL, self.model)
+        form.addRow("", _note(T.MODEL_NOTE))
+
+        self.confirm_mode = _combo(T.CONFIRM_CHOICES, settings.confirm_mode)
+        self.confirm_mode.activated.connect(
+            lambda _index: self._host.apply_settings(confirm_mode=self.confirm_mode.currentData())
+        )
+        form.addRow(T.CONFIRM_MODE, self.confirm_mode)
+
+        self.max_steps = self._spin(5, 300, settings.max_steps, T.MAX_STEPS_SUFFIX, "max_steps", step=5)
+        form.addRow(T.MAX_STEPS, self.max_steps)
+        self.keep_context = self._spin(0, 120, settings.keep_context_minutes, T.KEEP_CONTEXT_SUFFIX, "keep_context_minutes")
+        form.addRow(T.KEEP_CONTEXT, self.keep_context)
+        form.addRow("", _note(T.KEEP_CONTEXT_NOTE))
+
+        heading = QLabel(T.ADVANCED)
+        heading.setProperty("tone", "muted")
+        heading.setContentsMargins(0, 10, 0, 0)
+        form.addRow(heading)
+        self.effort = _combo(T.EFFORT_CHOICES, settings.effort)
+        self.effort.activated.connect(lambda _index: self._host.apply_settings(effort=self.effort.currentData()))
+        form.addRow(T.EFFORT, self.effort)
+        layout.addLayout(form)
+        layout.addStretch(1)
+        return page
+
+    def _spin(self, low: int, high: int, value: int, suffix: str, field: str, *, step: int = 1) -> QSpinBox:
+        box = QSpinBox()
+        box.setRange(low, high)
+        box.setSingleStep(step)
+        box.setSuffix(suffix)
+        box.setKeyboardTracking(False)  # apply a typed number once, not after every digit
+        box.setValue(value)
+        box.setMinimumWidth(96)
+        box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        box.valueChanged.connect(lambda number: self._host.apply_settings(**{field: int(number)}))
+        return box
+
+    # ================================================================ screen
+    def _screen_tab(self, settings: Settings) -> QWidget:
+        page, layout = _page()
+        form = _form()
+        self.target_monitor = _combo(self._monitor_choices(), settings.target_monitor)
+        self.target_monitor.activated.connect(
+            lambda _index: self._host.apply_settings(target_monitor=self.target_monitor.currentData())
+        )
+        form.addRow(T.TARGET_MONITOR, self.target_monitor)
+        self.image_quality = _combo(T.QUALITY_CHOICES, settings.image_quality)
+        self.image_quality.activated.connect(
+            lambda _index: self._host.apply_settings(image_quality=self.image_quality.currentData())
+        )
+        form.addRow(T.IMAGE_QUALITY, self.image_quality)
+        layout.addLayout(form)
+        layout.addSpacing(4)
+
+        self.show_pointer = self._check(T.SHOW_POINTER, settings.show_pointer_effects, "show_pointer_effects")
+        self.show_border = self._check(T.SHOW_BORDER, settings.show_screen_border, "show_screen_border")
+        self.compact = self._check(T.COMPACT, settings.compact_while_working, "compact_while_working")
+        for box in (self.show_pointer, self.show_border, self.compact):
+            layout.addWidget(box)
+        layout.addSpacing(6)
+
+        layout.addWidget(QLabel(T.BLOCKED_WINDOWS))
+        self.blocked_windows = QPlainTextEdit()
+        self.blocked_windows.setPlainText("\n".join(settings.blocked_windows))
+        self.blocked_windows.setTabChangesFocus(True)
+        self.blocked_windows.setMinimumHeight(84)
+        self.blocked_windows.textChanged.connect(self._text_timer.start)
+        layout.addWidget(self.blocked_windows, 1)
+        layout.addWidget(_note(T.BLOCKED_WINDOWS_NOTE))
+        return page
+
+    def _check(self, text: str, checked: bool, field: str) -> QCheckBox:
+        box = QCheckBox(text)
+        box.setChecked(checked)
+        box.toggled.connect(lambda on: self._host.apply_settings(**{field: bool(on)}))
+        return box
+
+    def _monitor_choices(self) -> list[tuple[str, str]]:
+        """"auto" plus one entry per screen, numbered the way the desktop backend numbers them."""
+        current = self._store.get().target_monitor
+        primary = QGuiApplication.primaryScreen()
+        screens = sorted(
+            QGuiApplication.screens(),
+            key=lambda s: (s is not primary, s.geometry().left(), s.geometry().top()),
+        )
+        choices = [("auto", T.MONITOR_AUTO)]
+        for index, screen in enumerate(screens):
+            size = screen.size() * screen.devicePixelRatio()
+            template = T.MONITOR_ITEM_PRIMARY if screen is primary else T.MONITOR_ITEM
+            choices.append((str(index), template.format(number=index + 1, width=round(size.width()), height=round(size.height()))))
+        if current.isdigit() and int(current) >= len(screens):
+            choices.append((current, T.MONITOR_ITEM_MISSING.format(number=int(current) + 1)))
+        return choices
+
+    def _apply_blocked_windows(self) -> None:
+        self._text_timer.stop()
+        entries = [line.strip() for line in self.blocked_windows.toPlainText().splitlines() if line.strip()]
+        if entries != self._store.get().blocked_windows:
+            self._host.apply_settings(blocked_windows=entries)
+
+    # ============================================================== controls
+    def _controls_tab(self, settings: Settings) -> QWidget:
+        page, layout = _page()
+        supported = self._host.hotkeys_supported()
+        self.hotkey_edits: dict[str, QLineEdit] = {}
+        self.hotkey_notes: dict[str, QLabel] = {}
+        for field, title, note in _HOTKEY_FIELDS:
+            layout.addWidget(QLabel(title))
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            edit = QLineEdit(self._hotkey_label(getattr(settings, field)))
+            edit.setEnabled(supported)
+            edit.returnPressed.connect(lambda field=field: self._apply_hotkey(field))
+            button = _button(T.HOTKEY_APPLY, lambda field=field: self._apply_hotkey(field))
+            button.setEnabled(supported)
+            row.addWidget(edit, 1)
+            row.addWidget(button)
+            layout.addLayout(row)
+            self.hotkey_edits[field] = edit
+            self.hotkey_notes[field] = _note(note)
+            layout.addWidget(self.hotkey_notes[field])
+            layout.addSpacing(4)
+        if not supported:
+            layout.addWidget(_note(T.HOTKEY_WINDOWS_ONLY))
+        layout.addSpacing(6)
+
+        on_windows = sys.platform == "win32"
+        self.autostart = QCheckBox(T.AUTOSTART)
+        self.autostart.setEnabled(on_windows)
+        self.autostart.setChecked(on_windows and autostart.is_enabled())
+        self.autostart.clicked.connect(self._apply_autostart)
+        layout.addWidget(self.autostart)
+        self.autostart_note = _note("" if on_windows else T.AUTOSTART_WINDOWS_ONLY)
+        self.autostart_note.setVisible(not on_windows)
+        layout.addWidget(self.autostart_note)
+        layout.addStretch(1)
+        layout.addWidget(_note(T.STOP_HINT))
+        return page
+
+    @staticmethod
+    def _hotkey_label(combo: str) -> str:
+        try:
+            return parse_hotkey(combo).label
+        except HotkeyError:
+            return combo
+
+    @staticmethod
+    def _canonical(combo: str) -> str:
+        try:
+            return parse_hotkey(combo).text
+        except HotkeyError:
+            return ""
+
+    def _apply_hotkey(self, field: str) -> None:
+        edit, note = self.hotkey_edits[field], self.hotkey_notes[field]
+        settings = self._store.get()
+        stored = getattr(settings, field)
+        typed = edit.text().strip()
+        reason = T.HOTKEY_UNUSABLE_TAKEN
+        try:
+            hotkey = parse_hotkey(typed)
+        except HotkeyError as e:
+            hotkey = None
+            reason = T.HOTKEY_UNUSABLE_RESERVED if e.reserved else T.HOTKEY_UNUSABLE_FORMAT
+        if hotkey is not None and hotkey.text == stored:
+            edit.setText(hotkey.label)
+            return
+        usable = hotkey is not None
+        if usable and any(self._canonical(getattr(settings, other)) == hotkey.text for other, _, _ in _HOTKEY_FIELDS if other != field):
+            usable, reason = False, T.HOTKEY_UNUSABLE_SAME
+        if usable and self._host.set_hotkey(field, hotkey.text):
+            edit.setText(hotkey.label)
+            note.setText(T.HOTKEY_OK)
+            _set_tone(note, "ok")
+            return
+        # Not usable: say why, and show the combination that is still in force.
+        attempted = hotkey.label if hotkey is not None else typed
+        note.setText(f"{attempted}: {reason}" if attempted else reason)
+        _set_tone(note, "warn")
+        edit.setText(self._hotkey_label(stored))
+
+    def _apply_autostart(self, on: bool) -> None:
+        try:
+            autostart.set_enabled(bool(on))
+        except (OSError, ValueError) as e:
+            self.autostart_note.setText(T.AUTOSTART_FAILED.format(message=e))
+            _set_tone(self.autostart_note, "warn")
+            self.autostart_note.setVisible(True)
+            self.autostart.setChecked(not on)
+            return
+        self.autostart_note.setVisible(False)
+
+    # ================================================================= voice
+    def _voice_tab(self, settings: Settings) -> QWidget:
+        page, layout = _page()
+        self.voice_missing = _note(T.VOICE_MISSING)
+        self.voice_command = QLineEdit(T.VOICE_INSTALL_COMMAND)
+        self.voice_command.setReadOnly(True)  # selectable, so the command can be copied
+        layout.addWidget(self.voice_missing)
+        layout.addWidget(self.voice_command)
+
+        self.voice_enabled = QCheckBox(T.VOICE_ENABLED)
+        self.voice_enabled.clicked.connect(self._apply_voice_enabled)
+        layout.addWidget(self.voice_enabled)
+        self.voice_auto_send = self._check(T.VOICE_AUTO_SEND, settings.voice_auto_send, "voice_auto_send")
+        layout.addWidget(self.voice_auto_send)
+        layout.addSpacing(4)
+
+        form = _form()
+        self.voice_device = _combo([("", T.VOICE_DEFAULT_DEVICE)], "")
+        self.voice_device.activated.connect(
+            lambda _index: self._host.apply_settings(voice_device=self.voice_device.currentData() or "")
+        )
+        form.addRow(T.VOICE_DEVICE, self.voice_device)
+
+        model_row = QHBoxLayout()
+        model_row.setSpacing(8)
+        self.voice_state = QLabel()
+        self.voice_download = _button(T.VOICE_DOWNLOAD, self._download_voice_model)
+        self.voice_download.setProperty("kind", "primary")
+        self.voice_cancel = _button(T.VOICE_CANCEL, self._cancel_voice_download)
+        self.voice_delete = _button(T.VOICE_DELETE, self._delete_voice_model)
+        model_row.addWidget(self.voice_state, 1)
+        for button in (self.voice_download, self.voice_cancel, self.voice_delete):
+            model_row.addWidget(button)
+        form.addRow(T.VOICE_MODEL, model_row)
+        layout.addLayout(form)
+
+        self.voice_progress = QProgressBar()
+        self.voice_progress.setRange(0, 100)
+        self.voice_progress.setTextVisible(False)
+        self.voice_progress.setFixedHeight(4)
+        layout.addWidget(self.voice_progress)
+        self.voice_message = _note()
+        layout.addWidget(self.voice_message)
+        layout.addStretch(1)
+        layout.addWidget(_note(T.VOICE_PRIVACY))
+        return page
+
+    def _voice_connections(self, voice: "VoiceInput") -> list[tuple[Any, Callable[..., None]]]:
+        return [
+            (voice.state_changed, self._on_voice_state),
+            (voice.progress, self._on_voice_progress),
+            (voice.error, self._on_voice_error),
+        ]
+
+    def _apply_voice_enabled(self, on: bool) -> None:
+        self._host.apply_settings(voice_enabled=bool(on))
+        self.refresh_voice()  # the host has created or shut down the voice input
+
+    def _download_voice_model(self) -> None:
+        if self._voice is not None:
+            self._voice_percent = 0
+            self._voice.download_model()
+
+    def _cancel_voice_download(self) -> None:
+        if self._voice is not None:
+            self._voice.cancel_download()
+
+    def _delete_voice_model(self) -> None:
+        try:
+            from ..voice import models
+
+            models.remove()
+        except Exception as e:
+            self._voice_note = (T.VOICE_DELETE_FAILED.format(message=e), "warn")
+        else:
+            self._voice_note = (T.VOICE_DELETED, "muted")
+            if self._voice is not None:
+                self._voice.prepare()  # lets it notice that the files are gone
+        self._refresh_voice_model()
+
+    def _on_voice_state(self, state: str) -> None:
+        if state in ("downloading", "loading", "listening"):
+            self._voice_note = None  # things moved on: the old message no longer applies
+        self._refresh_voice_model()
+
+    def _on_voice_progress(self, fraction: float) -> None:
+        self._voice_percent = max(0, min(100, round(float(fraction) * 100)))
+        self._refresh_voice_model()
+
+    def _on_voice_error(self, message: str) -> None:
+        self._voice_note = (message, "warn")
+        self._refresh_voice_model()
+
+    def _refresh_voice_model(self) -> None:
+        voice = self._voice
+        state = voice.state if voice is not None else "off"
+        if voice is None:
+            self.voice_state.setText(T.VOICE_OFF_NOTE)
+        else:
+            self.voice_state.setText(T.VOICE_STATE.get(state, state).format(percent=self._voice_percent))
+        self.voice_state.setEnabled(voice is not None)
+        installed = _model_installed()
+        downloading = state == "downloading"
+        self.voice_download.setVisible(voice is not None and state in ("needs_model", "error") and not installed)
+        self.voice_cancel.setVisible(downloading)
+        self.voice_delete.setVisible(voice is not None and state in ("ready", "error") and installed)
+        self.voice_progress.setVisible(downloading)
+        self.voice_progress.setValue(self._voice_percent if downloading else 0)
+        text, tone = self._voice_note or ("", "muted")
+        self.voice_message.setText(text)
+        _set_tone(self.voice_message, tone)
+        self.voice_message.setVisible(bool(text))
+
+    # ================================================================= about
+    def _about_tab(self) -> QWidget:
+        page, layout = _page()
+        title = QLabel(T.ABOUT_VERSION.format(version=__version__))
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+        layout.addSpacing(4)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.selftest_button = _button(T.ABOUT_SELFTEST, self.start_selftest)
+        self.log_button = _button(T.ABOUT_LOG, self._host.open_log)
+        self.copy_button = _button(T.ABOUT_COPY, lambda: QApplication.clipboard().setText(self.report_view.toPlainText()))
+        self.copy_button.setVisible(False)
+        buttons.addWidget(self.selftest_button)
+        buttons.addWidget(self.log_button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.copy_button)
+        layout.addLayout(buttons)
+
+        self.report_view = QPlainTextEdit()
+        self.report_view.setReadOnly(True)
+        self.report_view.setVisible(False)
+        layout.addWidget(self.report_view, 1)
+
+        self.about_notes = QWidget()
+        notes = QVBoxLayout(self.about_notes)
+        notes.setContentsMargins(0, 0, 0, 0)
+        notes.setSpacing(8)
+        notes.addWidget(_note(T.ABOUT_SELFTEST_INTRO))
+        notes.addSpacing(8)
+        notes.addWidget(_note(T.ABOUT_PRIVACY))
+        notes.addStretch(1)
+        layout.addWidget(self.about_notes, 1)
+        return page
+
+    # ============================================================== plumbing
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 (Qt name)
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        if self._text_timer.isActive():
+            self._apply_blocked_windows()  # do not lose text typed just before closing
+        super().hideEvent(event)
+
+    def _frame_margins(self) -> QMargins:
+        handle = self.windowHandle()
+        margins = handle.frameMargins() if handle is not None else QMargins()
+        return margins if not margins.isNull() else FRAME_GUESS
+
+    def _position(self, avoid: QRect | None) -> QPoint:
+        """Top-left of the window frame: beside ``avoid`` when there is room, else centred on its screen."""
+        screen = (QGuiApplication.screenAt(avoid.center()) if avoid is not None else None) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        margins = self._frame_margins()
+        width = self.width() + margins.left() + margins.right()
+        height = self.height() + margins.top() + margins.bottom()
+        if avoid is not None:
+            lowest = area.bottom() + 1 - height
+            top = max(area.top(), min(avoid.bottom() + 1 - height, lowest))
+            for left in (avoid.left() - width - GAP_TO_PANEL, avoid.right() + 1 + GAP_TO_PANEL):
+                if area.left() <= left and left + width <= area.right() + 1:
+                    return QPoint(left, top)
+        centred = QRect(0, 0, width, height)
+        centred.moveCenter(area.center())
+        return QPoint(max(area.left(), centred.left()), max(area.top(), centred.top()))
+
+    def _keep_on_screen(self) -> None:
+        """Pull the window back when its frame hangs over the edge of the screen's work area."""
+        if not self.isVisible():
+            return
+        frame = self.frameGeometry()
+        screen = QGuiApplication.screenAt(frame.center()) or self.screen() or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        x = max(area.left(), min(frame.left(), area.right() + 1 - frame.width()))
+        y = max(area.top(), min(frame.top(), area.bottom() + 1 - frame.height()))
+        if (x, y) != (frame.left(), frame.top()):
+            self.move(x, y)

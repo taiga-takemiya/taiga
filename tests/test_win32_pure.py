@@ -1,0 +1,2493 @@
+"""Windows backend: everything that can be checked without Windows.
+
+Part one tests the pure helpers of ``hayate.desktop.win32`` and ``win_uia``. Part two drives
+the real ``WindowsBackend`` against ``FakeWindows``, an in-memory stand-in for the Win32
+functions it calls. The fake checks every call against ``win32.PROTOTYPES`` with ctypes' own
+argument conversion, so a wrong argument count or type fails here as it would on Windows.
+It encodes how Windows is *believed* to behave; the proof is ``test_windows_backend.py``.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import ctypes
+import json
+import os
+import struct
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any, Callable, Iterator
+
+import pytest
+
+from hayate.desktop import win32, win_uia, windows
+from hayate.desktop.base import BackendError, Rect
+from hayate.desktop.keys import NAMED_KEYS
+from hayate.desktop.windows import WindowsBackend
+
+POINTER_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+
+
+# ============================================================================ part one
+# ------------------------------------------------------------------------- structures
+@pytest.mark.parametrize(
+    "name, size_64, size_32",
+    [
+        ("POINT", 8, 8),
+        ("RECT", 16, 16),
+        ("MOUSEINPUT", 32, 24),
+        ("KEYBDINPUT", 24, 16),
+        ("HARDWAREINPUT", 8, 8),
+        ("INPUT", 40, 28),
+        ("MONITORINFOEXW", 104, 104),
+        ("GUITHREADINFO", 72, 48),
+        ("SHELLEXECUTEINFOW", 112, 60),
+        ("TOKEN_ELEVATION", 4, 4),
+    ],
+)
+def test_structure_sizes_match_windows(name, size_64, size_32):
+    assert ctypes.sizeof(getattr(win32, name)) == (size_64 if POINTER_64 else size_32)
+
+
+@pytest.mark.parametrize(
+    "name, field, offset_64, offset_32",
+    [
+        ("INPUT", "type", 0, 0),
+        ("INPUT", "mi", 8, 4),
+        ("INPUT", "ki", 8, 4),
+        ("MOUSEINPUT", "mouseData", 8, 8),
+        ("MOUSEINPUT", "dwFlags", 12, 12),
+        ("MOUSEINPUT", "dwExtraInfo", 24, 20),
+        ("KEYBDINPUT", "wScan", 2, 2),
+        ("KEYBDINPUT", "dwFlags", 4, 4),
+        ("KEYBDINPUT", "dwExtraInfo", 16, 12),
+        ("MONITORINFOEXW", "rcMonitor", 4, 4),
+        ("MONITORINFOEXW", "dwFlags", 36, 36),
+        ("MONITORINFOEXW", "szDevice", 40, 40),
+        ("GUITHREADINFO", "hwndActive", 8, 8),
+        ("GUITHREADINFO", "hwndFocus", 16, 12),
+        ("GUITHREADINFO", "rcCaret", 56, 32),
+        ("SHELLEXECUTEINFOW", "hwnd", 8, 8),
+        ("SHELLEXECUTEINFOW", "lpFile", 24, 16),
+        ("SHELLEXECUTEINFOW", "nShow", 48, 28),
+        ("SHELLEXECUTEINFOW", "hInstApp", 56, 32),
+        ("SHELLEXECUTEINFOW", "dwHotKey", 88, 48),
+        ("SHELLEXECUTEINFOW", "hProcess", 104, 56),
+    ],
+)
+def test_structure_field_offsets_match_windows(name, field, offset_64, offset_32):
+    assert getattr(getattr(win32, name), field).offset == (offset_64 if POINTER_64 else offset_32)
+
+
+def test_input_builders_fill_the_right_union_member_and_tag_the_event():
+    mouse = win32.mouse_input(win32.MOUSEEVENTF_WHEEL, dx=3, dy=4, data=0xFFFFFF88)
+    assert (mouse.type, mouse.mi.dx, mouse.mi.dy, mouse.mi.mouseData) == (win32.INPUT_MOUSE, 3, 4, 0xFFFFFF88)
+    assert (mouse.mi.dwFlags, mouse.mi.time, mouse.mi.dwExtraInfo) == (0x0800, 0, win32.HAYATE_INPUT_TAG)
+    key = win32.key_input(0x41, 0x1E, win32.KEYEVENTF_KEYUP)
+    assert (key.type, key.ki.wVk, key.ki.wScan, key.ki.dwFlags) == (win32.INPUT_KEYBOARD, 0x41, 0x1E, 0x0002)
+    assert (key.ki.time, key.ki.dwExtraInfo) == (0, win32.HAYATE_INPUT_TAG)
+
+
+def test_pointer_value_masks_negative_handles_to_pointer_width():
+    assert win32.pointer_value(-4) == (0xFFFFFFFFFFFFFFFC if POINTER_64 else 0xFFFFFFFC)
+    assert win32.pointer_value(5) == 5
+
+
+# ------------------------------------------------------------------------------- keys
+VIRTUAL_KEYS = {  # typed in a second time from Microsoft's virtual-key table, on purpose
+    "enter": 0x0D, "esc": 0x1B, "tab": 0x09, "space": 0x20, "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22, "up": 0x26, "down": 0x28, "left": 0x25,
+    "right": 0x27, "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "printscreen": 0x2C, "capslock": 0x14,
+    "numlock": 0x90, "scrolllock": 0x91, "pause": 0x13, "menu": 0x5D, "volumeup": 0xAF, "volumedown": 0xAE,
+    "volumemute": 0xAD, "medianext": 0xB0, "mediaprev": 0xB1, "mediaplaypause": 0xB3, "hankaku_zenkaku": 0x19,
+    "henkan": 0x1C, "muhenkan": 0x1D, "kana": 0x15,
+    **{f"f{number}": 0x6F + number for number in range(1, 25)},
+}  # fmt: skip
+
+EXTENDED_KEYS = {
+    "delete", "insert", "home", "end", "pageup", "pagedown", "up", "down", "left", "right",
+    "win", "menu", "printscreen", "numlock",
+    "volumeup", "volumedown", "volumemute", "medianext", "mediaprev", "mediaplaypause",
+}  # fmt: skip
+
+
+def test_key_table_covers_exactly_the_named_keys():
+    assert set(win32.KEY_TABLE) == set(NAMED_KEYS)
+
+
+def test_key_table_virtual_keys():
+    assert {name: vk for name, (vk, _extended) in win32.KEY_TABLE.items()} == VIRTUAL_KEYS
+    assert VIRTUAL_KEYS["f1"] == 0x70 and VIRTUAL_KEYS["f24"] == 0x87
+
+
+def test_key_table_flags_the_extended_keys():
+    assert {name for name, (_vk, extended) in win32.KEY_TABLE.items() if extended} == EXTENDED_KEYS
+
+
+def test_fixed_key_letters_digits_and_layout_dependent_characters():
+    assert win32.fixed_key("a") == (0x41, False)
+    assert win32.fixed_key("Z") == (0x5A, False)
+    assert win32.fixed_key("0") == (0x30, False)
+    assert win32.fixed_key("9") == (0x39, False)
+    assert win32.fixed_key("left") == (0x25, True)
+    for layout_dependent in ("?", "/", "-", "@", "é", "あ", "", "nosuchkey"):
+        assert win32.fixed_key(layout_dependent) is None
+
+
+def test_every_named_key_and_printable_character_resolves_or_asks_the_layout():
+    for name in NAMED_KEYS:
+        vk, _extended = win32.fixed_key(name)
+        assert 0 < vk < 0xFF
+    for code in range(0x21, 0x7F):
+        fixed = win32.fixed_key(chr(code))
+        assert (fixed is not None) == chr(code).isalnum()
+
+
+def test_scan_overrides_and_modifier_keys():
+    assert win32.SCAN_OVERRIDES == {0x2C: 0x37, 0x13: 0x45}
+    assert win32.MODIFIER_VKS == {"ctrl": (0x11,), "shift": (0x10,), "alt": (0x12,), "win": (0x5B, 0x5C)}
+
+
+def test_split_vk_scan():
+    assert win32.split_vk_scan(-1) is None
+    assert win32.split_vk_scan(0x00BF) == (0xBF, 0)
+    assert win32.split_vk_scan(0x01BF) == (0xBF, 1)
+    assert win32.split_vk_scan(0x0651) == (0x51, 6)
+
+
+# ------------------------------------------------------------------------------ mouse
+@pytest.mark.parametrize("extent", [1024, 1280, 1920, 2560, 3840, 5760, 7680])
+@pytest.mark.parametrize("origin", [0, -1920, -3840, 1280])
+def test_normalize_absolute_lands_on_every_pixel(extent, origin):
+    for x in range(origin, origin + extent):
+        value = win32.normalize_absolute(x, origin, extent)
+        assert 0 <= value <= 65535
+        assert origin + value * extent // 65536 == x  # Windows' mapping back to pixels
+
+
+def test_normalize_absolute_clamps_and_rejects_empty_screens():
+    assert win32.normalize_absolute(-500, 0, 1920) == win32.normalize_absolute(0, 0, 1920)
+    assert win32.normalize_absolute(99999, 0, 1920) == win32.normalize_absolute(1919, 0, 1920)
+    assert win32.normalize_absolute(-5000, -1920, 5760) == win32.normalize_absolute(-1920, -1920, 5760)
+    with pytest.raises(ValueError):
+        win32.normalize_absolute(0, 0, 0)
+
+
+def test_scroll_events_encode_signed_wheel_amounts():
+    assert win32.scroll_events(0, 1) == [(win32.MOUSEEVENTF_WHEEL, 0xFFFFFF88)]  # down = -120
+    assert win32.scroll_events(0, -1) == [(win32.MOUSEEVENTF_WHEEL, 120)]
+    assert win32.scroll_events(1, 0) == [(win32.MOUSEEVENTF_HWHEEL, 120)]
+    assert win32.scroll_events(-2, 0) == [(win32.MOUSEEVENTF_HWHEEL, 0xFFFFFF10)]  # left = -240
+    assert win32.scroll_events(1, 3) == [(win32.MOUSEEVENTF_WHEEL, 0xFFFFFE98), (win32.MOUSEEVENTF_HWHEEL, 120)]
+    assert win32.scroll_events(0, 0) == []
+    assert (win32.MOUSEEVENTF_WHEEL, win32.MOUSEEVENTF_HWHEEL, win32.WHEEL_DELTA) == (0x0800, 0x1000, 120)
+
+
+def test_button_flags_follow_the_swap_setting():
+    assert win32.button_flags("left", False) == (0x0002, 0x0004)
+    assert win32.button_flags("right", False) == (0x0008, 0x0010)
+    assert win32.button_flags("middle", False) == (0x0020, 0x0040)
+    assert win32.button_flags("left", True) == win32.button_flags("right", False)
+    assert win32.button_flags("right", True) == win32.button_flags("left", False)
+    assert win32.button_flags("middle", True) == win32.button_flags("middle", False)
+    with pytest.raises(BackendError):
+        win32.button_flags("side", False)
+
+
+# ------------------------------------------------------------------------------- text
+def test_text_to_events_ascii_and_japanese():
+    assert win32.text_to_events("Hi") == [("unicode", 0x48), ("unicode", 0x69)]
+    assert win32.text_to_events("日本語") == [("unicode", 0x65E5), ("unicode", 0x672C), ("unicode", 0x8A9E)]
+
+
+def test_text_to_events_splits_astral_characters_into_surrogates():
+    assert win32.text_to_events("😀") == [("unicode", 0xD83D), ("unicode", 0xDE00)]
+    assert win32.text_to_events("a𠮷b") == [("unicode", 0x61), ("unicode", 0xD842), ("unicode", 0xDFB7), ("unicode", 0x62)]
+
+
+def test_text_to_events_newlines_and_tabs_are_keys():
+    enter, tab = ("vk", 0x0D), ("vk", 0x09)
+    assert win32.text_to_events("a\nb") == [("unicode", 0x61), enter, ("unicode", 0x62)]
+    assert win32.text_to_events("a\r\nb") == [("unicode", 0x61), enter, ("unicode", 0x62)]
+    assert win32.text_to_events("a\rb") == [("unicode", 0x61), ("unicode", 0x62)]
+    assert win32.text_to_events("\n\n") == [enter, enter]
+    assert win32.text_to_events("\r\n\r\n") == [enter, enter]
+    assert win32.text_to_events("x\ty") == [("unicode", 0x78), tab, ("unicode", 0x79)]
+
+
+def test_text_to_events_drops_control_characters_but_keeps_format_characters():
+    assert win32.text_to_events("a\x16\x03\x00\x1b\x7fb") == [("unicode", 0x61), ("unicode", 0x62)]
+    assert win32.text_to_events("\u200d") == [("unicode", 0x200D)]  # zero-width joiner of emoji sequences
+    assert win32.text_to_events("") == []
+
+
+def test_batch_text_events_respects_the_limit_and_surrogate_pairs():
+    events = win32.text_to_events("ab😀cd😀")
+    batches = list(win32.batch_text_events(events, 3))
+    assert [len(batch) for batch in batches] == [2, 3, 3]  # the first chunk stops before the pair
+    assert [event for batch in batches for event in batch] == events
+    for batch in batches:
+        assert not 0xD800 <= batch[-1][1] <= 0xDBFF
+    assert list(win32.batch_text_events(events, 100)) == [events]
+    assert list(win32.batch_text_events([], 100)) == []
+    assert [len(batch) for batch in win32.batch_text_events(win32.text_to_events("😀😀"), 1)] == [1, 1, 1, 1]
+
+
+def test_utf16_until_nul():
+    assert win32.utf16_until_nul("\\\\.\\DISPLAY1\0\0\0".encode("utf-16-le")) == "\\\\.\\DISPLAY1"
+    assert win32.utf16_until_nul("日本語😀\0garbage".encode("utf-16-le")) == "日本語😀"
+    assert win32.utf16_until_nul("no terminator".encode("utf-16-le")) == "no terminator"
+    assert win32.utf16_until_nul("odd".encode("utf-16-le") + b"\x41") == "odd"
+    assert win32.utf16_until_nul(b"\x3d\xd8" + "x".encode("utf-16-le")) == "\ufffdx"  # lone surrogate
+    assert win32.utf16_until_nul(b"") == ""
+
+
+# ---------------------------------------------------------------------------- windows
+def test_is_app_window_filter():
+    def listed(**changes: Any) -> bool:
+        window = {"visible": True, "owned": False, "ex_style": 0, "cloaked": False, "class_name": "Notepad"}
+        return win32.is_app_window(**{**window, **changes})
+
+    assert listed()
+    assert not listed(visible=False)
+    assert not listed(owned=True)
+    assert not listed(cloaked=True)
+    assert not listed(ex_style=win32.WS_EX_TOOLWINDOW)
+    assert listed(ex_style=win32.WS_EX_TOOLWINDOW | win32.WS_EX_APPWINDOW)
+    assert listed(ex_style=win32.WS_EX_APPWINDOW)
+    assert listed(ex_style=-0x80000000 | win32.WS_EX_APPWINDOW)  # GetWindowLongW returns a signed LONG
+    for shell_class in ("Windows.UI.Core.CoreWindow", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        assert not listed(class_name=shell_class)
+    assert listed(class_name="ApplicationFrameWindow")
+
+
+# ---------------------------------------------------------------------------- opening
+START_MENU = [
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Word.lnk",
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Excel.lnk",
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Accessories\Wordpad.lnk",
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk",
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk",
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Visual Studio 2022.lnk",
+    r"C:\Users\someone\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Word.lnk",
+    r"C:\Users\someone\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\秀丸エディタ.lnk",
+    r"C:\Users\someone\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\LINE.lnk",
+]
+
+
+def _shortcuts(query: str) -> list[str]:
+    return [path for _name, path in win32.match_apps(query, win32.shortcut_entries(START_MENU))]
+
+
+def test_shortcut_entries_use_the_file_stem_as_name():
+    assert win32.shortcut_entries(START_MENU[:1]) == [("Word", START_MENU[0])]
+    assert win32.shortcut_entries(["C:/Start Menu/Programs/Paint.NET.lnk"]) == [("Paint.NET", "C:/Start Menu/Programs/Paint.NET.lnk")]
+
+
+def test_match_apps_prefers_an_exact_name_ignoring_case():
+    assert _shortcuts("word") == [START_MENU[0]]  # not Wordpad, and the first of the two Word shortcuts
+    assert _shortcuts("EXCEL") == [START_MENU[1]]
+    assert _shortcuts("  Line ") == [START_MENU[8]]
+
+
+def test_match_apps_then_takes_a_unique_prefix_or_substring():
+    assert _shortcuts("wordp") == [START_MENU[2]]
+    assert _shortcuts("chrome") == [START_MENU[3]]
+    assert _shortcuts("秀丸") == [START_MENU[7]]
+    assert _shortcuts("エディタ") == [START_MENU[7]]
+
+
+def test_match_apps_reports_every_candidate_when_ambiguous():
+    assert _shortcuts("visual studio") == [START_MENU[4], START_MENU[5]]
+    assert _shortcuts("o") == [START_MENU[i] for i in (0, 2, 3, 4, 5)]  # no prefix match: all that contain it
+    assert _shortcuts("nothing like this") == []
+    assert _shortcuts("") == [] and _shortcuts("   ") == []
+
+
+def test_match_apps_exact_only():
+    entries = win32.shortcut_entries(START_MENU)
+    assert win32.match_apps("WORD", entries, exact=True) == [("Word", START_MENU[0])]
+    assert win32.match_apps("wordp", entries, exact=True) == []
+    assert win32.match_apps("chrome", entries, exact=True) == []
+
+
+def test_match_apps_ignores_character_width():
+    entries = [("メモ帳", "notepad"), ("電卓", "calc"), ("Ｅｘｃｅｌ", "excel"), ("ﾒﾓ", "memo")]
+    assert win32.match_apps("メモ帳", entries) == [("メモ帳", "notepad")]
+    assert win32.match_apps("excel", entries) == [("Ｅｘｃｅｌ", "excel")]
+    assert win32.match_apps("Ｅｘｃｅｌ", entries) == [("Ｅｘｃｅｌ", "excel")]
+    assert win32.match_apps("メモ", entries) == [("ﾒﾓ", "memo")]  # exact once half-width kana are folded
+    assert win32.match_apps("電", entries) == [("電卓", "calc")]
+
+
+def _start_apps_output(listed: Any) -> bytes:
+    return base64.b64encode(json.dumps(listed, ensure_ascii=False).encode("utf-8")) + b"\r\n"
+
+
+def test_parse_start_apps():
+    listed = [
+        {"Name": "メモ帳", "AppID": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"},
+        {"Name": "電卓", "AppID": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},
+        {"Name": "", "AppID": "x"},
+        {"Name": "no id"},
+        "junk",
+    ]
+    expected = [
+        ("メモ帳", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+        ("電卓", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+    ]
+    assert win32.parse_start_apps(_start_apps_output(listed)) == expected
+    assert win32.parse_start_apps(_start_apps_output(listed[0])) == expected[:1]  # one app: no list
+    assert win32.parse_start_apps(_start_apps_output({"value": listed, "Count": 5})) == expected
+    wrapped = _start_apps_output(listed)
+    assert win32.parse_start_apps(wrapped[:40] + b"\r\n" + wrapped[40:]) == expected  # wrapped lines
+
+
+@pytest.mark.parametrize("output", [b"", b"\r\n", b"Get-StartApps : not recognized", b"bm90IGpzb24=", b"/w==", b"NDI="])
+def test_parse_start_apps_tolerates_garbage(output):
+    assert win32.parse_start_apps(output) == []
+
+
+def test_start_apps_command_is_plain_ascii_without_quotes():
+    assert win32.START_APPS_COMMAND.isascii() and '"' not in win32.START_APPS_COMMAND
+    assert "Get-StartApps | ConvertTo-Json -Compress" in win32.START_APPS_COMMAND
+
+
+def test_shell_error_messages_and_not_found_class():
+    assert win32.NOT_FOUND_ERRORS == {2, 3, 123, 161}
+    assert win32.shell_error_message("x.zzz", 1155) == "No program is associated with 'x.zzz'."
+    assert win32.shell_error_message("C:\\secret", 5) == "Windows denied access to 'C:\\\\secret'."
+    assert win32.shell_error_message("setup.exe", 1223) == "Opening 'setup.exe' was cancelled."
+    assert win32.shell_error_message("thing", 31) == "Windows could not open 'thing' (error 31)."
+
+
+# --------------------------------------------------------------------------------- UIA
+def test_control_type_roles():
+    expected = {
+        50000: "Button", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit", 50005: "Hyperlink", 50007: "ListItem",
+        50011: "MenuItem", 50019: "TabItem", 50020: "Text", 50024: "TreeItem", 50025: "Custom", 50030: "Document",
+        50031: "SplitButton", 50032: "Window", 50033: "Pane",
+    }  # fmt: skip
+    for control_type, role in expected.items():
+        assert win_uia.role_for_control_type(control_type) == role
+    assert sorted(win_uia.CONTROL_TYPE_ROLES) == list(range(50000, 50041))
+    assert len(set(win_uia.CONTROL_TYPE_ROLES.values())) == 41
+    for unknown in (0, 49999, 50041, 60000, -1):
+        assert win_uia.role_for_control_type(unknown) == ""
+
+
+def test_roles_are_the_ones_the_safety_policy_compares_against():
+    roles = {role.lower() for role in win_uia.CONTROL_TYPE_ROLES.values()}
+    assert {"button", "splitbutton", "hyperlink", "menuitem", "listitem", "tabitem", "treeitem", "custom", "text"} <= roles
+
+
+def test_wants_parent_only_for_unnamed_passive_elements():
+    assert win_uia.wants_parent("Image", "") and win_uia.wants_parent("", "") and win_uia.wants_parent("Text", "")
+    assert not win_uia.wants_parent("Text", "OK")
+    assert not win_uia.wants_parent("Button", "")
+    assert win_uia.ACTIONABLE_ROLES.isdisjoint(win_uia.PASSIVE_ROLES)
+    assert (win_uia.ACTIONABLE_ROLES | win_uia.PASSIVE_ROLES) - {""} <= set(win_uia.CONTROL_TYPE_ROLES.values())
+
+
+# ------------------------------------------------------------------- off-Windows guard
+@pytest.mark.skipif(sys.platform == "win32", reason="checks the behaviour off Windows")
+def test_backend_refuses_to_start_off_windows_without_touching_win32():
+    with pytest.raises(BackendError, match="only runs on Windows"):
+        WindowsBackend()
+    with pytest.raises(BackendError, match="only runs on Windows"):
+        win32.user32()
+    assert win32.ensure_dpi_awareness() == "unaware"
+    assert win_uia.create_client() is None
+
+
+# ------------------------------------------------------------------------- prototypes
+MODULES = {name: Path(module.__file__) for name, module in (("win32", win32), ("windows", windows), ("win_uia", win_uia))}
+
+
+def _library_of(node: ast.expr) -> str | None:
+    """The DLL an expression evaluates to: ``self._user32``, ``win32.user32()``, ``user32()`` or a local alias."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+        name = node.attr.lstrip("_")
+    elif isinstance(node, ast.Call) and not node.args:
+        function = node.func
+        name = function.attr if isinstance(function, ast.Attribute) else getattr(function, "id", "")
+    elif isinstance(node, ast.Name):
+        name = node.id
+    else:
+        return None
+    return name if name in win32.PROTOTYPES else None
+
+
+def _functions_called_in_source() -> set[tuple[str, str]]:
+    called = set()
+    for path in MODULES.values():
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Attribute):
+                library = _library_of(node.value)
+                if library is not None:
+                    called.add((library, node.attr))
+    return called
+
+
+def test_every_win32_function_in_the_source_has_a_prototype_and_none_is_unused():
+    declared = {(library, function) for library, functions in win32.PROTOTYPES.items() for function in functions}
+    assert _functions_called_in_source() == declared
+
+
+def test_prototypes_use_fixed_width_ctypes_types():
+    simple = (ctypes._SimpleCData, ctypes.Structure, ctypes._Pointer, ctypes._CFuncPtr)
+    for functions in win32.PROTOTYPES.values():
+        for restype, argtypes in functions.values():
+            assert restype is None or issubclass(restype, simple)
+            assert isinstance(argtypes, tuple) and all(issubclass(argtype, simple) for argtype in argtypes)
+    assert set(win32.PROTOTYPES) == {"user32", "kernel32", "advapi32", "shell32", "shcore", "dwmapi", "imm32", "ole32"}
+
+
+# ============================================================================ part two
+E_ACCESSDENIED = 0x80070005
+RPC_E_CHANGED_MODE = 0x80010106
+VK_OEM_2 = 0xBF  # the "/?" key of the US layout
+
+
+def _plain(argtype: Any, value: Any) -> Any:
+    """What the C function would receive, for the simple cases the fake compares."""
+    if isinstance(value, ctypes._SimpleCData):
+        value = value.value
+    if argtype is ctypes.c_void_p and value is None:
+        return 0
+    return value
+
+
+def _returned(restype: Any, value: Any) -> Any:
+    """What ctypes would hand back: None for a NULL pointer, wrapped integers otherwise."""
+    if restype is None:
+        return None
+    if restype is ctypes.c_void_p:
+        return int(value or 0) or None
+    return restype(value).value
+
+
+class FakeLibrary:
+    """One DLL of ``FakeWindows``; calls are validated against ``win32.PROTOTYPES``."""
+
+    def __init__(self, name: str, owner: "FakeWindows") -> None:
+        self._name = name
+        self._owner = owner
+
+    def __getattr__(self, function: str) -> Callable[..., Any]:
+        if function.startswith("_") or function in self._owner.missing:
+            raise AttributeError(function)  # like a DLL that does not export it
+        restype, argtypes = win32.PROTOTYPES[self._name][function]
+        implementation = getattr(self._owner, function)
+
+        def call(*args: Any) -> Any:
+            assert len(args) == len(argtypes), f"{function} takes {len(argtypes)} arguments, got {len(args)}"
+            for argtype, value in zip(argtypes, args):
+                argtype.from_param(value)  # raises exactly when ctypes would on Windows
+            self._owner.calls.append(function)
+            return _returned(restype, implementation(*(_plain(t, v) for t, v in zip(argtypes, args))))
+
+        return call
+
+
+class FakeClock:
+    """Virtual time: sleeping advances it instantly and fires what was scheduled."""
+
+    def __init__(self) -> None:
+        self.now = 5000.0
+        self._timers: list[tuple[float, Callable[[], None]]] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        due = [timer for timer in self._timers if timer[0] <= self.now]
+        self._timers = [timer for timer in self._timers if timer[0] > self.now]
+        for _when, action in due:
+            action()
+
+    def after(self, delay: float, action: Callable[[], None]) -> None:
+        self._timers.append((self.now + delay, action))
+
+
+@dataclass
+class FakeWindow:
+    handle: int
+    title: str = ""
+    class_name: str = "AppWindow"
+    pid: int = 4000
+    thread: int = 40
+    rect: tuple[int, int, int, int] = (100, 100, 900, 700)  # left, top, right, bottom
+    visible: bool = True
+    owner: int = 0
+    parent: int = 0
+    ex_style: int = 0
+    cloaked: bool = False
+    minimized: bool = False
+    maximized: bool = False
+    hung: bool = False
+    dwm_bounds: bool = True
+
+
+@dataclass
+class FakeProcess:
+    path: str
+    elevated: bool = False
+    deny_open: bool = False
+    deny_token: bool = False
+
+
+@dataclass
+class FakeMonitor:
+    rect: tuple[int, int, int, int]
+    primary: bool = False
+    dpi: int = 96
+    name: str = "\\\\.\\DISPLAY1"
+
+
+@dataclass
+class FakeIme:
+    open: bool = True
+    hung: bool = False
+
+
+class FakeWindows:
+    """In-memory Windows with just enough behaviour for the backend's control flow."""
+
+    def __init__(self) -> None:
+        self.clock = FakeClock()
+        self.missing: set[str] = set()  # functions this "Windows version" does not export
+        self.calls: list[str] = []
+        self.timeline: list[tuple] = []  # injected events and the calls whose order matters
+        self.batches: list[int] = []  # number of events per SendInput call
+        self._errors = threading.local()
+        self._next_handle = 0x5000
+        self.handles: dict[int, tuple[str, int]] = {}
+        self.build = 22631
+        # screen and pointer
+        self.virtual = (0, 0, 1920, 1080)  # x, y, width, height
+        self.monitors = {0x10001: FakeMonitor((0, 0, 1920, 1080), primary=True)}
+        self.cursor = (640, 360)
+        self.cursor_error = 0  # extra pixels an absolute move lands off by
+        self.swap_buttons = False
+        self.secure_desktop = False  # lock screen / UAC prompt has the input
+        self.desktop_name = "Default"
+        self.dpi = "unaware"
+        self.dpi_frozen = False
+        # keyboard
+        self.user_down: set[int] = set()
+        self.injected_down: set[int] = set()
+        self.typed: list[int] = []
+        self.layout = 0x04090409
+        self.layout_keys = {"/": 0x00BF, "?": 0x01BF, "-": 0x00BD, "!": 0x0131, "{": 0x06DB}
+        self.scan_codes = {0x10: 0x2A, 0x11: 0x1D, 0x12: 0x38, 0x0D: 0x1C, 0x09: 0x0F, 0x41: 0x1E, 0x25: 0x4B, VK_OEM_2: 0x35}
+        self.input_limit: int | None = None  # SendInput accepts at most this many events
+        self.imes: dict[int, FakeIme] = {}
+        self.ime_of_window: dict[int, int] = {}
+        self.focus = 0
+        # windows and processes
+        self.own_pid = os.getpid()
+        self.own_thread = 77
+        self.processes = {self.own_pid: FakeProcess(r"C:\Python\python.exe")}
+        self.windows: dict[int, FakeWindow] = {}
+        self.z_order: list[int] = []
+        self.foreground = 0
+        self.foreground_rule = "allow"  # "allow", "alt", "attach" or "deny"
+        self.null_foreground_polls = 0  # GetForegroundWindow answers NULL this many times first
+        self.alt_pressed = False
+        self.attached: set[int] = set()
+        # clipboard
+        self.heap: dict[int, Any] = {}
+        self.locks: dict[int, int] = {}
+        self.clipboard: dict[int, int] = {}
+        self.clipboard_open = False
+        self.clipboard_busy = 0  # OpenClipboard fails this many times first
+        self.formats: dict[str, int] = {}
+        self.refused_formats: set[int] = set()
+        # shell
+        self.shell_results: dict[str, int] = {}
+        self.opened: list[str] = []
+        self.shell_gate: threading.Event | None = None
+        self.apartments: dict[int, int] = {}
+
+    def libraries(self) -> dict[str, FakeLibrary]:
+        return {name: FakeLibrary(name, self) for name in win32.PROTOTYPES}
+
+    # ---------------------------------------------------------------------- helpers
+    def get_last_error(self) -> int:
+        return getattr(self._errors, "code", 0)
+
+    def _fail(self, code: int) -> int:
+        self._errors.code = code
+        return 0
+
+    def _handle(self, kind: str, value: int = 0) -> int:
+        self._next_handle += 4
+        self.handles[self._next_handle] = (kind, value)
+        return self._next_handle
+
+    def add_window(self, handle: int, title: str = "", **attributes: Any) -> FakeWindow:
+        window = FakeWindow(handle, title, **attributes)
+        self.windows[handle] = window
+        if not window.parent:
+            self.z_order.append(handle)
+        self.processes.setdefault(window.pid, FakeProcess(rf"C:\Apps\app{window.pid}.exe"))
+        return window
+
+    def activate(self, handle: int) -> None:
+        self.foreground = handle
+        root = self.GetAncestor(handle, win32.GA_ROOTOWNER)
+        self.z_order.remove(root)
+        self.z_order.insert(0, root)
+
+    def typed_text(self) -> str:
+        return struct.pack(f"<{len(self.typed)}H", *self.typed).decode("utf-16-le")
+
+    def keys(self) -> list[tuple]:
+        return [event for event in self.timeline if event[0] in ("key", "char")]
+
+    def mouse(self) -> list[tuple]:
+        return [event for event in self.timeline if event[0] == "mouse"]
+
+    def put_text(self, text: str) -> None:
+        """Another program copied ``text``."""
+        data = text.encode("utf-16-le") + b"\0\0"
+        block = self.GlobalAlloc(win32.GMEM_MOVEABLE, len(data))
+        ctypes.memmove(ctypes.addressof(self.heap[block]), data, len(data))
+        self.clipboard = {win32.CF_UNICODETEXT: block}
+
+    def clipboard_bytes(self, clipboard_format: int) -> bytes:
+        return bytes(self.heap[self.clipboard[clipboard_format]])
+
+    def assert_clean(self) -> None:
+        assert not self.handles, f"leaked handles: {self.handles}"
+        assert not self.clipboard_open, "the clipboard was left open"
+        assert not any(self.locks.values()), "a memory block was left locked"
+        assert set(self.heap) == set(self.clipboard.values()), "leaked or lost clipboard memory"
+        assert not self.attached, "threads were left attached"
+        assert not self.injected_down, f"keys were left down: {self.injected_down}"
+
+    # ----------------------------------------------------------------- user32: input
+    def SendInput(self, count: int, events: Any, size: int) -> int:
+        assert size == ctypes.sizeof(win32.INPUT) and count == len(events) and count > 0
+        if self.secure_desktop:
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        accepted = count if self.input_limit is None else min(count, self.input_limit)
+        self.batches.append(accepted)
+        for index in range(accepted):
+            self._inject(events[index])
+        return accepted
+
+    def _inject(self, event: win32.INPUT) -> None:
+        if event.type == win32.INPUT_MOUSE:
+            mouse = event.mi
+            assert mouse.dwExtraInfo == win32.HAYATE_INPUT_TAG and mouse.time == 0
+            if mouse.dwFlags & win32.MOUSEEVENTF_ABSOLUTE:
+                assert mouse.dwFlags == win32.MOUSEEVENTF_MOVE | win32.MOUSEEVENTF_ABSOLUTE | win32.MOUSEEVENTF_VIRTUALDESK
+                left, top, width, height = self.virtual
+                self.cursor = (left + mouse.dx * width // 65536 + self.cursor_error, top + mouse.dy * height // 65536)
+            elif mouse.dwFlags & win32.MOUSEEVENTF_MOVE:
+                self.cursor = (self.cursor[0] + mouse.dx, self.cursor[1] + mouse.dy)
+            self.timeline.append(("mouse", mouse.dwFlags, mouse.dx, mouse.dy, mouse.mouseData))
+            return
+        assert event.type == win32.INPUT_KEYBOARD
+        key = event.ki
+        assert key.dwExtraInfo == win32.HAYATE_INPUT_TAG and key.time == 0
+        direction = "up" if key.dwFlags & win32.KEYEVENTF_KEYUP else "down"
+        if key.dwFlags & win32.KEYEVENTF_UNICODE:
+            assert key.wVk == 0 and not key.dwFlags & win32.KEYEVENTF_EXTENDEDKEY
+            if direction == "down":
+                self.typed.append(key.wScan)
+            self.timeline.append(("char", key.wScan, direction))
+            return
+        assert key.wVk != 0
+        if direction == "down":
+            self.injected_down.add(key.wVk)
+            self.alt_pressed = self.alt_pressed or key.wVk == win32.VK_MENU
+            if key.wVk in (win32.VK_RETURN, win32.VK_TAB):
+                self.typed.append({win32.VK_RETURN: 0x0A, win32.VK_TAB: 0x09}[key.wVk])
+        else:
+            self.injected_down.discard(key.wVk)
+        self.timeline.append(("key", key.wVk, direction, key.wScan, bool(key.dwFlags & win32.KEYEVENTF_EXTENDEDKEY)))
+
+    def GetCursorPos(self, point: Any) -> int:
+        if self.secure_desktop:
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        point._obj.x, point._obj.y = self.cursor
+        return 1
+
+    def SetCursorPos(self, x: int, y: int) -> int:
+        self.cursor = (x, y)
+        self.timeline.append(("SetCursorPos", x, y))
+        return 1
+
+    def GetSystemMetrics(self, index: int) -> int:
+        left, top, width, height = self.virtual
+        return {76: left, 77: top, 78: width, 79: height, 23: int(self.swap_buttons)}[index]
+
+    def GetAsyncKeyState(self, vk: int) -> int:
+        return 0x8000 if vk in self.user_down or vk in self.injected_down else 0
+
+    def MapVirtualKeyExW(self, code: int, map_type: int, layout: int) -> int:
+        assert map_type == win32.MAPVK_VK_TO_VSC and layout == self.layout
+        return self.scan_codes.get(code, 0x100 | (code & 0x3F))  # the backend must keep only the low byte
+
+    def VkKeyScanExW(self, char: int, layout: int) -> int:
+        assert layout == self.layout
+        return self.layout_keys.get(chr(char), -1)
+
+    def GetKeyboardLayout(self, thread: int) -> int:
+        return self.layout if thread in (0, self.own_thread) or self.layout_known(thread) else 0
+
+    def layout_known(self, thread: int) -> bool:
+        return any(window.thread == thread and window.class_name != "ConsoleWindowClass" for window in self.windows.values())
+
+    def GetGUIThreadInfo(self, thread: int, info: Any) -> int:
+        assert thread == 0 and info._obj.cbSize == ctypes.sizeof(win32.GUITHREADINFO)
+        if not self.foreground:
+            return 0
+        info._obj.hwndFocus = self.focus or None
+        return 1
+
+    def SendMessageTimeoutW(self, window: int, message: int, wparam: int, lparam: int, flags: int, timeout: int, result: Any) -> int:
+        assert flags == win32.SMTO_ABORTIFHUNG and timeout > 0
+        if message == win32.WM_NULL:
+            assert (wparam, lparam) == (0, 0)
+            return 0 if self.windows[window].hung else 1
+        assert message == win32.WM_IME_CONTROL and timeout == 100
+        ime = self.imes[window]
+        if ime.hung:
+            return 0
+        if wparam == win32.IMC_GETOPENSTATUS:
+            result._obj.value = int(ime.open)
+        else:
+            assert wparam == win32.IMC_SETOPENSTATUS and lparam in (0, 1)
+            ime.open = bool(lparam)
+            self.timeline.append(("ime", "open" if lparam else "close"))
+        return 1
+
+    # --------------------------------------------------------------- user32: windows
+    def EnumWindows(self, callback: Any, data: int) -> int:
+        for handle in list(self.z_order):
+            if not callback(handle, data):
+                break
+        return 1
+
+    def GetForegroundWindow(self) -> int:
+        if self.null_foreground_polls > 0:
+            self.null_foreground_polls -= 1
+            return 0
+        return 0 if self.secure_desktop else self.foreground
+
+    def SetForegroundWindow(self, window: int) -> int:
+        self.timeline.append(("SetForegroundWindow", window))
+        allowed = {
+            "allow": True,
+            "alt": self.alt_pressed,
+            "attach": bool(self.attached),
+            "deny": False,
+        }[self.foreground_rule]
+        if allowed:
+            self.clock.after(0.05, lambda: self.activate(window))  # activation is not instantaneous
+        return int(allowed)
+
+    def BringWindowToTop(self, window: int) -> int:
+        self.timeline.append(("BringWindowToTop", window))
+        return 1
+
+    def AttachThreadInput(self, attach: int, attach_to: int, on: int) -> int:
+        assert attach == self.own_thread and attach_to not in (0, self.own_thread)
+        if on:
+            assert attach_to not in self.attached
+            self.attached.add(attach_to)
+        else:
+            self.attached.remove(attach_to)
+        self.timeline.append(("AttachThreadInput", attach_to, bool(on)))
+        return 1
+
+    def ShowWindowAsync(self, window: int, command: int) -> int:
+        assert command == win32.SW_RESTORE
+        self.clock.after(0.1, lambda: setattr(self.windows[window], "minimized", False))
+        return 1
+
+    def WindowFromPoint(self, point: win32.POINT) -> int:
+        for handle in self.z_order:
+            window = self.windows[handle]
+            left, top, right, bottom = window.rect
+            if window.visible and not window.minimized and left <= point.x < right and top <= point.y < bottom:
+                return handle
+        return 0
+
+    def GetWindowThreadProcessId(self, window: int, pid: Any) -> int:
+        found = self.windows.get(window)
+        if found is None:
+            return 0
+        if pid is not None:
+            pid._obj.value = found.pid
+        return found.thread
+
+    def GetAncestor(self, window: int, kind: int) -> int:
+        assert kind == win32.GA_ROOTOWNER
+        found = self.windows[window]
+        while found.owner or found.parent:
+            found = self.windows[found.owner or found.parent]
+        return found.handle
+
+    def GetWindow(self, window: int, command: int) -> int:
+        assert command == win32.GW_OWNER
+        return self.windows[window].owner
+
+    def FindWindowExW(self, parent: int, after: int, class_name: str, title: Any) -> int:
+        assert after == 0 and title is None
+        for window in self.windows.values():
+            if window.parent == parent and window.class_name == class_name:
+                return window.handle
+        return 0
+
+    def IsWindow(self, window: int) -> int:
+        return int(window in self.windows)
+
+    def IsWindowVisible(self, window: int) -> int:
+        return int(self.windows[window].visible)
+
+    def IsIconic(self, window: int) -> int:
+        return int(self.windows[window].minimized)
+
+    def IsZoomed(self, window: int) -> int:
+        return int(self.windows[window].maximized)
+
+    def GetWindowLongW(self, window: int, index: int) -> int:
+        assert index == win32.GWL_EXSTYLE
+        return self.windows[window].ex_style
+
+    def GetClassNameW(self, window: int, buffer: Any, size: int) -> int:
+        assert size == len(buffer)
+        buffer.value = self.windows[window].class_name[: size - 1]
+        return len(buffer.value)
+
+    def InternalGetWindowText(self, window: int, buffer: Any, size: int) -> int:
+        assert size == len(buffer)
+        buffer.value = self.windows[window].title[: size - 1]
+        return len(buffer.value)
+
+    def GetWindowRect(self, window: int, rect: Any) -> int:
+        left, top, right, bottom = self.windows[window].rect
+        rect._obj.left, rect._obj.top = left - 7, top  # includes the invisible resize border
+        rect._obj.right, rect._obj.bottom = right + 7, bottom + 7
+        return 1
+
+    # ------------------------------------------------------ user32: monitors and DPI
+    def EnumDisplayMonitors(self, dc: int, clip: Any, callback: Any, data: int) -> int:
+        assert dc == 0 and clip is None and data == 0
+        for handle in self.monitors:
+            assert callback(handle, None, None, data) == 1
+        return 1
+
+    def GetMonitorInfoW(self, monitor: int, info: Any) -> int:
+        target = info._obj
+        assert target.cbSize == ctypes.sizeof(win32.MONITORINFOEXW)
+        found = self.monitors[monitor]
+        target.rcMonitor = win32.RECT(*found.rect)
+        target.rcWork = win32.RECT(*found.rect)
+        target.dwFlags = win32.MONITORINFOF_PRIMARY if found.primary else 0
+        for index, unit in enumerate(struct.unpack(f"<{len(found.name)}H", found.name.encode("utf-16-le"))):
+            target.szDevice[index] = unit
+        return 1
+
+    _CONTEXTS = {"unaware": 0x6010, "system": 0x9011, "per_monitor": 0x12, "per_monitor_v2": 0x22}
+
+    def SetProcessDpiAwarenessContext(self, context: int) -> int:
+        assert context == win32.pointer_value(-4)
+        if self.dpi_frozen:
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        self.dpi, self.dpi_frozen = "per_monitor_v2", True
+        return 1
+
+    def GetThreadDpiAwarenessContext(self) -> int:
+        return self._CONTEXTS[self.dpi]
+
+    def AreDpiAwarenessContextsEqual(self, first: int, second: int) -> int:
+        assert second == win32.pointer_value(-4)
+        return int(first == self._CONTEXTS["per_monitor_v2"])
+
+    def GetAwarenessFromDpiAwarenessContext(self, context: int) -> int:
+        return {0x6010: 0, 0x9011: 1, 0x12: 2, 0x22: 2}[context]
+
+    def SetProcessDPIAware(self) -> int:
+        if self.dpi_frozen:
+            return 0
+        self.dpi, self.dpi_frozen = "system", True
+        return 1
+
+    def IsProcessDPIAware(self) -> int:
+        return int(self.dpi != "unaware")
+
+    # ------------------------------------------------------------- user32: clipboard
+    def OpenClipboard(self, owner: int) -> int:
+        assert owner == 0
+        if self.clipboard_busy > 0:
+            self.clipboard_busy -= 1
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        assert not self.clipboard_open
+        self.clipboard_open = True
+        return 1
+
+    def CloseClipboard(self) -> int:
+        assert self.clipboard_open
+        self.clipboard_open = False
+        return 1
+
+    def EmptyClipboard(self) -> int:
+        assert self.clipboard_open
+        for block in self.clipboard.values():
+            del self.heap[block]
+        self.clipboard = {}
+        return 1
+
+    def IsClipboardFormatAvailable(self, clipboard_format: int) -> int:
+        return int(clipboard_format in self.clipboard)
+
+    def GetClipboardData(self, clipboard_format: int) -> int:
+        assert self.clipboard_open
+        return self.clipboard.get(clipboard_format, 0)
+
+    def SetClipboardData(self, clipboard_format: int, memory: int) -> int:
+        assert self.clipboard_open and memory in self.heap and not self.locks.get(memory)
+        if clipboard_format in self.refused_formats:
+            return 0
+        self.clipboard[clipboard_format] = memory
+        return memory
+
+    def RegisterClipboardFormatW(self, name: str) -> int:
+        return self.formats.setdefault(name, 0xC000 + len(self.formats))
+
+    # --------------------------------------------------------- user32: input desktop
+    def OpenInputDesktop(self, flags: int, inherit: int, access: int) -> int:
+        assert (flags, inherit, access) == (0, 0, win32.DESKTOP_READOBJECTS)
+        if self.secure_desktop:
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        return self._handle("desktop")
+
+    def CloseDesktop(self, desktop: int) -> int:
+        assert self.handles.pop(desktop)[0] == "desktop"
+        return 1
+
+    def GetUserObjectInformationW(self, handle: int, index: int, buffer: Any, size: int, needed: Any) -> int:
+        assert self.handles[handle][0] == "desktop" and index == win32.UOI_NAME and size == ctypes.sizeof(buffer)
+        buffer.value = self.desktop_name
+        needed._obj.value = (len(self.desktop_name) + 1) * 2
+        return 1
+
+    # --------------------------------------------------------------------- kernel32
+    def GetCurrentThreadId(self) -> int:
+        return self.own_thread
+
+    def GetCurrentProcess(self) -> int:
+        return win32.pointer_value(-1)
+
+    def OpenProcess(self, access: int, inherit: int, pid: int) -> int:
+        assert access == win32.PROCESS_QUERY_LIMITED_INFORMATION and not inherit
+        process = self.processes.get(pid)
+        if process is None:
+            return self._fail(87)  # ERROR_INVALID_PARAMETER: no such process
+        if process.deny_open:
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        return self._handle("process", pid)
+
+    def CloseHandle(self, handle: int) -> int:
+        assert self.handles.pop(handle)[0] in ("process", "token")
+        return 1
+
+    def QueryFullProcessImageNameW(self, process: int, flags: int, buffer: Any, size: Any) -> int:
+        kind, pid = self.handles[process]
+        assert kind == "process" and flags == 0 and size._obj.value == len(buffer)
+        buffer.value = self.processes[pid].path
+        size._obj.value = len(buffer.value)
+        return 1
+
+    def GlobalAlloc(self, flags: int, size: int) -> int:
+        assert flags == win32.GMEM_MOVEABLE and size > 0
+        self._next_handle += 4
+        self.heap[self._next_handle] = ctypes.create_string_buffer(size)
+        return self._next_handle
+
+    def GlobalLock(self, memory: int) -> int:
+        self.locks[memory] = self.locks.get(memory, 0) + 1
+        return ctypes.addressof(self.heap[memory])
+
+    def GlobalUnlock(self, memory: int) -> int:
+        assert self.locks[memory] > 0
+        self.locks[memory] -= 1
+        return 0
+
+    def GlobalFree(self, memory: int) -> int:
+        assert memory not in self.clipboard.values(), "freed memory the clipboard owns"
+        del self.heap[memory]
+        return 0
+
+    def GlobalSize(self, memory: int) -> int:
+        return ctypes.sizeof(self.heap[memory])
+
+    # --------------------------------------------------------------------- advapi32
+    def OpenProcessToken(self, process: int, access: int, token: Any) -> int:
+        assert access == win32.TOKEN_QUERY
+        pid = self.own_pid if process == win32.pointer_value(-1) else self.handles[process][1]
+        if self.processes[pid].deny_token:
+            return self._fail(win32.ERROR_ACCESS_DENIED)
+        token._obj.value = self._handle("token", pid)
+        return 1
+
+    def GetTokenInformation(self, token: int, kind: int, buffer: Any, size: int, needed: Any) -> int:
+        assert self.handles[token][0] == "token" and kind == 20 and size == 4
+        buffer._obj.TokenIsElevated = int(self.processes[self.handles[token][1]].elevated)
+        needed._obj.value = 4
+        return 1
+
+    # ------------------------------------------------------------ the smaller DLLs
+    def ShellExecuteExW(self, info: Any) -> int:
+        request = info._obj
+        assert request.cbSize == ctypes.sizeof(win32.SHELLEXECUTEINFOW)
+        assert request.fMask == win32.SEE_MASK_NOASYNC | win32.SEE_MASK_FLAG_NO_UI
+        assert (request.lpVerb, request.lpParameters, request.lpDirectory, request.hwnd) == (None, None, None, None)
+        assert request.nShow == win32.SW_SHOWNORMAL
+        single_threaded = win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE
+        assert self.apartments.get(threading.get_ident()) == single_threaded, "ShellExecuteEx outside an STA"
+        self.timeline.append(("ShellExecuteExW", request.lpFile))
+        if self.shell_gate is not None:
+            self.shell_gate.wait(10)
+        code = self.shell_results.get(request.lpFile, win32.ERROR_FILE_NOT_FOUND)
+        if code:
+            return self._fail(code)
+        self.opened.append(request.lpFile)
+        return 1
+
+    def CoInitializeEx(self, reserved: int, flags: int) -> int:
+        assert reserved == 0
+        current = self.apartments.get(threading.get_ident())
+        if current is None:
+            self.apartments[threading.get_ident()] = flags
+            return 0
+        if (current ^ flags) & win32.COINIT_APARTMENTTHREADED:
+            return RPC_E_CHANGED_MODE
+        return 1  # S_FALSE: already initialised in this mode
+
+    def CoUninitialize(self) -> None:
+        del self.apartments[threading.get_ident()]
+
+    def SetProcessDpiAwareness(self, value: int) -> int:
+        assert value == win32.PROCESS_PER_MONITOR_DPI_AWARE
+        if self.dpi_frozen:
+            return E_ACCESSDENIED
+        self.dpi, self.dpi_frozen = "per_monitor", True
+        return 0
+
+    def GetProcessDpiAwareness(self, process: int, value: Any) -> int:
+        assert process == 0
+        value._obj.value = {"unaware": 0, "system": 1, "per_monitor": 2, "per_monitor_v2": 2}[self.dpi]
+        return 0
+
+    def GetDpiForMonitor(self, monitor: int, kind: int, dpi_x: Any, dpi_y: Any) -> int:
+        assert kind == win32.MDT_EFFECTIVE_DPI
+        dpi_x._obj.value = dpi_y._obj.value = self.monitors[monitor].dpi
+        return 0
+
+    def DwmGetWindowAttribute(self, window: int, attribute: int, buffer: Any, size: int) -> int:
+        target = buffer._obj
+        assert size == ctypes.sizeof(target)
+        found = self.windows[window]
+        if attribute == win32.DWMWA_CLOAKED:
+            assert isinstance(target, win32.DWORD)
+            target.value = 2 if found.cloaked else 0
+            return 0
+        assert attribute == win32.DWMWA_EXTENDED_FRAME_BOUNDS and isinstance(target, win32.RECT)
+        if not found.dwm_bounds:
+            return E_ACCESSDENIED
+        target.left, target.top, target.right, target.bottom = found.rect
+        return 0
+
+    def ImmGetDefaultIMEWnd(self, window: int) -> int:
+        return self.ime_of_window.get(window, 0)
+
+
+@contextmanager
+def _as_windows() -> Iterator[None]:
+    """``sys.platform`` reads "win32" inside: only the two places that gate on it need this."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        yield
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeWindows]:
+    fake = FakeWindows()
+    monkeypatch.setattr(win32, "_libraries", fake.libraries())
+    monkeypatch.setattr(ctypes, "get_last_error", fake.get_last_error, raising=False)
+    monkeypatch.setattr(sys, "getwindowsversion", lambda: SimpleNamespace(build=fake.build), raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(windows, "time", fake.clock)
+    monkeypatch.setattr(win_uia, "time", fake.clock)
+    yield fake
+    fake.assert_clean()
+
+
+def _backend(fake: FakeWindows) -> WindowsBackend:
+    with _as_windows():
+        return WindowsBackend()
+
+
+@pytest.fixture
+def backend(fake: FakeWindows) -> WindowsBackend:
+    """A backend whose foreground window is a plain application (pid 4000, thread 40)."""
+    fake.add_window(0x100, "Editor")
+    fake.foreground = 0x100
+    backend = _backend(fake)
+    fake.timeline.clear()
+    fake.calls.clear()
+    return backend
+
+
+def test_the_fake_implements_every_prototype():
+    fake = FakeWindows()
+    for library, functions in win32.PROTOTYPES.items():
+        for function in functions:
+            assert callable(getattr(fake.libraries()[library], function)), f"{library}.{function}"
+
+
+def test_the_fake_rejects_calls_that_ctypes_would_reject(fake):
+    user32 = win32.user32()
+    with pytest.raises(AssertionError):
+        user32.GetCursorPos()  # missing argument
+    with pytest.raises((TypeError, ctypes.ArgumentError)):
+        user32.GetCursorPos(ctypes.byref(win32.RECT()))  # pointer to the wrong structure
+    with pytest.raises((TypeError, ctypes.ArgumentError)):
+        user32.GetSystemMetrics("76")
+    with pytest.raises(KeyError):
+        user32.GetWindowTextW  # no prototype: must not be callable at all
+    assert user32.GetForegroundWindow() is None  # NULL handles come back as None, as with ctypes
+
+
+# ------------------------------------------------------------------- start-up and DPI
+def test_constructor_makes_the_process_per_monitor_v2_aware(fake):
+    backend = _backend(fake)
+    assert backend.dpi_awareness == "per_monitor_v2"
+    assert backend.name == "windows"
+    assert fake.calls.count("SetProcessDpiAwarenessContext") == 1
+    second = _backend(fake)  # already aware: asks, does not set again
+    assert second.dpi_awareness == "per_monitor_v2"
+    assert fake.calls.count("SetProcessDpiAwarenessContext") == 1
+
+
+def test_dpi_awareness_reports_what_an_earlier_setting_left(fake):
+    fake.dpi, fake.dpi_frozen = "system", True  # e.g. set by a manifest
+    with _as_windows():
+        assert win32.ensure_dpi_awareness() == "system"
+
+
+def test_dpi_awareness_falls_back_on_older_windows(fake):
+    fake.missing |= {"SetProcessDpiAwarenessContext"}
+    with _as_windows():
+        assert win32.ensure_dpi_awareness() == "per_monitor"  # through shcore
+    assert "SetProcessDPIAware" not in fake.calls
+
+    older = FakeWindows()
+    older.missing |= {
+        "SetProcessDpiAwarenessContext", "GetThreadDpiAwarenessContext", "AreDpiAwarenessContextsEqual",
+        "GetAwarenessFromDpiAwarenessContext", "SetProcessDpiAwareness", "GetProcessDpiAwareness",
+    }  # fmt: skip
+    with pytest.MonkeyPatch.context() as patch, _as_windows():
+        patch.setattr(win32, "_libraries", older.libraries())
+        assert win32.ensure_dpi_awareness() == "system"  # SetProcessDPIAware is all there is
+    assert older.calls.count("SetProcessDPIAware") == 1
+
+
+def test_dpi_awareness_never_raises(fake):
+    fake.missing |= set(win32.PROTOTYPES["user32"]) | set(win32.PROTOTYPES["shcore"])
+    with _as_windows():
+        assert win32.ensure_dpi_awareness() == "unaware"
+
+
+@pytest.mark.parametrize("build, supported", [(19040, False), (19041, True), (22631, True)])
+def test_capture_exclusion_depends_on_the_windows_build(fake, build, supported):
+    fake.build = build
+    assert _backend(fake).supports_capture_exclusion is supported
+
+
+# ----------------------------------------------------------------------------- screen
+def test_monitors_primary_first_then_left_to_right_with_scale_and_name(fake):
+    fake.monitors = {
+        0x20: FakeMonitor((1920, 0, 4480, 1440), dpi=144, name="\\\\.\\DISPLAY2"),
+        0x21: FakeMonitor((-1280, 56, 0, 1080), dpi=120, name="\\\\.\\DISPLAY3"),
+        0x22: FakeMonitor((0, 0, 1920, 1080), primary=True, name="\\\\.\\DISPLAY1"),
+    }
+    monitors = _backend(fake).monitors()
+    assert [(m.index, m.rect, m.primary, m.scale, m.name) for m in monitors] == [
+        (0, Rect(0, 0, 1920, 1080), True, 1.0, "\\\\.\\DISPLAY1"),
+        (1, Rect(-1280, 56, 1280, 1024), False, 1.25, "\\\\.\\DISPLAY3"),
+        (2, Rect(1920, 0, 2560, 1440), False, 1.5, "\\\\.\\DISPLAY2"),
+    ]
+
+
+def test_monitors_are_cached_for_a_second(fake, backend):
+    first = backend.monitors()
+    first.append("callers may change their copy")
+    fake.clock.sleep(0.9)
+    assert len(backend.monitors()) == 1
+    assert fake.calls.count("EnumDisplayMonitors") == 1
+    fake.clock.sleep(0.2)
+    fake.monitors[0x30] = FakeMonitor((1920, 0, 3840, 1080), name="\\\\.\\DISPLAY2")
+    assert len(backend.monitors()) == 2
+    assert fake.calls.count("EnumDisplayMonitors") == 2
+    assert backend.virtual_rect() == Rect(0, 0, 3840, 1080)
+
+
+def test_monitors_keep_the_last_answer_when_enumeration_fails(fake, backend):
+    assert len(backend.monitors()) == 1
+    fake.monitors = {}
+    fake.clock.sleep(5)
+    assert len(backend.monitors()) == 1
+    fresh = _backend(fake)
+    with pytest.raises(BackendError, match="No monitor"):
+        fresh.monitors()
+
+
+def test_monitor_scale_defaults_to_one_without_shcore(fake, backend):
+    fake.missing.add("GetDpiForMonitor")
+    assert backend.monitors()[0].scale == 1.0
+
+
+class FakeGrabber:
+    """mss stand-in: BGRX pixels whose colour encodes the grabbed position."""
+
+    created = 0
+    failures = 0  # the next grabs raise
+
+    def __init__(self) -> None:
+        type(self).created += 1
+        self.closed = False
+
+    def grab(self, region: dict[str, int]) -> Any:
+        if type(self).failures:
+            type(self).failures -= 1
+            raise RuntimeError("BitBlt failed")
+        blue, green, red = region["left"] % 256, region["top"] % 256, 200
+        return SimpleNamespace(bgra=bytes([blue, green, red, 0]) * (region["width"] * region["height"]))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def grabber(monkeypatch: pytest.MonkeyPatch) -> type[FakeGrabber]:
+    FakeGrabber.created = FakeGrabber.failures = 0
+    module = ModuleType("mss")
+    module.MSS = FakeGrabber  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mss", module)
+    return FakeGrabber
+
+
+def test_capture_returns_rgb_of_exactly_the_requested_size(backend, grabber):
+    image = backend.capture(Rect(10, 20, 31, 17))
+    assert (image.mode, image.size) == ("RGB", (31, 17))
+    assert image.getpixel((0, 0)) == (200, 20, 10) and image.getpixel((30, 16)) == (200, 20, 10)
+    backend.capture(Rect(-1920, 0, 5, 5))
+    assert grabber.created == 1  # the grabber is kept
+
+
+def test_capture_recreates_the_grabber_once_then_gives_up(backend, grabber):
+    backend.capture(Rect(0, 0, 4, 4))
+    first = backend._mss
+    grabber.failures = 1
+    assert backend.capture(Rect(0, 0, 4, 4)).size == (4, 4)
+    assert first.closed and grabber.created == 2
+    grabber.failures = 2
+    with pytest.raises(BackendError, match="could not be captured"):
+        backend.capture(Rect(0, 0, 4, 4))
+    assert backend.capture(Rect(0, 0, 4, 4)).size == (4, 4)  # and recovers afterwards
+
+
+def test_capture_supports_the_old_mss_factory_and_rejects_empty_areas(backend, monkeypatch):
+    module = ModuleType("mss")
+    module.mss = FakeGrabber  # type: ignore[attr-defined]  # mss < 10.2 has no MSS class
+    monkeypatch.setitem(sys.modules, "mss", module)
+    assert backend.capture(Rect(0, 0, 2, 2)).size == (2, 2)
+    for empty in (Rect(0, 0, 0, 5), Rect(0, 0, 5, -1)):
+        with pytest.raises(BackendError, match="empty"):
+            backend.capture(empty)
+
+
+def test_cursor_pos_and_poll_user_input(fake, backend):
+    fake.cursor = (-300, 45)
+    assert backend.cursor_pos() == (-300, 45)
+    snapshot = backend.poll_user_input()
+    assert (snapshot.cursor, snapshot.escape_down) == ((-300, 45), False)
+    fake.user_down.add(win32.VK_ESCAPE)
+    fake.cursor = (5, 6)
+    snapshot = backend.poll_user_input()
+    assert (snapshot.cursor, snapshot.escape_down) == ((5, 6), True)
+
+
+def test_poll_user_input_never_fails_and_repeats_the_last_state(fake, backend):
+    fake.cursor = (11, 12)
+    backend.poll_user_input()
+    fake.secure_desktop = True
+    assert backend.poll_user_input().cursor == (11, 12)
+    with pytest.raises(BackendError, match="locked"):
+        backend.cursor_pos()
+    fake.secure_desktop = False
+    fake.missing.add("GetAsyncKeyState")  # anything going wrong inside must not escape
+    assert backend.poll_user_input().cursor == (11, 12)
+
+
+def test_poll_user_input_works_from_a_second_thread(fake, backend):
+    results: list[Any] = []
+    thread = threading.Thread(target=lambda: results.append(backend.poll_user_input()))
+    thread.start()
+    thread.join(5)
+    assert results and results[0].cursor == fake.cursor
+
+
+# ------------------------------------------------------------------------------ mouse
+ABSOLUTE_MOVE = win32.MOUSEEVENTF_MOVE | win32.MOUSEEVENTF_ABSOLUTE | win32.MOUSEEVENTF_VIRTUALDESK
+
+
+def test_move_sends_one_absolute_event_over_the_virtual_desktop(fake, backend):
+    fake.virtual = (-1920, -200, 5760, 1640)
+    backend.move(-1000, 700)
+    assert fake.cursor == (-1000, 700)
+    assert fake.mouse() == [("mouse", ABSOLUTE_MOVE, 10468, 35965, 0)]
+    assert fake.batches == [1] and "SetCursorPos" not in fake.calls
+
+
+def test_move_reaches_every_pixel_of_a_row(fake, backend):
+    for x in range(0, 1920, 7):
+        backend.move(x, 1079)
+        assert backend.cursor_pos() == (x, 1079)
+    assert "SetCursorPos" not in fake.calls
+
+
+def test_move_corrects_a_position_that_absolute_coordinates_missed(fake, backend):
+    fake.cursor_error = 1
+    backend.move(500, 400)
+    assert fake.cursor == (500, 400)
+    assert fake.timeline[1:] == [("SetCursorPos", 500, 400), ("mouse", win32.MOUSEEVENTF_MOVE, 0, 0, 0)]
+
+
+def test_move_clamps_to_the_virtual_desktop(fake, backend):
+    backend.move(-50, 99999)
+    assert fake.cursor == (0, 1079)
+    assert "SetCursorPos" not in fake.calls  # the clamped position is the target, not a miss
+
+
+def test_mouse_buttons_press_and_release_at_the_pointer(fake, backend):
+    backend.mouse_down()
+    backend.mouse_up()
+    backend.mouse_down("right")
+    backend.mouse_up("right")
+    backend.mouse_down("middle")
+    backend.mouse_up("middle")
+    assert [event[1] for event in fake.mouse()] == [0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040]
+    assert all(event[2:] == (0, 0, 0) for event in fake.mouse())
+    with pytest.raises(BackendError, match="Unknown mouse button"):
+        backend.mouse_down("side")
+
+
+def test_mouse_buttons_are_swapped_for_left_handed_settings(fake, backend):
+    fake.swap_buttons = True
+    backend.mouse_down("left")
+    backend.mouse_up("left")
+    backend.mouse_down("right")
+    backend.mouse_up("right")
+    assert [event[1] for event in fake.mouse()] == [0x0008, 0x0010, 0x0002, 0x0004]
+
+
+def test_scroll_sends_wheel_events(fake, backend):
+    backend.scroll(0, 1)
+    backend.scroll(0, -1)
+    backend.scroll(1, 0)
+    backend.scroll(-1, 0)
+    backend.scroll(0, 0)
+    assert [event[1:] for event in fake.mouse()] == [
+        (0x0800, 0, 0, 0xFFFFFF88),
+        (0x0800, 0, 0, 120),
+        (0x1000, 0, 0, 120),
+        (0x1000, 0, 0, 0xFFFFFF88),
+    ]
+
+
+def test_click_on_an_elevated_window_is_refused_before_anything_is_sent(fake, backend):
+    fake.add_window(0x200, "Task Manager", pid=5000, rect=(1000, 0, 1900, 600))
+    fake.z_order.insert(0, fake.z_order.pop())
+    fake.processes[5000] = FakeProcess(r"C:\Windows\System32\Taskmgr.exe", elevated=True)
+    fake.cursor = (1500, 300)
+    with pytest.raises(BackendError, match="running as administrator"):
+        backend.mouse_down()
+    assert fake.mouse() == []
+    backend.mouse_up()  # releasing is always allowed
+    fake.cursor = (200, 200)  # over the normal window
+    backend.mouse_down()
+    backend.mouse_up()
+    assert len(fake.mouse()) == 3
+
+
+def test_click_on_the_lock_screen_is_refused(fake, backend):
+    fake.secure_desktop = True
+    with pytest.raises(BackendError, match="locked or showing a Windows security prompt"):
+        backend.mouse_down()
+    fake.secure_desktop = False
+    fake.cursor = (5, 5)  # bare desktop: no window to refuse
+    backend.mouse_down()
+    backend.mouse_up()
+
+
+# --------------------------------------------------------------------------- keyboard
+def test_named_keys_carry_scan_code_and_extended_flag(fake, backend):
+    backend.key_down("enter")
+    backend.key_up("enter")
+    backend.key_down("left")
+    backend.key_up("left")
+    assert fake.keys() == [
+        ("key", 0x0D, "down", 0x1C, False),
+        ("key", 0x0D, "up", 0x1C, False),
+        ("key", 0x25, "down", 0x4B, True),
+        ("key", 0x25, "up", 0x4B, True),
+    ]
+    assert fake.batches == [1, 1, 1, 1]
+
+
+def test_scan_codes_are_overridden_for_printscreen_and_pause_and_masked_otherwise(fake, backend):
+    for key in ("printscreen", "pause", "f5"):
+        backend.key_down(key)
+        backend.key_up(key)
+    downs = [event for event in fake.keys() if event[2] == "down"]
+    assert downs == [
+        ("key", 0x2C, "down", 0x37, True),
+        ("key", 0x13, "down", 0x45, False),
+        ("key", 0x74, "down", 0x34, False),  # the fake answers 0x134: only the low byte is a scan code
+    ]
+
+
+def test_every_named_key_can_be_pressed_and_released(fake, backend):
+    for key in sorted(NAMED_KEYS):
+        backend.key_down(key)
+        backend.key_up(key)
+    assert [event[1] for event in fake.keys() if event[2] == "down"] == [VIRTUAL_KEYS[key] for key in sorted(NAMED_KEYS)]
+    assert {event[1] for event in fake.keys() if event[4]} == {VIRTUAL_KEYS[key] for key in EXTENDED_KEYS}
+
+
+def test_letters_and_digits_use_fixed_virtual_keys(fake, backend):
+    backend.key_down("ctrl")
+    backend.key_down("a")
+    backend.key_up("a")
+    backend.key_up("ctrl")
+    assert [event[1:3] for event in fake.keys()] == [(0x11, "down"), (0x41, "down"), (0x41, "up"), (0x11, "up")]
+    assert "VkKeyScanExW" not in fake.calls
+
+
+def test_shifted_punctuation_is_wrapped_in_shift(fake, backend):
+    backend.key_down("?")
+    assert [event[1:3] for event in fake.keys()] == [(0x10, "down"), (VK_OEM_2, "down")]
+    assert fake.batches == [2]  # one uninterrupted SendInput call
+    backend.key_up("?")
+    assert [event[1:3] for event in fake.keys()][2:] == [(VK_OEM_2, "up"), (0x10, "up")]
+    assert fake.keys()[1] == ("key", VK_OEM_2, "down", 0x35, False)
+
+
+def test_unshifted_punctuation_and_shift_held_by_the_agent(fake, backend):
+    backend.key_down("/")
+    backend.key_up("/")
+    assert [event[1:3] for event in fake.keys()] == [(VK_OEM_2, "down"), (VK_OEM_2, "up")]
+    fake.timeline.clear()
+    backend.key_down("shift")
+    backend.key_down("?")  # Shift is already down: no second Shift
+    backend.key_up("?")
+    backend.key_up("shift")
+    assert [event[1:3] for event in fake.keys()] == [(0x10, "down"), (VK_OEM_2, "down"), (VK_OEM_2, "up"), (0x10, "up")]
+
+
+def test_characters_the_layout_cannot_type_are_sent_as_unicode(fake, backend):
+    backend.key_down("~")  # not on the layout
+    backend.key_up("~")
+    backend.key_down("{")  # needs AltGr on the layout
+    backend.key_up("{")
+    assert fake.keys() == [("char", 0x7E, "down"), ("char", 0x7E, "up"), ("char", 0x7B, "down"), ("char", 0x7B, "up")]
+
+
+def test_unknown_keys_are_rejected_without_input(fake, backend):
+    for key in ("nosuchkey", "", "あ", "ab", " "):
+        with pytest.raises(BackendError, match="Unknown key"):
+            backend.key_down(key)
+    assert fake.keys() == []
+
+
+def test_a_second_key_down_is_an_auto_repeat_and_key_up_of_an_idle_key_does_nothing(fake, backend):
+    backend.key_up("a")
+    backend.key_down("?")
+    backend.key_down("?")
+    backend.key_up("?")
+    backend.key_up("?")
+    assert [event[1:3] for event in fake.keys()] == [
+        (0x10, "down"), (VK_OEM_2, "down"), (VK_OEM_2, "down"), (VK_OEM_2, "up"), (0x10, "up"),
+    ]  # fmt: skip
+
+
+def test_keys_follow_the_layout_of_the_foreground_thread(fake, backend):
+    fake.add_window(0x300, "cmd", class_name="ConsoleWindowClass", thread=55)
+    fake.foreground = 0x300  # a console reports no layout: fall back to our own
+    backend.key_down("/")
+    backend.key_up("/")
+    assert fake.calls.count("GetKeyboardLayout") >= 2
+
+
+def test_typing_waits_for_the_user_to_release_modifiers(fake, backend):
+    fake.user_down.add(win32.VK_CONTROL)
+    fake.clock.after(0.5, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.key_down("a")
+    backend.key_up("a")
+    assert 0.5 <= fake.clock.now - started < 0.6
+    assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up")]
+
+
+@pytest.mark.parametrize("held", [win32.VK_CONTROL, win32.VK_SHIFT, win32.VK_MENU, win32.VK_LWIN, win32.VK_RWIN])
+def test_typing_gives_up_while_the_user_keeps_a_modifier_down(fake, backend, held):
+    fake.user_down.add(held)
+    started = fake.clock.now
+    with pytest.raises(BackendError, match="user is holding a modifier key"):
+        backend.type_text("abc")
+    assert 1.5 <= fake.clock.now - started < 1.6
+    with pytest.raises(BackendError, match="user is holding a modifier key"):
+        backend.key_down("a")
+    assert fake.keys() == []
+
+
+def test_modifiers_held_by_the_agent_are_not_mistaken_for_the_user(fake, backend):
+    started = fake.clock.now
+    for modifier in ("ctrl", "shift", "alt", "win"):
+        backend.key_down(modifier)
+    backend.key_down("s")
+    backend.key_up("s")
+    backend.key_down("?")  # wraps nothing: Shift is ours
+    backend.key_up("?")
+    for modifier in ("win", "alt", "shift", "ctrl"):
+        backend.key_up(modifier)
+    assert fake.clock.now == started
+    assert len(fake.keys()) == 12
+
+
+def test_key_up_never_waits_for_the_user(fake, backend):
+    backend.key_down("ctrl")
+    fake.user_down.add(win32.VK_MENU)
+    started = fake.clock.now
+    backend.key_up("ctrl")
+    assert fake.clock.now == started and not fake.injected_down
+
+
+def test_keys_for_an_elevated_window_are_refused(fake, backend):
+    fake.add_window(0x200, "Registry Editor", pid=5000)
+    fake.processes[5000] = FakeProcess(r"C:\Windows\regedit.exe", elevated=True)
+    fake.foreground = 0x200
+    for attempt in (lambda: backend.key_down("a"), lambda: backend.type_text("abc")):
+        with pytest.raises(BackendError, match="running as administrator"):
+            attempt()
+    assert fake.keys() == []
+    fake.foreground = 0x100
+    backend.type_text("ok")
+    assert fake.typed_text() == "ok"
+
+
+def test_elevation_is_looked_up_once_per_process_for_a_while(fake, backend):
+    for _ in range(5):
+        backend.type_text("x")
+    assert fake.calls.count("OpenProcess") == 1
+    fake.clock.sleep(11)
+    backend.type_text("x")
+    assert fake.calls.count("OpenProcess") == 2
+
+
+def test_processes_that_refuse_inspection_count_as_out_of_reach(fake, backend):
+    fake.processes[4000] = FakeProcess(r"C:\other-user.exe", deny_open=True)
+    with pytest.raises(BackendError, match="running as administrator"):
+        backend.type_text("x")
+    fake.clock.sleep(11)
+    fake.processes[4000] = FakeProcess(r"C:\app.exe", deny_token=True)
+    with pytest.raises(BackendError, match="running as administrator"):
+        backend.type_text("x")
+    fake.clock.sleep(11)
+    del fake.processes[4000]  # the process exited meanwhile: nothing to refuse
+    backend.type_text("x")
+    assert fake.typed_text() == "x"
+
+
+def test_an_elevated_assistant_and_its_own_windows_are_never_refused(fake):
+    fake.processes[fake.own_pid].elevated = True
+    fake.add_window(0x200, "Registry Editor", pid=5000)
+    fake.processes[5000] = FakeProcess(r"C:\Windows\regedit.exe", elevated=True)
+    fake.foreground = 0x200
+    elevated = _backend(fake)
+    elevated.type_text("a")
+    assert fake.calls.count("OpenProcess") == 0
+
+    fake.processes[fake.own_pid].elevated = False
+    fake.add_window(0x400, "Hayate", pid=fake.own_pid)
+    fake.foreground = 0x400
+    normal = _backend(fake)
+    normal.type_text("b")
+    assert fake.typed_text() == "ab" and fake.calls.count("OpenProcess") == 0
+
+
+def test_keys_on_the_lock_screen_are_refused(fake, backend):
+    fake.secure_desktop = True
+    started = fake.clock.now
+    with pytest.raises(BackendError, match="locked or showing a Windows security prompt"):
+        backend.key_down("a")
+    with pytest.raises(BackendError, match="locked or showing a Windows security prompt"):
+        backend.type_text("a")
+    assert 0.6 <= fake.clock.now - started < 0.8  # waited briefly both times before believing it
+    assert fake.keys() == []
+
+
+def test_a_momentary_lack_of_a_foreground_window_is_not_a_lock_screen(fake, backend):
+    fake.null_foreground_polls = 3  # windows are switching
+    backend.type_text("a")
+    fake.foreground = 0  # nothing has the focus at all, on the normal desktop
+    backend.type_text("b")
+    assert fake.typed_text() == "ab"
+
+
+def test_blocked_input_is_reported(fake, backend):
+    fake.input_limit = 0
+    with pytest.raises(BackendError) as error:
+        backend.type_text("abc")
+    assert str(error.value) == "Input was blocked by Windows (the target may run as administrator)."
+    with pytest.raises(BackendError, match="Input was blocked"):
+        backend.mouse_up()
+    with pytest.raises(BackendError, match="Input was blocked"):
+        backend.move(1, 1)
+
+
+def test_a_partly_inserted_key_press_releases_what_went_through(fake, backend):
+    fake.input_limit = 1  # Shift goes through, the key does not
+    with pytest.raises(BackendError, match="Input was blocked"):
+        backend.key_down("?")
+    assert not fake.injected_down
+    fake.input_limit = None
+    backend.key_up("?")  # nothing is held any more
+    assert [event[1:3] for event in fake.keys()] == [(0x10, "down"), (VK_OEM_2, "up"), (0x10, "up")]
+
+
+# -------------------------------------------------------------------------------- IME
+@pytest.fixture
+def ime(fake: FakeWindows, backend: WindowsBackend) -> FakeIme:
+    """The focused control (0x101 inside the editor) has a Japanese IME, switched on."""
+    fake.add_window(0x101, "", parent=0x100, class_name="Edit")
+    fake.focus = 0x101
+    fake.imes[0x900] = FakeIme(open=True)
+    fake.ime_of_window[0x101] = 0x900
+    return fake.imes[0x900]
+
+
+def test_an_open_ime_is_closed_around_a_printable_key(fake, backend, ime):
+    backend.key_down("a")
+    assert not ime.open
+    started = fake.clock.now
+    backend.key_up("a")
+    assert ime.open and fake.clock.now - started > 0.029  # the application gets time to read the key
+    assert [event[:3] for event in fake.timeline] == [("ime", "close"), ("key", 0x41, "down"), ("key", 0x41, "up"), ("ime", "open")]
+
+
+def test_space_and_punctuation_also_bypass_the_ime(fake, backend, ime):
+    for key in ("space", "?", "~"):
+        backend.key_down(key)
+        backend.key_up(key)
+    assert [event for event in fake.timeline if event[0] == "ime"] == [("ime", "close"), ("ime", "open")] * 3
+
+
+def test_the_ime_is_left_alone_for_shortcuts_and_named_keys(fake, backend, ime):
+    backend.key_down("ctrl")
+    backend.key_down("a")
+    backend.key_up("a")
+    backend.key_up("ctrl")
+    for key in ("enter", "left", "f7", "hankaku_zenkaku"):
+        backend.key_down(key)
+        backend.key_up(key)
+    assert ime.open and "SendMessageTimeoutW" not in fake.calls
+
+
+def test_a_closed_or_silent_ime_changes_nothing(fake, backend, ime):
+    ime.open = False
+    backend.key_down("a")
+    backend.key_up("a")
+    assert [event[0] for event in fake.timeline] == ["key", "key"]
+    ime.open, ime.hung = True, True
+    backend.key_down("b")
+    backend.key_up("b")
+    assert ime.open and [event[0] for event in fake.timeline] == ["key"] * 4
+
+
+def test_ime_trouble_never_blocks_the_key(fake, backend, ime):
+    fake.missing |= {"ImmGetDefaultIMEWnd"}
+    backend.key_down("a")
+    backend.key_up("a")
+    fake.missing |= {"GetGUIThreadInfo"}
+    backend.key_down("b")
+    backend.key_up("b")
+    assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up"), (0x42, "down"), (0x42, "up")]
+
+
+def test_the_ime_is_reopened_when_the_key_press_fails(fake, backend, ime):
+    fake.input_limit = 0
+    with pytest.raises(BackendError):
+        backend.key_down("a")
+    assert ime.open
+
+
+# ------------------------------------------------------------------------------- text
+def test_type_text_sends_unicode_key_pairs(fake, backend):
+    backend.type_text("Aあ")
+    assert fake.keys() == [("char", 0x41, "down"), ("char", 0x41, "up"), ("char", 0x3042, "down"), ("char", 0x3042, "up")]
+    assert fake.batches == [4]
+
+
+@pytest.mark.parametrize(
+    "text, typed",
+    [
+        ("Hello, world!", "Hello, world!"),
+        ("日本語のテキスト、全角　スペース", "日本語のテキスト、全角　スペース"),
+        ("emoji 😀 and 𠮷野家 👨‍👩‍👧", "emoji 😀 and 𠮷野家 👨‍👩‍👧"),
+        ("line one\nline two\r\nline three\rstill three\ttab", "line one\nline two\nline threestill three\ttab"),
+        ("ctrl\x16chars\x00are\x1bdropped", "ctrlcharsaredropped"),
+    ],
+)
+def test_type_text_types_exactly_the_text(fake, backend, text, typed):
+    backend.type_text(text)
+    assert fake.typed_text() == typed
+    assert not fake.injected_down
+
+
+def test_type_text_enter_and_tab_are_real_keys(fake, backend):
+    backend.type_text("a\n\tb")
+    assert fake.keys()[2:6] == [
+        ("key", 0x0D, "down", 0x1C, False),
+        ("key", 0x0D, "up", 0x1C, False),
+        ("key", 0x09, "down", 0x0F, False),
+        ("key", 0x09, "up", 0x0F, False),
+    ]
+
+
+def test_type_text_sends_at_most_200_events_per_call_and_keeps_surrogate_pairs_together(fake, backend):
+    text = "a" * 99 + "😀" * 150 + "\n" * 3
+    backend.type_text(text)
+    assert fake.typed_text() == text
+    assert max(fake.batches) <= 200 and sum(fake.batches) == 2 * (99 + 300 + 3)
+    assert fake.batches[0] == 198  # stops before the pair that would straddle the boundary
+    position = 0
+    for size in fake.batches:
+        position += size
+        last = fake.keys()[position - 1]
+        assert not (last[0] == "char" and 0xD800 <= last[1] <= 0xDBFF)
+
+
+def test_type_text_with_nothing_to_type_does_nothing(fake, backend):
+    fake.user_down.add(win32.VK_CONTROL)  # would otherwise make it wait
+    backend.type_text("")
+    backend.type_text("\r\x00")
+    assert fake.calls == []
+
+
+# -------------------------------------------------------------------------- clipboard
+def test_clipboard_round_trip(fake, backend):
+    for text in ("plain", "日本語のテキスト 😀\r\n二行目", "", "tab\tand\0hidden"):
+        backend.set_clipboard_text(text)
+        assert backend.get_clipboard_text() == text.split("\0")[0]
+    assert fake.clipboard_bytes(win32.CF_UNICODETEXT) == "tab\tand\0hidden".encode("utf-16-le") + b"\0\0"
+
+
+def test_clipboard_text_set_by_the_assistant_is_kept_out_of_history_and_cloud(fake, backend):
+    backend.set_clipboard_text("secret-ish")
+    formats = {name: fake.clipboard_bytes(number) for name, number in fake.formats.items()}
+    assert formats == {
+        "ExcludeClipboardContentFromMonitorProcessing": b"\0\0\0\0",
+        "CanIncludeInClipboardHistory": b"\0\0\0\0",
+        "CanUploadToCloudClipboard": b"\0\0\0\0",
+    }
+    assert len(fake.clipboard) == 4
+
+
+def test_clipboard_reads_text_of_other_programs_and_none_when_there_is_no_text(fake, backend):
+    assert backend.get_clipboard_text() is None
+    fake.put_text("copied elsewhere ✓")
+    assert backend.get_clipboard_text() == "copied elsewhere ✓"
+    fake.clipboard = {0xC123: fake.clipboard.pop(win32.CF_UNICODETEXT)}  # an image, say
+    assert backend.get_clipboard_text() is None
+
+
+def test_clipboard_waits_for_another_program_then_gives_up(fake, backend):
+    fake.clipboard_busy = 4
+    started = fake.clock.now
+    backend.set_clipboard_text("x")
+    assert 0.11 < fake.clock.now - started < 0.13 and backend.get_clipboard_text() == "x"
+    fake.clipboard_busy = 1000
+    started = fake.clock.now
+    for attempt in (backend.get_clipboard_text, lambda: backend.set_clipboard_text("y")):
+        with pytest.raises(BackendError) as error:
+            attempt()
+        assert str(error.value) == "The clipboard is in use by another program."
+    assert 0.6 <= fake.clock.now - started < 0.7
+    fake.clipboard_busy = 0
+    assert backend.get_clipboard_text() == "x"
+
+
+def test_clipboard_is_closed_and_memory_freed_when_windows_refuses_the_data(fake, backend):
+    fake.refused_formats.add(win32.CF_UNICODETEXT)
+    with pytest.raises(BackendError, match="could not be changed"):
+        backend.set_clipboard_text("x")
+    assert not fake.clipboard_open and not fake.heap
+    fake.refused_formats = {0xC000, 0xC001, 0xC002}  # the privacy markers are best effort
+    backend.set_clipboard_text("x")
+    assert backend.get_clipboard_text() == "x" and len(fake.heap) == 1
+
+
+# ---------------------------------------------------------------------------- windows
+@pytest.fixture
+def desktop(fake: FakeWindows) -> WindowsBackend:
+    """A realistic window list, front to back."""
+    tool, app = win32.WS_EX_TOOLWINDOW, win32.WS_EX_APPWINDOW
+    fake.processes.update({
+        6001: FakeProcess(r"C:\Windows\System32\notepad.exe"),
+        6002: FakeProcess(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        6003: FakeProcess(r"C:\Windows\System32\ApplicationFrameHost.exe"),
+        6004: FakeProcess(r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator\CalculatorApp.exe"),
+        6005: FakeProcess(r"C:\Windows\explorer.exe"),
+    })  # fmt: skip
+    fake.add_window(0x10, "Save As", pid=6001, thread=61, owner=0x11, rect=(300, 200, 700, 500))
+    fake.add_window(0x11, "無題 - メモ帳", pid=6001, thread=61, class_name="Notepad", rect=(100, 100, 900, 700))
+    fake.add_window(0x12, "Docs - Google Chrome", pid=6002, thread=62, maximized=True, rect=(0, 0, 1920, 1040))
+    fake.add_window(0x13, "電卓", pid=6003, thread=63, class_name="ApplicationFrameWindow", rect=(1200, 100, 1600, 700))
+    fake.add_window(0x14, "電卓", pid=6004, thread=64, class_name="Windows.UI.Core.CoreWindow", parent=0x13)
+    fake.add_window(0x15, "Minimised", pid=6002, thread=62, minimized=True, rect=(-32000, -32000, -31840, -31972))
+    fake.add_window(0x16, "Hidden", visible=False)
+    fake.add_window(0x17, "Tooltip", ex_style=tool)
+    fake.add_window(0x18, "Floating panel", ex_style=tool | app, rect=(10, 10, 210, 110))
+    fake.add_window(0x19, "Settings", pid=6003, class_name="ApplicationFrameWindow", cloaked=True)
+    fake.add_window(0x1A, "", rect=(0, 0, 50, 50))
+    fake.add_window(0x1B, "Zero size", rect=(40, 40, 40, 90))
+    fake.add_window(0x1C, "", pid=6005, class_name="Shell_TrayWnd", rect=(0, 1040, 1920, 1080))
+    fake.add_window(0x1D, "Program Manager", pid=6005, class_name="Progman", rect=(0, 0, 1920, 1080))
+    fake.add_window(0x1E, "Suspended app", pid=6003, class_name="Windows.UI.Core.CoreWindow")
+    fake.foreground = 0x10
+    return _backend(fake)
+
+
+def test_list_windows_keeps_application_windows_in_z_order(fake, desktop):
+    windows_ = desktop.list_windows()
+    assert [(w.handle, w.title) for w in windows_] == [
+        (0x11, "無題 - メモ帳"),
+        (0x12, "Docs - Google Chrome"),
+        (0x13, "電卓"),
+        (0x15, "Minimised"),
+        (0x18, "Floating panel"),
+    ]
+    notepad, chrome, calculator, minimised, panel = windows_
+    assert (notepad.app, notepad.pid, notepad.rect) == ("notepad.exe", 6001, Rect(100, 100, 800, 600))
+    assert (chrome.app, chrome.maximized, chrome.minimized) == ("chrome.exe", True, False)
+    assert (minimised.minimized, minimised.rect) == (True, Rect(-32000, -32000, 160, 28))
+    assert panel.app == "app4000.exe"
+
+
+def test_list_windows_marks_the_owner_of_the_foreground_dialog(fake, desktop):
+    assert [w.handle for w in desktop.list_windows() if w.foreground] == [0x11]  # "Save As" belongs to Notepad
+    fake.foreground = 0x12
+    assert [w.handle for w in desktop.list_windows() if w.foreground] == [0x12]
+    fake.foreground = 0
+    assert not any(w.foreground for w in desktop.list_windows())
+
+
+def test_list_windows_reports_the_real_process_of_a_store_app(fake, desktop):
+    calculator = desktop.list_windows()[2]
+    assert (calculator.app, calculator.pid) == ("CalculatorApp.exe", 6004)
+    del fake.windows[0x14]  # the application is suspended: only the frame is left
+    fake.clock.sleep(11)
+    calculator = desktop.list_windows()[2]
+    assert (calculator.app, calculator.pid) == ("ApplicationFrameHost.exe", 6003)
+
+
+def test_list_windows_looks_up_each_process_name_once_for_a_while(fake, desktop):
+    desktop.list_windows()
+    lookups = fake.calls.count("QueryFullProcessImageNameW")
+    assert lookups == 4  # notepad, chrome (two windows), calculator, the panel's process
+    desktop.list_windows()
+    assert fake.calls.count("QueryFullProcessImageNameW") == lookups
+
+
+def test_window_bounds_fall_back_to_get_window_rect_and_unknown_processes_have_no_name(fake, desktop):
+    fake.windows[0x11].dwm_bounds = False
+    fake.processes[6001].deny_open = True
+    notepad = desktop.list_windows()[0]
+    assert notepad.rect == Rect(93, 100, 814, 607)  # GetWindowRect includes the invisible border
+    assert notepad.app == ""
+
+
+def test_foreground_window_describes_the_dialog_itself(fake, desktop):
+    front = desktop.foreground_window()
+    assert (front.handle, front.title, front.app, front.foreground) == (0x10, "Save As", "notepad.exe", True)
+    assert front.rect == Rect(300, 200, 400, 300)
+    fake.foreground = 0x13
+    assert desktop.foreground_window().app == "CalculatorApp.exe"
+    fake.foreground = 0
+    assert desktop.foreground_window() is None
+
+
+def test_long_titles_and_class_names_are_cut_not_overflowed(fake, desktop):
+    fake.windows[0x12].title = "長" * 2000
+    fake.windows[0x12].class_name = "C" * 255
+    assert desktop.list_windows()[1].title == "長" * 511
+
+
+# ------------------------------------------------------------------------------ focus
+def _foreground_calls(fake: FakeWindows) -> list[tuple]:
+    return [event for event in fake.timeline if event[0] in ("SetForegroundWindow", "BringWindowToTop", "AttachThreadInput")]
+
+
+def test_focus_window_succeeds_when_windows_allows_it(fake, desktop):
+    assert desktop.focus_window(0x12) is True
+    assert fake.foreground == 0x12 and fake.z_order[0] == 0x12
+    assert _foreground_calls(fake) == [("SetForegroundWindow", 0x12)]
+    assert fake.keys() == []
+
+
+def test_focus_window_accepts_a_dialog_of_the_window_as_success(fake, desktop):
+    fake.foreground = 0x12
+    fake.clock.sleep(0.1)
+    fake.SetForegroundWindow = lambda window: bool(fake.clock.after(0.05, lambda: fake.activate(0x10))) or 1
+    assert desktop.focus_window(0x11) is True  # Windows activates Notepad's modal dialog instead
+    assert fake.foreground == 0x10
+
+
+def test_focus_window_restores_a_minimised_window_first(fake, desktop):
+    assert desktop.focus_window(0x15) is True
+    assert not fake.windows[0x15].minimized and fake.foreground == 0x15
+    assert fake.calls.index("ShowWindowAsync") < fake.calls.index("SetForegroundWindow")
+
+
+def test_focus_window_taps_alt_when_refused(fake, desktop):
+    fake.foreground_rule = "alt"
+    assert desktop.focus_window(0x12) is True
+    assert [event[1:3] for event in fake.keys()] == [(0x12, "down"), (0xE8, "down"), (0xE8, "up"), (0x12, "up")]
+    assert fake.batches == [4]  # one uninterrupted SendInput call
+    assert _foreground_calls(fake) == [("SetForegroundWindow", 0x12)] * 2
+    assert not fake.injected_down
+
+
+def test_focus_window_never_leaves_alt_down(fake, desktop):
+    fake.foreground_rule = "deny"
+    fake.input_limit = 1  # only the first event of the ALT tap goes through
+    assert desktop.focus_window(0x12) is False
+    assert [event[1:3] for event in fake.keys()] == [(0x12, "down"), (0xE8, "up"), (0x12, "up")]
+    assert not fake.injected_down
+
+
+def test_focus_window_attaches_input_queues_as_a_last_resort(fake, desktop):
+    fake.foreground_rule = "attach"
+    assert desktop.focus_window(0x12) is True
+    assert _foreground_calls(fake)[2:] == [
+        ("AttachThreadInput", 61, True),
+        ("AttachThreadInput", 62, True),
+        ("BringWindowToTop", 0x12),
+        ("SetForegroundWindow", 0x12),
+        ("AttachThreadInput", 61, False),
+        ("AttachThreadInput", 62, False),
+    ] or _foreground_calls(fake)[2:] == [
+        ("AttachThreadInput", 62, True),
+        ("AttachThreadInput", 61, True),
+        ("BringWindowToTop", 0x12),
+        ("SetForegroundWindow", 0x12),
+        ("AttachThreadInput", 62, False),
+        ("AttachThreadInput", 61, False),
+    ]
+
+
+def test_focus_window_detaches_even_if_activation_blows_up(fake, desktop):
+    fake.foreground_rule = "attach"
+    fake.missing.add("BringWindowToTop")
+    with pytest.raises(AttributeError):
+        desktop.focus_window(0x12)
+    assert not fake.attached
+
+
+def test_focus_window_reports_failure_honestly(fake, desktop):
+    fake.foreground_rule = "deny"
+    started = fake.clock.now
+    assert desktop.focus_window(0x12) is False
+    assert fake.foreground == 0x10 and fake.clock.now - started < 2.5
+    assert len([call for call in _foreground_calls(fake) if call[0] == "SetForegroundWindow"]) == 3
+
+
+def test_focus_window_does_not_attach_to_a_hung_window(fake, desktop):
+    fake.foreground_rule = "deny"
+    fake.windows[0x12].hung = True
+    assert desktop.focus_window(0x12) is False
+    assert "AttachThreadInput" not in fake.calls
+
+
+def test_focus_window_rejects_handles_that_are_not_windows(fake, desktop):
+    assert desktop.focus_window(0) is False
+    assert desktop.focus_window(0xDEAD) is False
+    assert "SetForegroundWindow" not in fake.calls
+
+
+def test_focus_window_never_attaches_a_thread_to_itself(fake, desktop):
+    fake.foreground_rule = "attach"
+    fake.windows[0x12].thread = fake.own_thread  # a window of this very thread
+    fake.windows[0x15].thread = 99
+    fake.foreground = 0x12
+    desktop.focus_window(0x15)
+    assert [event for event in fake.timeline if event[0] == "AttachThreadInput"] == [
+        ("AttachThreadInput", 99, True),
+        ("AttachThreadInput", 99, False),
+    ]
+
+
+# ---------------------------------------------------------------------------- opening
+@pytest.fixture
+def start_menu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], str]:
+    """Creates shortcut files under a temporary all-users / per-user Start menu."""
+    roots = {"ProgramData": tmp_path / "ProgramData", "AppData": tmp_path / "Roaming"}
+    for variable, root in roots.items():
+        monkeypatch.setenv(variable, str(root))
+
+    def add(variable: str, relative: str) -> str:
+        path = roots[variable] / "Microsoft" / "Windows" / "Start Menu" / "Programs" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+        return str(path)
+
+    return add
+
+
+@pytest.fixture
+def powershell(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Replaces the PowerShell call that lists the Start-menu applications."""
+    state = SimpleNamespace(apps=[], calls=[], error=None)
+
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
+        state.calls.append((command, options))
+        if state.error is not None:
+            raise state.error
+        return subprocess.CompletedProcess(command, 0, _start_apps_output(state.apps), b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return state
+
+
+def test_open_target_hands_the_target_to_the_shell_unchanged(fake, backend, start_menu, powershell):
+    targets = ["notepad", "https://example.com/a b?q=1&r=2", "ms-settings:display", r"C:\Users\me\My Documents\report 1.docx"]
+    for target in targets:
+        fake.shell_results[target] = 0
+        backend.open_target(target)
+    assert fake.opened == targets
+    assert powershell.calls == []
+    assert not fake.apartments  # the helper threads left their apartments again
+
+
+def test_open_target_never_splits_a_command_line(fake, backend, start_menu, powershell):
+    fake.shell_results["notepad"] = 0
+    with pytest.raises(BackendError):
+        backend.open_target("notepad C:\\secret.txt")
+    with pytest.raises(BackendError):
+        backend.open_target('cmd /c "del x"')
+    assert fake.opened == []
+    assert [event[1] for event in fake.timeline] == ["notepad C:\\secret.txt", 'cmd /c "del x"']
+
+
+def test_open_target_finds_a_start_menu_shortcut_by_name(fake, backend, start_menu, powershell):
+    word = start_menu("ProgramData", "Word.lnk")
+    start_menu("ProgramData", "Accessories/Wordpad.lnk")
+    start_menu("ProgramData", "Readme.txt")
+    chrome = start_menu("AppData", "Google Chrome.lnk")
+    fake.shell_results.update({word: 0, chrome: 0})
+    backend.open_target("word")
+    assert fake.opened == [word] and powershell.calls == []  # an exact name needs no PowerShell
+    backend.open_target("chrome")
+    assert fake.opened == [word, chrome]
+
+
+def test_open_target_prefers_an_exactly_named_store_app_to_a_similar_shortcut(fake, backend, start_menu, powershell):
+    start_menu("ProgramData", "Accessories/Wordpad.lnk")
+    powershell.apps = [{"Name": "Word", "AppID": "Microsoft.Office.Word!App"}]
+    fake.shell_results["shell:AppsFolder\\Microsoft.Office.Word!App"] = 0
+    backend.open_target("word")
+    assert fake.opened == ["shell:AppsFolder\\Microsoft.Office.Word!App"]
+
+
+def test_open_target_explains_a_matched_application_that_does_not_start(fake, backend, start_menu, powershell):
+    broken = start_menu("ProgramData", "Broken.lnk")
+    denied = start_menu("ProgramData", "Denied.lnk")
+    fake.shell_results.update({broken: 2, denied: 5})
+    with pytest.raises(BackendError, match="Could not find anything named 'broken'"):
+        backend.open_target("broken")
+    with pytest.raises(BackendError, match="Windows denied access to 'Denied'"):
+        backend.open_target("denied")
+
+
+def test_open_target_finds_store_apps_by_their_japanese_names(fake, backend, start_menu, powershell):
+    powershell.apps = [
+        {"Name": "メモ帳", "AppID": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"},
+        {"Name": "電卓", "AppID": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},
+        {"Name": "設定", "AppID": "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"},
+    ]
+    for app in powershell.apps:
+        fake.shell_results["shell:AppsFolder\\" + app["AppID"]] = 0
+    for name in ("メモ帳", "電卓", "設定"):
+        backend.open_target(name)
+    assert fake.opened == ["shell:AppsFolder\\" + app["AppID"] for app in powershell.apps]
+    assert len(powershell.calls) == 1  # listed once, then remembered
+
+
+def test_open_target_runs_powershell_hidden_without_a_shell(fake, backend, start_menu, powershell):
+    with pytest.raises(BackendError):
+        backend.open_target("whatever")
+    command, options = powershell.calls[0]
+    assert command[0].lower().endswith(r"system32\windowspowershell\v1.0\powershell.exe".replace("\\", os.sep))
+    assert command[1:] == ["-NoProfile", "-NonInteractive", "-Command", win32.START_APPS_COMMAND]
+    assert options == {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "timeout": 6.0,
+        "creationflags": 0x08000000,
+        "check": False,
+    }
+
+
+def test_open_target_reports_nothing_found(fake, backend, start_menu, powershell):
+    with pytest.raises(BackendError) as error:
+        backend.open_target("存在しないアプリ")
+    assert str(error.value) == "Could not find anything named '存在しないアプリ' to open."
+
+
+def test_open_target_lists_the_candidates_when_the_name_is_ambiguous(fake, backend, start_menu, powershell):
+    start_menu("ProgramData", "Visual Studio Code.lnk")
+    start_menu("ProgramData", "Visual Studio 2022.lnk")
+    with pytest.raises(BackendError) as error:
+        backend.open_target("visual studio")
+    assert "Several applications match 'visual studio'" in str(error.value)
+    assert "Visual Studio Code" in str(error.value) and "Visual Studio 2022" in str(error.value)
+    assert fake.opened == []
+
+
+def test_open_target_tolerates_a_failing_powershell_and_retries_later(fake, backend, start_menu, powershell):
+    powershell.error = subprocess.TimeoutExpired("powershell", 6)
+    with pytest.raises(BackendError, match="Could not find anything"):
+        backend.open_target("電卓")
+    with pytest.raises(BackendError, match="Could not find anything"):
+        backend.open_target("電卓")
+    assert len(powershell.calls) == 1  # not asked again right away
+    powershell.error = None
+    powershell.apps = [{"Name": "電卓", "AppID": "Calc!App"}]
+    fake.shell_results["shell:AppsFolder\\Calc!App"] = 0
+    fake.clock.sleep(31)
+    backend.open_target("電卓")
+    assert fake.opened == ["shell:AppsFolder\\Calc!App"]
+
+
+def test_open_target_notices_applications_installed_later(fake, backend, start_menu, powershell):
+    powershell.apps = [{"Name": "電卓", "AppID": "Calc!App"}]
+    with pytest.raises(BackendError):
+        backend.open_target("新しいアプリ")
+    powershell.apps.append({"Name": "新しいアプリ", "AppID": "New!App"})
+    fake.shell_results["shell:AppsFolder\\New!App"] = 0
+    with pytest.raises(BackendError):
+        backend.open_target("新しいアプリ")  # the list is still fresh
+    fake.clock.sleep(301)
+    backend.open_target("新しいアプリ")
+    assert fake.opened == ["shell:AppsFolder\\New!App"] and len(powershell.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        (1155, "No program is associated with 'data.xyz'."),
+        (5, "Windows denied access to 'data.xyz'."),
+        (1223, "Opening 'data.xyz' was cancelled."),
+        (1156, "Windows could not open 'data.xyz' (error 1156)."),
+    ],
+)
+def test_open_target_explains_other_shell_errors_without_guessing_an_application(fake, backend, start_menu, powershell, code, message):
+    fake.shell_results["data.xyz"] = code
+    with pytest.raises(BackendError) as error:
+        backend.open_target("  data.xyz  ")
+    assert str(error.value) == message
+    assert powershell.calls == []
+
+
+def test_open_target_rejects_an_empty_target(fake, backend):
+    for empty in ("", "   "):
+        with pytest.raises(BackendError, match="empty"):
+            backend.open_target(empty)
+    assert "ShellExecuteExW" not in fake.calls
+
+
+def test_open_target_gives_up_on_a_shell_call_that_does_not_return(fake, backend, monkeypatch):
+    monkeypatch.setattr(windows, "_SHELL_TIMEOUT_S", 0.05)
+    fake.shell_gate = threading.Event()  # e.g. a UAC prompt waiting for the user
+    fake.shell_results["setup.exe"] = 0
+    try:
+        with pytest.raises(BackendError, match="security prompt may be waiting"):
+            backend.open_target("setup.exe")
+    finally:
+        fake.shell_gate.set()
+    for thread in threading.enumerate():
+        if thread.name == "hayate-shell":
+            thread.join(5)
+    assert not fake.apartments
+
+
+# ----------------------------------------------------------------------- accessibility
+class FakeElement:
+    def __init__(self, role: int, name: str | None = "", **properties: Any) -> None:
+        self.CurrentControlType = role
+        self.CurrentName = name
+        self.CurrentIsEnabled = properties.get("enabled", 1)
+        self.CurrentIsPassword = properties.get("password", 0)
+        self.CurrentBoundingRectangle = SimpleNamespace(
+            **dict(zip(("left", "top", "right", "bottom"), properties.get("box", (10, 20, 110, 50))))
+        )
+        self.value = properties.get("value")
+        self.parent: FakeElement | None = properties.get("parent")
+        self.value_reads = 0
+
+    def GetCurrentPropertyValue(self, property_id: int) -> Any:
+        assert property_id == 30045
+        self.value_reads += 1
+        return self.value
+
+
+class FakeAutomation:
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.at_point: dict[tuple[int, int], Any] = {}
+        self.focused: Any = None
+        self.delay = 0.0
+        self.calls = 0
+        self.ControlViewWalker = SimpleNamespace(GetParentElement=lambda element: element.parent)
+
+    def _answer(self, found: Any) -> Any:
+        self.calls += 1
+        self.clock.sleep(self.delay)
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def ElementFromPoint(self, point: Any) -> Any:
+        return self._answer(self.at_point.get((point.x, point.y)))
+
+    def GetFocusedElement(self) -> Any:
+        return self._answer(self.focused)
+
+
+COMTYPES_CLIENT = '''
+import sys
+
+import comtypes
+
+coinit_flags_at_import = getattr(sys, "coinit_flags", "unset")
+created = []
+
+
+class _Core:
+    CUIAutomation8 = "CUIAutomation8"
+    IUIAutomation2 = "IUIAutomation2"
+    IUIAutomation = "IUIAutomation"
+
+
+def GetModule(name):
+    assert name == "UIAutomationCore.dll"
+    return _Core
+
+
+def CreateObject(what, interface=None):
+    created.append((what, interface))
+    if what == "CUIAutomation8" and getattr(comtypes.automation, "legacy_only", False):
+        raise OSError("class not registered")
+    return comtypes.automation
+'''
+
+
+@pytest.fixture
+def uia(fake: FakeWindows, backend: WindowsBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeAutomation]:
+    """A comtypes stand-in that the backend really imports, so the import-time COM set-up is observable."""
+    (tmp_path / "comtypes").mkdir()
+    (tmp_path / "comtypes" / "client.py").write_text(COMTYPES_CLIENT, encoding="utf-8")
+    package = ModuleType("comtypes")
+    package.__path__ = [str(tmp_path / "comtypes")]  # type: ignore[attr-defined]
+    package.automation = FakeAutomation(fake.clock)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "comtypes", package)
+    monkeypatch.delitem(sys.modules, "comtypes.client", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    yield package.automation
+    sys.modules.pop("comtypes.client", None)
+    fake.apartments.clear()  # COM stays initialised on the worker thread by design
+
+
+def test_element_at_reports_the_control_under_the_point(fake, backend, uia):
+    uia.at_point[(150, 150)] = FakeElement(50000, "保存", box=(140, 140, 220, 170))
+    element = backend.element_at(150, 150)
+    assert (element.name, element.role, element.rect) == ("保存", "Button", Rect(140, 140, 80, 30))
+    assert (element.value, element.enabled, element.is_password) == (None, True, False)
+    assert backend.element_at(151, 151) is None  # nothing there
+
+
+def test_uia_is_set_up_in_the_multithreaded_apartment_without_leaking_the_flag(fake, backend, uia):
+    assert not hasattr(sys, "coinit_flags")
+    backend.element_at(1, 1)
+    import comtypes.client
+
+    assert comtypes.client.coinit_flags_at_import == win32.COINIT_MULTITHREADED
+    assert not hasattr(sys, "coinit_flags")
+    assert fake.apartments[threading.get_ident()] == win32.COINIT_MULTITHREADED
+    assert comtypes.client.created == [("CUIAutomation8", "IUIAutomation2")]
+    assert (uia.ConnectionTimeout, uia.TransactionTimeout) == (1000, 1500)
+
+
+def test_uia_restores_a_coinit_flag_that_somebody_else_set(fake, backend, uia, monkeypatch):
+    monkeypatch.setattr(sys, "coinit_flags", 2, raising=False)
+    backend.element_at(1, 1)
+    assert sys.coinit_flags == 2
+
+
+def test_uia_falls_back_to_the_first_automation_class(fake, backend, uia):
+    uia.legacy_only = True
+    uia.at_point[(1, 1)] = FakeElement(50004, "Name")
+    assert backend.element_at(1, 1).role == "Edit"
+    import comtypes.client
+
+    assert comtypes.client.created[-1] == ("{ff48dba4-60ef-4201-aa87-54103eef594e}", "IUIAutomation")
+    assert not hasattr(uia, "ConnectionTimeout")
+
+
+def test_uia_is_unavailable_on_a_single_threaded_apartment_thread(fake, backend, uia):
+    fake.apartments[threading.get_ident()] = win32.COINIT_APARTMENTTHREADED  # e.g. a GUI thread
+    uia.at_point[(1, 1)] = FakeElement(50000, "OK")
+    assert backend.element_at(1, 1) is None
+    assert backend.focused_element() is None
+    assert fake.calls.count("CoInitializeEx") == 1  # not tried again on every click
+    assert "comtypes.client" not in sys.modules
+
+
+def test_uia_is_unavailable_without_comtypes(fake, backend, monkeypatch):
+    monkeypatch.setitem(sys.modules, "comtypes", None)  # importing it raises ImportError
+    with _as_windows():
+        assert backend.element_at(1, 1) is None
+        assert backend.focused_element() is None
+    fake.apartments.clear()
+
+
+def test_element_value_is_read_for_edits_but_never_for_passwords(fake, backend, uia):
+    edit = FakeElement(50004, "Search", value="x" * 500)
+    password = FakeElement(50004, "Password", password=1, value="hunter2")
+    combo = FakeElement(50003, "Country", value="日本")
+    button = FakeElement(50000, "OK", value="ignored")
+    uia.at_point.update({(1, 1): edit, (2, 2): password, (3, 3): combo, (4, 4): button})
+    assert backend.element_at(1, 1).value == "x" * 200
+    found = backend.element_at(2, 2)
+    assert (found.value, found.is_password, password.value_reads) == (None, True, 0)
+    assert backend.element_at(3, 3).value == "日本"
+    assert (backend.element_at(4, 4).value, button.value_reads) == (None, 0)
+
+
+def test_element_details(fake, backend, uia):
+    uia.at_point[(1, 1)] = FakeElement(50011, None, enabled=0, box=(5, 5, 5, 40))
+    element = backend.element_at(1, 1)
+    assert (element.name, element.role, element.enabled, element.rect) == ("", "MenuItem", False, None)
+    uia.at_point[(2, 2)] = FakeElement(59999, "n" * 300)
+    element = backend.element_at(2, 2)
+    assert (element.name, element.role) == ("n" * 200, "")
+
+
+def test_an_unnamed_passive_element_is_replaced_by_its_actionable_parent(fake, backend, uia):
+    button = FakeElement(50000, "送信")
+    uia.at_point[(1, 1)] = FakeElement(50006, "", parent=button)  # the icon inside the button
+    assert (backend.element_at(1, 1).name, backend.element_at(1, 1).role) == ("送信", "Button")
+    window = FakeElement(50032, "Delete everything - App")
+    uia.at_point[(2, 2)] = FakeElement(50033, "", parent=window)  # blank area: not the whole window
+    assert (backend.element_at(2, 2).name, backend.element_at(2, 2).role) == ("", "Pane")
+    uia.at_point[(3, 3)] = FakeElement(50020, "label", parent=button)  # has a name of its own
+    assert backend.element_at(3, 3).role == "Text"
+    uia.at_point[(4, 4)] = FakeElement(50006, "", parent=None)
+    assert backend.element_at(4, 4).role == "Image"
+
+
+def test_focused_element(fake, backend, uia):
+    assert backend.focused_element() is None
+    uia.focused = FakeElement(50004, "Message", value="hello")
+    element = backend.focused_element()
+    assert (element.name, element.role, element.value) == ("Message", "Edit", "hello")
+
+
+def test_com_errors_mean_no_answer(fake, backend, uia):
+    uia.at_point[(1, 1)] = OSError("element not available")
+    uia.focused = RuntimeError("COM error")
+    assert backend.element_at(1, 1) is None
+    assert backend.focused_element() is None
+    broken = FakeElement(50000, "OK")
+    broken.GetCurrentPropertyValue = None
+    uia.at_point[(2, 2)] = FakeElement(50004, "x", value=None)
+    assert backend.element_at(2, 2).value is None  # an empty VARIANT, not an error
+
+
+def test_a_slow_process_is_skipped_for_a_minute(fake, backend, uia):
+    fake.add_window(0x200, "Sluggish", pid=5000, rect=(1000, 0, 1900, 600))
+    fake.z_order.insert(0, fake.z_order.pop())
+    uia.at_point.update({(1500, 300): FakeElement(50000, "Slow"), (200, 200): FakeElement(50000, "Fast")})
+    uia.delay = 1.0
+    assert backend.element_at(1500, 300).name == "Slow"  # answered, but too slowly
+    uia.delay = 0.0
+    assert backend.element_at(1500, 300) is None
+    assert backend.element_at(200, 200).name == "Fast"  # other processes are unaffected
+    assert uia.calls == 2
+    fake.clock.sleep(61)
+    assert backend.element_at(1500, 300).name == "Slow"
+
+
+def test_a_hung_process_is_skipped_for_focus_queries_too(fake, backend, uia):
+    uia.focused = OSError("timeout")
+    uia.delay = 1.5
+    assert backend.focused_element() is None
+    uia.focused = FakeElement(50004, "Message")
+    uia.delay = 0.0
+    assert backend.focused_element() is None  # the foreground process is still in the penalty box
+    fake.add_window(0x200, "Other", pid=5000)
+    fake.foreground = 0x200
+    assert backend.focused_element().name == "Message"
+
+
+# -------------------------------------------------------------------------- lifecycle
+def test_close_releases_keys_and_resources_and_can_be_repeated(fake, backend, grabber, uia):
+    backend.capture(Rect(0, 0, 2, 2))
+    grabbed = backend._mss
+    uia.at_point[(1, 1)] = FakeElement(50000, "OK")
+    assert backend.element_at(1, 1) is not None
+    backend.key_down("ctrl")
+    backend.key_down("?")
+    backend.close()
+    assert not fake.injected_down and grabbed.closed
+    assert backend.element_at(1, 1) is None
+    events = len(fake.timeline)
+    backend.close()
+    assert len(fake.timeline) == events
+
+
+def test_close_survives_a_grabber_that_cannot_be_closed_and_blocked_input(fake, backend, grabber):
+    backend.capture(Rect(0, 0, 2, 2))
+    backend._mss.close = lambda: (_ for _ in ()).throw(RuntimeError("wrong thread"))
+    backend.key_down("shift")
+    fake.input_limit = 0
+    backend.close()
+    assert backend._mss is None
+    fake.injected_down.clear()  # the release was blocked; nothing more the backend can do
