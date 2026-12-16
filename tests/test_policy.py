@@ -297,6 +297,25 @@ def test_run_and_new_task_dialogs_count_as_terminals():
     assert is_terminal(win("Create new task", "taskmgr.exe"))
     assert not is_terminal(win("新しいタスクの作成 - メモ", "notepad.exe"))
     assert not is_terminal(win("新しいタスクの作成", "notepad.exe"))  # only Task Manager's dialog of that name runs commands
+    # the Run dialog is a dialog box (#32770) and still counts
+    assert is_terminal(term("explorer.exe", "ファイル名を指定して実行", "#32770"))
+    assert is_terminal(term("Taskmgr.exe", "新しいタスクの作成", "#32770"))
+
+
+def test_a_dialog_box_of_a_terminal_program_is_no_terminal():
+    """A1-5: PuTTY's 設定 and the dialogs of other terminal programs take keys as dialogs do (Alt and a letter, or a
+    letter alone with a button focused, presses a button), not as commands."""
+    for app, title, class_name in (("putty.exe", "PuTTY 設定", "PuTTYConfigBox"), ("putty.exe", "PuTTY Event Log", "#32770"),
+                                   ("ttermpro.exe", "Tera Term: 確認", "#32770"), ("kitty.exe", "KiTTY Configuration", "#32770"),
+                                   ("cmd.exe", "コマンド プロンプト のプロパティ", "#32770")):
+        dialog = term(app, title, class_name)
+        assert not is_terminal(dialog), app
+        assert access_keys_matter(key("alt+d"), dialog, item("Default Settings")), app
+        assert access_keys_matter(key("d"), dialog, button("読込(L)")), app
+        assert Policy().check_key(key("alt+d"), dialog, None, controls=[button("削除(D)")]).title == (
+            S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+        ), app
+    assert is_terminal(term("putty.exe", "192.168.0.10 - PuTTY", "PuTTY"))
 
 
 def test_paste_combos():
@@ -2207,6 +2226,28 @@ def test_a_letter_alone_presses_no_control_where_buttons_do_not_take_it():
     assert menu.title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
 
 
+def test_a_letter_alone_in_a_wpf_or_windows_forms_window_is_checked_from_a_list_a_tab_or_a_slider():
+    """A1-2: WPF and Windows Forms press the button whose access key a letter is when the focused control does not
+    take the letter, so there a letter alone is checked as in a dialog box, whatever control has the focus (but a
+    text field, where it is typed)."""
+    p = Policy()
+    delete = button("削除(D)")
+    wpf = WindowInfo(4, "経費精算", "Expense.exe", Rect(0, 0, 800, 600), class_name="HwndWrapper[Expense.exe;;4f1b6c]")
+    forms = WindowInfo(5, "顧客管理", "Crm.exe", Rect(0, 0, 800, 600), class_name="WindowsForms10.Window.8.app.0.141b42a_r6_ad1")
+    for window in (wpf, forms):
+        for focus in (item("2024-12 交通費"), item("経費", role="TreeItem"), item("明細", role="TabItem"),
+                      ElementInfo(name="音量", role="Slider"), None):
+            assert access_keys_matter(key("d"), window, focus), (window.title, focus)
+            verdict = p.check_key(key("d"), window, focus, controls=[delete, button("登録(R)")])
+            assert verdict.title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)"), (window.title, focus)
+            assert p.check_key(key("r"), window, focus, controls=[delete, button("登録(R)")]).allowed
+            assert p.check_key(key("d"), window, focus, controls=None).title == S.CONFIRM_KEY_UNKNOWN.format(key="D")
+        assert not access_keys_matter(key("d"), window, ElementInfo(name="件名", role="Edit"))
+    # other programs keep the rule: a list takes the letter
+    assert not access_keys_matter(key("d"), explorer(), item("report.docx"))
+    assert not access_keys_matter(key("d"), win(), item("report.docx"))
+
+
 # ---- the helpers part 2 uses --------------------------------------------------------------------------
 def test_keys_that_open_a_menu():
     for combo in ("menu", "shift+f10", "f10", "alt", "alt+space", "alt+shift+space", "shift+menu"):
@@ -2690,6 +2731,21 @@ def test_a_search_phrase_written_right_after_a_channel_still_names_a_search_box(
     for name in ("Message #社内検索", "#社内を検索 へのメッセージ", "#検索で探す件 へのメッセージ", "Message #search-team"):
         box = ElementInfo(name=name, role="Edit", value="本番に反映します")
         assert p.check_key(key("enter"), SLACK, box).title == S.CONFIRM_SEND_MESSAGE, name
+
+
+def test_a_channel_whose_name_ends_in_a_search_phrase_after_other_words_is_still_a_message_box():
+    """A1-1: the search phrase is split off a channel or a person only where they start the box's name; after
+    "Message" and the like the whole mention is the channel's name, and Enter there sends the message."""
+    p = Policy()
+    discord = win("ランチを探す - Discord", "Discord.exe")
+    for window in (SLACK, discord, win("ランチを探す - Slack - Google Chrome", "chrome.exe")):
+        for name in ("Message #ランチを探す", "Message #資料を検索", "Message #社内で検索", "Message @検索で探す",
+                     "Write to #物件を探す", "Message #ランチ内を検索"):
+            box = ElementInfo(name=name, role="Edit", value="今日は休みます")
+            assert p.check_key(key("enter"), window, box).title == S.CONFIRM_SEND_MESSAGE, (window.title, name)
+            assert p.check_type("今日は休みます\n", window, box).title == S.CONFIRM_SEND_MESSAGE, (window.title, name)
+    for name in ("#general内を検索", "@taroで検索", "#ランチを探す"):  # the box's name starts with the channel: a search box
+        assert p.check_key(key("enter"), SLACK, ElementInfo(name=name, role="Edit", value="議事録")).allowed, name
 
 
 def test_what_was_typed_before_the_key_where_the_box_cannot_be_read_is_on_the_question_line_breaks_and_all():

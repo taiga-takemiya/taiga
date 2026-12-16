@@ -413,10 +413,12 @@ def _ends_run(
     combo: KeyCombo, *, password: bool, window: WindowInfo | None = None, focus: ElementInfo | None = None,
 ) -> bool:
     """A key before which a run of keyboard input ends (W§2): it switches window or desktop,
-    copies, opens a menu (``opens_menu``: in ``window``, with ``focus``), or leaves a password field."""
+    copies, opens a menu (``opens_menu``: in ``window``, with ``focus``), or leaves a password field:
+    Tab, and Alt and a letter or digit, which presses the button whose access key it is (A1-4: then it
+    is checked as that button, not shown as typed into the field)."""
     if _switches_window(combo) or _is_copy_key(combo) or opens_menu(combo, window, focus):
         return True
-    return password and combo.key == "tab"
+    return password and (combo.key == "tab" or ("alt" in combo.modifiers and is_access_key_press(combo, focus)))
 
 
 def _plan_action(action: Action) -> list[_Piece]:
@@ -642,6 +644,9 @@ class ActionExecutor:
         self._release: tuple[tuple[int, int], tuple[_Point, ElementInfo | None]] | None = None  # where a held button goes up
         self._last_escape: float | None = None  # when the agent last let go of Esc (S19)
         self._dropped: dict[str, str] | None = None  # a drag let go without Esc, not told yet (``_escape_drag``)
+        self._esc_refused: Exception | None = None  # the model's Esc refused with a button down (``_key_down``)
+        self._press_letters: frozenset[str] = frozenset()  # of the text about to be typed (``_check_letters``)
+        self._press_known = True
         self._blocked_policy: Policy | None = None  # the policy _blocked_seen was filled with
         self._blocked_seen: dict[tuple[str, str], bool] = {}
         self._clicking = False  # between the presses of a double or triple click
@@ -692,7 +697,8 @@ class ActionExecutor:
         self._task_id = task_id
         self._step_id = 0
         self._retry_point = None
-        self._menu = None
+        if self._menu is not None and not self._menu.popups:
+            self._menu = None  # only one whose pop-up was on the screen as the last request ended (``end_task``)
         self._clipboard_approved.clear()  # one question per request for the same clipboard text
         self._agent_sequence = self._agent_digest = None
         self._copy_pending = False
@@ -706,7 +712,7 @@ class ActionExecutor:
         """
         self.release_all()
         self._copied_over = None
-        self._menu = None
+        self._menu = self._menu_left_open()
         try:
             self._return_clipboard(time.sleep)
         except Exception:
@@ -926,6 +932,41 @@ class ActionExecutor:
                 still = True
             if not still:
                 self._menu = None
+        if self._menu is None:
+            self._pick_up_open_menu()
+
+    def _menu_left_open(self) -> _Menu | None:
+        """As a request ends: the menu followed, kept for the next request while one of its pop-ups is on the
+        screen (A1-3: the model left it open, and the next request, asked by voice without the panel taking the
+        keyboard, may choose in it with a letter); None otherwise. Never raises."""
+        menu = self._menu
+        if menu is None:
+            return None
+        try:
+            return menu if self._menu_evidence(menu) is True else None
+        except Exception:
+            log.debug("could not look for the menu's pop-ups", exc_info=True)
+            return None
+
+    def _pick_up_open_menu(self) -> None:
+        """A classic pop-up menu ("#32768") on the screen as a batch starts with no menu followed (opened by a
+        press on a drop-down button, by the user, or left open by an earlier request): followed from here on, for
+        the window in front and its focus, so that a letter is checked as the entry it chooses there (A1-3).
+        Menus that are no such window are not known here. Never raises."""
+        try:
+            listed = self._all_windows()
+            menus = {w.handle for w in listed or () if w.class_name == MENU_CLASS and not w.minimized}
+            if not menus:
+                return
+            assert listed is not None
+            front = self._foreground()
+            focus = self._focused()
+            before = frozenset(w.handle for w in listed if w.handle not in menus)
+            self._start_menu((front, focus), None, _handle(front), before, focus)
+            assert self._menu is not None
+            self._menu.popups |= menus
+        except Exception:
+            log.debug("could not look for a menu on the screen", exc_info=True)
 
     def _end_batch(self) -> None:
         """However the batch ended: a held button is let go only after Esc (S20; without it when the
@@ -948,6 +989,7 @@ class ActionExecutor:
         self._cached_point = None
         self._release = None
         self._actions = []
+        self._press_letters, self._press_known = frozenset(), True
 
     def _before_action(self, action: Action) -> None:
         """S15: a copy key's effect on the clipboard is looked at before the next action (unless
@@ -1448,8 +1490,12 @@ class ActionExecutor:
         if key == "esc" and self._held_buttons:
             # With a button of the agent's down (a manual drag) the desktop holds an Esc back for as long as the
             # user holds a modifier key, as it does the one that cancels a drag: not the user's, however long.
-            with self.guard.own_escape():
-                self.backend.key_down(key)
+            try:
+                with self.guard.own_escape():
+                    self.backend.key_down(key)
+            except Exception as e:
+                self._esc_refused = e  # ``_escape_drag`` does not wait for the same Esc once more (EXA-3)
+                raise
         elif key == "esc":
             # Otherwise it is held back briefly at most, and a wait for the user's modifier key ends in a refusal,
             # so an Esc seen during it is the user's once the grace is over. The grace starts again once the Esc
@@ -1501,9 +1547,12 @@ class ActionExecutor:
         Returns False when the button had to be let go without the Esc, which the desktop refused
         (``UserKeyHeld`` once the user kept a modifier key down too long) or failed: whatever was
         dragged may have been dropped where the pointer was. The user is told at once, the model
-        by the caller (``_told_drop``). True when no button was held, or the Esc went out (an Esc
-        whose key-up failed is let go of once more after the button, ``_let_go_of_escape``). Never
-        raises."""
+        by the caller (``_told_drop``). An Esc of the model's that the desktop refused with the
+        button down (``_key_down``) is not tried again: that wait for the user's modifier key, with
+        their Esc not taken as a stop, would start over (EXA-3). True when no button was held, or the
+        Esc went out (an Esc whose key-up failed is let go of once more after the button,
+        ``_let_go_of_escape``). Never raises."""
+        refused, self._esc_refused = self._esc_refused, None
         if not self._held_buttons:
             return True
         for key in reversed(self._held_keys):  # Ctrl+Esc would open the Start menu
@@ -1513,17 +1562,20 @@ class ActionExecutor:
                 pass
         self._held_keys.clear()
         pressed = released = False
-        try:
-            with self.guard.own_escape():
-                self.backend.key_down("esc")
-                pressed = True
-                self.backend.key_up("esc")
-                released = True
-            self._last_escape = time.monotonic()
-        except Exception as e:
-            log.debug("could not press Esc to cancel a drag", exc_info=True)
-            if not pressed:
-                self._dropped = self._drop_facts(e)  # read before the button goes up
+        if refused is not None:
+            self._dropped = self._drop_facts(refused)  # read before the button goes up
+        else:
+            try:
+                with self.guard.own_escape():
+                    self.backend.key_down("esc")
+                    pressed = True
+                    self.backend.key_up("esc")
+                    released = True
+                self._last_escape = time.monotonic()
+            except Exception as e:
+                log.debug("could not press Esc to cancel a drag", exc_info=True)
+                if not pressed:
+                    self._dropped = self._drop_facts(e)  # read before the button goes up
         for button in reversed(self._held_buttons):
             try:
                 self.backend.mouse_up(button)  # type: ignore[arg-type]
@@ -1894,10 +1946,11 @@ class ActionExecutor:
                 )
                 if verdict.kind != "allow":
                     raise _Stop(_DRAG_CHANGED, note=S.STEP_DRAG_CANCELLED)
-        except _Stop:
-            if not self._escape_drag():
+        except _Stop as stop:
+            escaped = self._escape_drag()
+            if not escaped and str(stop) == _DRAG_CHANGED:
                 raise _Stop(self._told_drop(_DRAG_DROPPED), note=S.STEP_DRAG_DROPPED) from None
-            raise
+            raise  # another stop keeps its words (a protected window there, EXA-4); ``run`` adds where it was let go
         return point
 
     def _clicks_for_left(self, x: int, y: int, count: int) -> int:
@@ -2458,7 +2511,11 @@ class ActionExecutor:
         """R3-TYPE-AKEY: each letter or digit of ``text`` (once) that may press a control through its access
         key here is checked as that key, the controls searched for once. Where they cannot be read every
         letter asks the same question: the first one asks it, saying that the others may press a button too.
-        True when the user was asked (and said yes)."""
+        True when the user was asked (and said yes).
+        Sets ``_press_letters``, the letters of ``text`` that may press a control (those of a control found,
+        or all of those checked when the controls cannot be read), and ``_press_known``, whether they could:
+        ``_send`` types up to each of them and looks again before the rest (EXA-1)."""
+        self._press_letters, self._press_known = frozenset(), True
         combos = [
             KeyCombo((), ch) for ch in dict.fromkeys(text.casefold())
             if ch.isascii() and ch.isalnum() and access_keys_matter(KeyCombo((), ch), window, focus, self._menu_target)
@@ -2466,6 +2523,11 @@ class ActionExecutor:
         if not combos:
             return False
         controls = self._access_controls()
+        if controls is None:
+            self._press_letters, self._press_known = frozenset(c.key for c in combos), False
+        else:
+            keys = {_access_key(control) for control in controls if control.enabled}
+            self._press_letters = frozenset(c.key for c in combos if c.key in keys)
         asked = False
         for combo in combos:
             verdict, names, clip = self._key_check(combo, window, focus, searched=(controls,))
@@ -2591,17 +2653,12 @@ class ActionExecutor:
 
     def _send(self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None, run: _Run | None) -> None:
         if piece.kind == "text":
-            for start in range(0, len(piece.text), TYPE_CHUNK):
-                if start:  # a run checks its place again before each chunk (W§2 step 5)
-                    if run is not None:
-                        self._check_run_target(run, None)
-                    else:
-                        self._check_same_window(_handle(window))
-                self.guard.check()
-                chunk = piece.text[start:start + TYPE_CHUNK]
-                self.backend.type_text(chunk)
-                self._sent += len(chunk)
-                self.guard.sleep(self.timing.type_chunk_gap)
+            letters, known = self._press_letters, self._press_known  # from ``_check_piece`` for this piece
+            self._press_letters, self._press_known = frozenset(), True
+            if run is None and letters:
+                self._type_pressing(piece.text, window, focus, letters, known)
+            else:
+                self._type_chunks(piece.text, window, run)
         elif piece.kind == "tab":
             self.guard.check()
             self.backend.type_text("\t")
@@ -2626,6 +2683,49 @@ class ActionExecutor:
             self._press_combo(combo)
             self._sent += 1
             self._menu_after_key(combo, window, focus, before)
+
+    def _type_chunks(self, text: str, window: WindowInfo | None, run: _Run | None, *, first: bool = True) -> None:
+        """``text`` in bursts of ``TYPE_CHUNK`` characters. Before each burst but the first of the piece
+        (``first``: this text starts it) a run checks its place again (W§2 step 5), other input its window."""
+        for start in range(0, len(text), TYPE_CHUNK):
+            if start or not first:
+                if run is not None:
+                    self._check_run_target(run, None)
+                else:
+                    self._check_same_window(_handle(window))
+            self.guard.check()
+            chunk = text[start:start + TYPE_CHUNK]
+            self.backend.type_text(chunk)
+            self._sent += len(chunk)
+            self.guard.sleep(self.timing.type_chunk_gap)
+
+    def _type_pressing(
+        self, text: str, window: WindowInfo | None, focus: ElementInfo | None, letters: frozenset[str], known: bool,
+    ) -> None:
+        """EXA-1: ``text`` where some of its letters may press a control through its access key (``letters``,
+        from ``_check_letters``): it is typed up to and including each of them, and then the same window and
+        focused control must still be there for the rest, which is not typed when either changed (the letter
+        pressed a button: a dialog closed, the focus moved; the questions were about the window as it was).
+        Where the controls could be read (``known``), the rest is checked again first, against the controls
+        as they are then: a press can show others."""
+        handle = _handle(window)
+        first = True
+        while text:
+            cut = next((i + 1 for i, ch in enumerate(text) if ch.casefold() in letters), len(text))
+            part, text = text[:cut], text[cut:]
+            self._type_chunks(part, window, None, first=first)
+            first = False
+            if not text:
+                break
+            self.guard.sleep(self.timing.after_key)  # what the letter pressed shows before the look
+            self._check_same_window(handle)
+            now = self._focused()
+            if not _same_control(now, focus):
+                raise _Stop(_INPUT_TARGET_CHANGED, note=S.STEP_INPUT_TARGET_CHANGED)
+            if known:
+                self._check_letters(text, window, now)
+                letters, known = self._press_letters, self._press_known
+                self._press_letters, self._press_known = frozenset(), True
 
     def _type_in_menu(self, number: int, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
         """A ``type`` while a menu is open and the focus is not in a text field: its letters choose

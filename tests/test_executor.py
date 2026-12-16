@@ -2092,6 +2092,39 @@ def test_the_menu_of_a_program_still_on_the_screen_keeps_its_target_in_the_next_
     assert fb.ran == []
 
 
+def test_a_menu_left_open_by_the_last_request_is_still_followed_in_the_next():
+    """A1-3: the model left the context menu of setup.exe open, and the next request (asked by voice: the panel did
+    not take the keyboard) presses O: it chooses 開く(O), which starts the program, so it asks."""
+    fb, ex, log, asker, guard = make(ExplorerMenus(1000, 800), answer=False)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    ex.end_task()
+    guard.begin_task()
+    ex.begin_task(2)
+    ex.run([{"action": "key", "text": "o"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and fb.ran == []
+    # a menu that closed before the request ended is not kept
+    fb.close_menu()
+    ex.end_task()
+    guard.begin_task()
+    ex.begin_task(3)
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "o"}])
+    assert asker.calls == [] and fb.ran == []
+
+
+def test_a_classic_menu_no_step_opened_is_followed_once_it_is_seen():
+    """A1-3: a classic pop-up menu on the screen that the agent did not open (the user's, or one a drop-down button
+    opened): a letter chooses its entry, so 開く(O) asks; once it is gone a letter is no choice in it."""
+    fb, ex, log, asker, guard = make(ExplorerMenus(1000, 800), answer=False)
+    fb.open_menu()
+    ex.run([{"action": "key", "text": "o"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and fb.ran == []
+    fb.close_menu()
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "o"}])
+    assert asker.calls == [] and fb.events_of("key_down") == [("key_down", "o")]
+
+
 def test_a_press_on_an_entry_read_as_text_stays_in_the_menu():
     """V1-01 / B5: the Windows 11 menu's entries are read as text; 「その他のオプションを確認」 opens the classic
     menu of the same file, whose 開く(O) starts it."""
@@ -3017,11 +3050,85 @@ def test_letters_typed_where_they_press_a_dialogs_buttons_are_checked_as_those_k
     fb, ex, log, asker, guard = make(save_prompt(ElementInfo("ファイル名", "Edit", value="")), answer=False)
     ex.run([{"action": "type", "text": "notes"}])
     assert asker.calls == [] and fb.typed == ["notes"]
-    # the buttons cannot be read: one question for the text, saying its other letters may press one too
+    # the buttons cannot be read: one question for the text, saying its other letters may press one too; each
+    # letter may press one, so the window and the focus are looked at again after each (EXA-1)
     fb, ex, log, asker, guard = make(save_prompt(controls=False), answer=True)
     ex.run([{"action": "type", "text": "notes"}])
     assert [c[0] for c in asker.calls] == [S.CONFIRM_KEY_UNKNOWN.format(key="N")], asker.calls
-    assert S.TYPE_KEYS_UNKNOWN_NOTE.format(text="notes") in asker.calls[0][1] and fb.typed == ["notes"]
+    assert S.TYPE_KEYS_UNKNOWN_NOTE.format(text="notes") in asker.calls[0][1] and fb.typed == list("notes")
+
+
+class SavePromptKeys(TypingBox):
+    """Notepad's save prompt, pressed through its buttons' access keys by typed letters as Windows' dialog manager
+    does: S presses 保存する(S) and N 保存しない(N), which close it and give the editor the focus back."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pressed = []
+        self.prompt = None
+
+    def type_text(self, text):
+        for ch in text:
+            key = ch.casefold()
+            if self.prompt is not None and key in ("s", "n"):
+                self.pressed.append({"s": "保存する(S)", "n": "保存しない(N)"}[key])
+                self.remove_window(self.prompt.handle)
+                self.prompt, self.access_controls = None, []
+                self.focused = ElementInfo("テキスト エディター", "Edit", value="")
+                continue
+            super().type_text(ch)
+
+
+def test_text_typed_into_a_dialog_stops_once_a_letter_pressed_one_of_its_buttons():
+    """EXA-1: the questions about typed letters are about the dialog as it is; the first letter that presses one of
+    its buttons may close it (S of 'Sunday' presses 保存する(S), though the user was asked about 保存しない(N)), so
+    the text is typed up to that letter, and the rest only into the same window and control."""
+    fb = SavePromptKeys(1000, 800)
+    fb.add_window("メモ帳", Rect(0, 0, 900, 700), "notepad.exe")
+    fb.prompt = fb.add_window("メモ帳", Rect(300, 250, 400, 160), "notepad.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo(n, "Button") for n in ("保存する(S)", "保存しない(N)", "キャンセル")]
+    fb.focused = ElementInfo("保存する(S)", "Button")
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    result = ex.run([{"action": "type", "text": "Sunday notes"}, {"action": "key", "text": "Return"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="保存しない(N)")], asker.calls
+    assert fb.pressed == ["保存する(S)"] and fb.typed == [] and fb.events_of("key_down") == []
+    assert result.failed and "partway" in result.lines[0], result.lines
+    assert log.of(StepFinished)[0].note == S.STEP_INPUT_TARGET_CHANGED
+
+
+class DetailsDialog(TypingBox):
+    """A dialog whose 詳細(D) shows a 削除(E) button when a typed D presses it; the dialog and its focus stay."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pressed = []
+
+    def type_text(self, text):
+        for ch in text:
+            key = ch.casefold()
+            names = [c.name for c in self.access_controls or []]
+            if key == "d" and "詳細(D)" in names:
+                self.pressed.append("詳細(D)")
+                if "削除(E)" not in names:
+                    self.access_controls = [*self.access_controls, ElementInfo("削除(E)", "Button")]
+                continue
+            if key == "e" and "削除(E)" in names:
+                self.pressed.append("削除(E)")
+                continue
+            super().type_text(ch)
+
+
+def test_what_the_rest_of_the_text_may_press_is_checked_again_after_a_letter_pressed_a_button():
+    """EXA-1: a letter pressed 詳細(D), which showed 削除(E) in the same dialog with the same focus: the rest of the
+    text is checked against the controls as they are then, so its E asks before it presses 削除(E)."""
+    fb = DetailsDialog(1000, 800)
+    fb.add_window("プロパティ", Rect(200, 200, 500, 300), "app.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo(n, "Button") for n in ("詳細(D)", "キャンセル")]
+    fb.focused = ElementInfo("キャンセル", "Button")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    result = ex.run([{"action": "type", "text": "de"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(E)")], asker.calls
+    assert fb.pressed == ["詳細(D)"] and result.failed, (fb.pressed, result.lines)
 
 
 def mail_compose(field):
@@ -3061,6 +3168,35 @@ def test_alt_and_a_letter_in_a_dialog_box_of_tera_term_is_checked_as_its_access_
     fb, ex, log, asker, guard = make(fb, answer=False)
     ex.run([{"action": "key", "text": "alt+d"}])
     assert asker.calls == [] and ("key_down", "d") in fb.events
+
+
+def test_the_dialog_box_of_any_terminal_program_takes_letters_as_its_buttons_access_keys():
+    """A1-5: PuTTY's 設定 is a dialog box (of a class of its own), no terminal: Alt+D presses its 削除(D) (it went
+    through as a key of the run unasked), and with a button focused a letter alone does, asked as that button (not as
+    a command)."""
+    for focus, combo in ((ElementInfo("Default Settings", "ListItem"), "alt+d"), (ElementInfo("読込(L)", "Button"), "d")):
+        fb = FakeBackend(1000, 800)
+        fb.add_window("192.168.0.10 - PuTTY", Rect(0, 0, 1000, 800), "putty.exe", class_name="PuTTY")
+        fb.add_window("PuTTY 設定", Rect(200, 150, 500, 450), "putty.exe", class_name="PuTTYConfigBox")
+        fb.access_controls = [ElementInfo(n, "Button") for n in ("読込(L)", "保存(V)", "削除(D)")]
+        fb.focused = focus
+        fb, ex, log, asker, guard = make(fb, answer=False)
+        ex.run([{"action": "key", "text": combo}])
+        assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], (combo, asker.calls)
+        assert fb.events_of("key_down") == [], combo
+
+
+def test_alt_and_a_letter_after_a_password_is_checked_as_the_button_it_presses():
+    """A1-4: Alt and a letter in a password field presses the dialog's button whose access key it is; it ends the
+    password's run, so it is asked about as that button (the run's question showed it as typed into the field)."""
+    fb = TypingBox(1000, 800)
+    fb.add_window("購入の確認", Rect(200, 200, 500, 300), "shop.exe", class_name="#32770")
+    fb.access_controls = [ElementInfo("購入する(B)", "Button"), ElementInfo("カードを削除(D)", "Button")]
+    fb.focused = ElementInfo("パスワード", "Edit", is_password=True, value="")
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    ex.run([{"action": "type", "text": "hunter2"}, {"action": "key", "text": "alt+b"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_PASSWORD_FIELD, S.CONFIRM_RISKY_CLICK.format(name="購入する(B)")], asker.calls
+    assert fb.typed == ["hunter2"] and ("key_down", "b") in fb.events
 
 
 class HalfTyping(FakeBackend):
@@ -3199,6 +3335,40 @@ def test_a_drag_that_cannot_be_cancelled_with_esc_is_let_go_and_the_step_says_wh
     ], result.lines
     assert result.observation is not None and result.stopped is None
     assert [f.note for f in log.of(StepFinished)] == [S.STEP_DRAG_DROPPED]
+    assert log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
+
+
+class ProtectedEndEscRefused(AppearsDuringDrag):
+    """A protected window opens where the drag ends, and the desktop refuses the Esc that would cancel the drag."""
+
+    def key_down(self, key):
+        if key == "esc" and self.held_buttons:
+            self.events.append(("refused", key))
+            raise UserKeyHeld(MODIFIER_TYPED)
+        super().key_down(key)
+
+
+def test_a_protected_window_at_the_drop_point_is_still_named_when_the_drag_cannot_be_cancelled():
+    """EXA-4: the drop point turned into a protected window and the Esc that cancels the drag was refused: the step
+    still says the window is protected (tell the user), and the batch adds where the button was let go."""
+    fb, ex, log, asker, guard = make(ProtectedEndEscRefused(1000, 800), blocked=["1Password"])
+    result = ex.run([{"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [700, 500]},
+                     {"action": "type", "text": "x"}])
+    assert fb.held_buttons == [] and ("refused", "esc") in [e[:2] for e in fb.events] and fb.typed == []
+    assert "a protected app" in result.lines[0] and "tell the user" in result.lines[0], result.lines
+    assert result.lines[-1] == GIVEN_UP.format("700, 500"), result.lines
+    assert log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
+
+
+def test_an_esc_of_the_models_refused_during_a_drag_is_not_waited_for_once_more():
+    """EXA-3: the desktop refused the model's own Esc while the button was down (it waited for the user's modifier key
+    first): the drag is let go without a second wait for the same key, and that is told."""
+    fb, ex, log, asker, guard = make(EscRefused(1000, 800, risky_at=None))
+    result = ex.run([{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"},
+                     {"action": "mouse_move", "coordinate": [300, 300]}, {"action": "key", "text": "Escape"},
+                     {"action": "left_mouse_up"}])
+    assert [e[:2] for e in fb.events].count(("refused", "esc")) == 1 and fb.held_buttons == []
+    assert result.failed and result.lines[-1] == GIVEN_UP.format("300, 300"), result.lines
     assert log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
 
 

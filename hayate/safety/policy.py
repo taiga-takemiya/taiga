@@ -250,8 +250,13 @@ _TERA_TERM_CLASSES = frozenset({"vtwin32"})
 #: the other way round from VTE and the xterm family.
 _KDE_TERMINAL_APPS = frozenset({"konsole", "yakuake"})
 _KDE_TERMINAL_CLASSES = frozenset({"konsole", "yakuake"})
-#: A dialog box (also the file dialogs, whose list shows the shell's menu of a file).
-_DIALOG_CLASS = "#32770"
+#: Dialog boxes (also the file dialogs, whose list shows the shell's menu of a file): the system's class, and the one
+#: PuTTY gives its 設定 box (a dialog with a class of its own, run by the same dialog manager).
+_DIALOG_CLASSES = frozenset({"#32770", "puttyconfigbox"})
+#: The window classes (folded) of WPF ("HwndWrapper[App.exe;;…]") and Windows Forms ("WindowsForms10.Window.8.app…")
+#: programs: like a dialog box, they press the button whose access key a letter is when the focused control
+#: does not take the letter itself (WPF's AccessKeyManager, the mnemonics of Windows Forms).
+_LETTER_KEY_FRAMEWORKS = ("hwndwrapper[", "windowsforms10.")
 
 # Boxes that run what is typed although their window is not a terminal: the Start menu's search,
 # the address bar of Explorer and of the file dialogs, and the integrated terminal of VS Code
@@ -324,9 +329,12 @@ _SEARCH_BOX_WORDS = ("検索", "探す", "フィルタ", "絞り込み", "絞込
 _SEARCH_BOX_NAME = re.compile(r"(?<![a-z])(?:search|find|filter|address|url|jump to)(?![a-z])")
 #: A channel or a person named in the name of a message box ("Message #search-team", 「#検索改善 へのメッセージ」):
 #: a word of that name says nothing about the box, so the search words are looked for outside it (on the folded
-#: name; a channel's name has no white space). A search phrase that ends the name right after it is no part of
-#: it (「#general内を検索」, 「@taroで検索」: R3-MINOR-D-OVERASK); 「#社内を検索 へのメッセージ」 stays a channel.
-_MENTION = re.compile(r"[#@][^\s#@]+?(?=(?:内)?[をで](?:検索|絞り込み|絞込|フィルター?|探す)[\s.…]*$|[\s#@]|$)")
+#: name; a channel's name has no white space).
+_MENTION = re.compile(r"[#@][^\s#@]+")
+#: A search phrase that ends the name right after the channel or person that starts it is no part of their name
+#: (「#general内を検索」, 「@taroで検索」: R3-MINOR-D-OVERASK). Only there: after other words the whole mention is
+#: a name, so "Message #ランチを探す" and 「#社内を検索 へのメッセージ」 stay message boxes (A1-1).
+_MENTION_THEN_SEARCH = re.compile(r"^\s*[#@][^\s#@]+?(?=(?:内)?[をで](?:検索|絞り込み|絞込|フィルター?|探す)[\s.…]*$)")
 #: The sign-in fields of a chat service's page (by their whole name, folded, without white space): Enter
 #: there signs in, it sends no message.
 _ACCOUNT_FIELDS = frozenset({
@@ -609,7 +617,7 @@ def _is_file_view(window: WindowInfo | None) -> bool:
 
 def _is_file_dialog(window: WindowInfo | None) -> bool:
     """A dialog box: the file dialogs (開く, 名前を付けて保存) are, and their list shows the shell's menu of a file."""
-    return window is not None and _DIALOG_CLASS in _classes(window)
+    return window is not None and bool(_DIALOG_CLASSES & _classes(window))
 
 
 def _menu_program(window: WindowInfo | None, target: ElementInfo | None) -> str | None:
@@ -926,7 +934,9 @@ def _is_message_box(element: ElementInfo | None, kind: str = "chat") -> bool:
     「#移動連絡 へのメッセージ」 are message boxes (D), "Search in #general" is a search box."""
     if element is None or element.role.casefold() not in _TEXT_ROLES:
         return False
-    name = _MENTION.sub(" ", _fold(element.name))
+    name = _fold(element.name)
+    lead = _MENTION_THEN_SEARCH.match(name)
+    name = " " + name[lead.end():] if lead is not None else _MENTION.sub(" ", name)
     compact = "".join(name.split())
     if any(word in compact for word in _SEARCH_BOX_WORDS) or _SEARCH_BOX_NAME.search(name) is not None:
         return False
@@ -1041,16 +1051,19 @@ def _special_key(combo: KeyCombo) -> Verdict | None:
 def is_terminal(window: WindowInfo | None) -> bool:
     """Whether keys typed into this window run as commands: a console or terminal emulator,
     recognised by its window class or by its program name, or the Run dialog (and its twin in
-    Task Manager)."""
+    Task Manager). A dialog box of a terminal program (PuTTY's 設定, Tera Term's) is none: its
+    keys go to its controls, and a letter presses its buttons (A1-5)."""
     if window is None:
         return False
     app = window.app.casefold()
+    title = _norm(window.title)
+    if title in _RUN_DIALOG_TITLES or (app == "taskmgr.exe" and title in _NEW_TASK_TITLES):
+        return True
+    if _is_file_dialog(window):
+        return False
     if app in _TERMINAL_APPS or any(fnmatch.fnmatchcase(app, pattern) for pattern in _TERMINAL_APP_PATTERNS):
         return True
-    if _classes(window) & _TERMINAL_CLASSES:
-        return True
-    title = _norm(window.title)
-    return title in _RUN_DIALOG_TITLES or (app == "taskmgr.exe" and title in _NEW_TASK_TITLES)
+    return bool(_classes(window) & _TERMINAL_CLASSES)
 
 
 def _is_integrated_terminal(window: WindowInfo | None, element: ElementInfo | None) -> bool:
@@ -1123,12 +1136,16 @@ def access_keys_matter(
 
 
 def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None) -> bool:
-    """Whether a letter pressed alone may press a button through its access key: in a dialog box, or
-    with the focus on a button, check box or radio button of a program (a web page takes no access key
-    without Alt). A letter typed into a text field never gets here (``is_access_key_press``), nor one
-    typed into a password field (the password rule asks first). Elsewhere a letter alone presses no
-    control but in an open menu, whether the controls it could press are known or not."""
+    """Whether a letter pressed alone may press a button through its access key: in a dialog box, in a
+    window of WPF or Windows Forms (``_LETTER_KEY_FRAMEWORKS``: they take a letter the focused control does
+    not use as an access key, from a list, a tab or a slider too: A1-2), or with the focus on a button,
+    check box or radio button of a program (a web page takes no access key without Alt). A letter typed
+    into a text field never gets here (``is_access_key_press``), nor one typed into a password field (the
+    password rule asks first). Elsewhere a letter alone presses no control but in an open menu, whether
+    the controls it could press are known or not."""
     if _is_file_dialog(window):
+        return True
+    if window is not None and any(part.startswith(_LETTER_KEY_FRAMEWORKS) for part in _classes(window)):
         return True
     browser = window is not None and window.app.casefold().removesuffix(".exe") in _BROWSER_APPS
     return element is not None and element.role.casefold() in _BUTTON_ROLES and not browser
