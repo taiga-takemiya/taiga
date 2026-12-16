@@ -7,14 +7,15 @@ around the capture, and a black screen is never sent as a screenshot.
 """
 
 import io
-import os
-import threading
-import time
+import random
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
+import hayate.agent.executor as executor_module
+import hayate.agent.observe as observe_module
 from hayate import strings as S
 from hayate.agent.executor import ActionExecutor, Timing
 from hayate.agent.observe import ScreenObserver
@@ -26,13 +27,71 @@ from hayate.safety.policy import Policy
 
 MASK = (38, 38, 42)  # observe._MASK_COLOR
 OWN = (120, 124, 132)  # observe._OWN_COLOR
+BG = (236, 238, 242)  # FakeBackend's background
 PANEL = (200, 30, 200)  # what our panel looks like when a capture catches it
 DIALOG = (20, 60, 160)  # far from the background in grey, as a real dialog with text and borders is
 #: captures happen back to back, so these tests count captures instead of timing them
 FAST = replace(Timing.instant(), settle_poll=0.002, settle_max=1.0)
+#: the real delays, for tests on a virtual clock (no human pointer to wait for)
+REAL = Timing(idle_needed=0)
 
 
-def make(fb=None, *, timing=None, blocked=None, own=None, quality="max"):
+class Clock:
+    """Virtual time for the executor and the observer: their sleeps and captures move it on,
+    nothing waits for real, so what a test sees never depends on thread scheduling or on how busy
+    the machine is. ``after(delay, fn)`` runs ``fn(fb)`` at the first capture at or after that
+    time: an application that repaints a moment later."""
+
+    CAPTURE = 0.01  # what one capture costs
+
+    def __init__(self, monkeypatch):
+        self.monkeypatch = monkeypatch
+        self.now = 1000.0
+        self.due = []
+        self.waits = []  # (start, end) of every _settle
+
+    def attach(self, fb, ex):
+        clock = SimpleNamespace(monotonic=lambda: self.now, sleep=lambda seconds: None)
+        self.monkeypatch.setattr(executor_module, "time", clock)
+        self.monkeypatch.setattr(observe_module, "time", clock)
+
+        def sleep(seconds):
+            ex.guard.check()
+            self.now += max(0.0, seconds)
+
+        self.monkeypatch.setattr(ex.guard, "sleep", sleep)
+        real_capture = fb.capture
+
+        def capture(rect):
+            self.now += self.CAPTURE
+            due = [item for item in self.due if item[0] <= self.now]
+            self.due = [item for item in self.due if item[0] > self.now]
+            for _, fn in sorted(due, key=lambda item: item[0]):
+                fn(fb)
+            return real_capture(rect)
+
+        fb.capture = capture
+        real_settle = ex._settle
+
+        def settle(**kwargs):
+            start = self.now
+            try:
+                return real_settle(**kwargs)
+            finally:
+                self.waits.append((start, self.now))
+
+        self.monkeypatch.setattr(ex, "_settle", settle)
+
+    def after(self, delay, fn):
+        self.due.append((self.now + delay, fn))
+
+    @property
+    def closing_wait(self):
+        start, end = self.waits[-1]
+        return end - start
+
+
+def make(fb=None, *, timing=None, blocked=None, own=None, quality="max", clock=None):
     fb = fb or FakeBackend(800, 600)
     policy = Policy(blocked or [])
     log = EventLog()
@@ -42,6 +101,8 @@ def make(fb=None, *, timing=None, blocked=None, own=None, quality="max"):
     ex = ActionExecutor(
         fb, observer, policy, guard, log, confirm=lambda *a: asked.append(a) or True, timing=timing or Timing.instant()
     )
+    if clock is not None:
+        clock.attach(fb, ex)
     guard.begin_task()
     ex.begin_task(1)
     ex.look()
@@ -153,27 +214,28 @@ def test_an_immediate_reaction_is_not_held_up():
 
 
 @pytest.mark.parametrize("where", ["nothing", "Edit", "CheckBox", "Pane"])
-def test_a_click_where_no_reaction_is_likely_takes_two_captures(where):
+def test_a_click_where_no_reaction_is_likely_takes_two_captures(where, monkeypatch):
     """The latency budget: a click on a still screen is not slower than before."""
     fb = FakeBackend(800, 600)
     if where != "nothing":
         fb.add_button(Rect(300, 100, 120, 40), "名前", lambda b: None, role=where, color=(255, 255, 255))
-    fb, ex, log, asked = make(fb, timing=replace(FAST, react_wait=2.0))
+    clock = Clock(monkeypatch)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
     full = count_full_captures(fb)
-    started = time.monotonic()
     ex.run([{"action": "left_click", "coordinate": [360, 120]}])
-    assert len(full) == 2 and time.monotonic() - started < 0.5
+    assert len(full) == 2 and clock.closing_wait < REAL.settle_min + REAL.settle_poll + 0.05
 
 
-def test_the_wait_for_a_reaction_that_never_comes_is_bounded():
+def test_the_wait_for_a_reaction_that_never_comes_is_bounded(monkeypatch):
+    """A click on a button that ends up not reacting costs at most react_wait (0.8 s, the lead's
+    decision) and one more look."""
     fb = FakeBackend(800, 600)
     fb.add_button(Rect(300, 100, 120, 40), "何もしないボタン", lambda b: None)
-    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_poll=0.01, react_wait=0.3))
-    full = count_full_captures(fb)
-    started = time.monotonic()
+    clock = Clock(monkeypatch)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
     result = ex.run([{"action": "left_click", "coordinate": [360, 120]}])
-    elapsed = time.monotonic() - started
-    assert result.observation is not None and 0.25 <= elapsed < 1.0 and len(full) >= 5
+    assert REAL.react_wait == 0.8
+    assert result.observation is not None and 0.8 <= clock.closing_wait <= 0.8 + REAL.settle_poll + 0.05
 
 
 def test_no_reaction_is_waited_for_after_a_batch_that_did_not_finish():
@@ -233,28 +295,212 @@ def test_enter_in_a_multi_line_document_does_not_wait():
     assert len(full) == 2
 
 
-def test_with_default_timing_a_click_reacting_after_half_a_second_is_shown():
+@pytest.mark.parametrize("delay", [0.3, 0.5, 0.7])
+def test_with_default_timing_a_click_reacting_late_is_shown(delay, monkeypatch):
+    clock = Clock(monkeypatch)
     fb = FakeBackend(800, 600)
-    shown = {}
-
-    def later(b):
-        def paint():
-            dialog(b)
-            shown["at"] = time.monotonic()
-
-        threading.Timer(0.5, paint).start()
-
-    fb.add_button(Rect(300, 100, 120, 40), "検索", later)
-    fb, ex, log, asked = make(fb, timing=Timing(idle_needed=0))
+    fb.add_button(Rect(300, 100, 120, 40), "検索", lambda b: clock.after(delay, dialog))
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
     result = ex.run([{"action": "left_click", "coordinate": [360, 120]}])
     assert shows_dialog(result)
 
 
+# ---- C2: a late reaction that comes after an immediate change (the verifier's F1) ----------
+MENU = Rect(20, 30, 260, 300)
+
+
+def open_menu(fb):
+    """A menu that the model's screenshot shows open, with "Save As..." in it."""
+    fb.fill(MENU, (90, 90, 90))
+    fb.fill(Rect(MENU.left + 1, MENU.top + 1, MENU.width - 2, MENU.height - 2), (255, 255, 255))
+    draw = fb.draw()
+    for n, label in enumerate(["New", "Open...", "Save As...", "Print...", "Exit"]):
+        draw.text((MENU.left + 12, MENU.top + 10 + n * 56), label, fill=(0, 0, 0))
+
+
+def test_a_menu_that_closes_at_the_click_does_not_end_the_wait_for_the_dialog(monkeypatch):
+    """File > Save As...: the menu closes at the click, the dialog opens half a second later."""
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    open_menu(fb)
+
+    def save_as(b):
+        b.fill(MENU, BG)
+        clock.after(0.5, dialog)
+
+    fb.add_button(Rect(24, 142, 252, 24), "Save As...", save_as, role="MenuItem", color=(204, 232, 255))
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [150, 154]}]))
+
+
+def test_ok_that_closes_a_dialog_at_once_does_not_end_the_wait_for_the_window_behind(monkeypatch):
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    box = Rect(250, 150, 300, 200)
+    fb.fill(box, (90, 90, 90))
+    fb.fill(Rect(251, 151, 298, 198), (250, 250, 250))
+    fb.fill(Rect(251, 151, 298, 24), (32, 32, 32))  # title bar
+    draw = fb.draw()
+    for n in range(4):
+        draw.text((262, 190 + n * 24), "Option %d is set to its default value" % n, fill=(0, 0, 0))
+
+    def ok(b):
+        b.fill(box, BG)  # the dialog closes at the click
+        clock.after(0.5, dialog)  # the window behind repaints when the setting is applied
+
+    fb.add_button(Rect(440, 310, 90, 28), "OK", ok)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [485, 324]}]))
+
+
+def hover_looks(fb, rect, normal=(0, 103, 192), hovered=(90, 160, 230)):
+    """``rect`` is drawn lighter while the pointer is on it."""
+    real_move = fb.move
+
+    def move(x, y):
+        real_move(x, y)
+        fb.fill(rect, hovered if rect.contains(*fb.cursor_pos()) else normal)
+
+    fb.move = move
+
+
+def test_the_hover_look_the_previous_click_left_is_no_answer_to_the_next(monkeypatch):
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    a = Rect(600, 40, 120, 40)
+    fb.add_button(a, "前のボタン", lambda b: None)
+    fb.add_button(Rect(300, 100, 120, 40), "検索", lambda b: clock.after(0.5, dialog))
+    hover_looks(fb, a)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    ex.run([{"action": "left_click", "coordinate": [660, 60]}])  # the model's screenshot shows A hovered
+    assert ex.last_observation.frame.getpixel((610, 50)) == (90, 160, 230)
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [360, 120]}]))
+
+
+def test_a_control_that_cannot_be_read_where_the_pointer_was_does_not_end_the_wait(monkeypatch):
+    """UI Automation failing on the control the pointer left costs only that control's box."""
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    a = Rect(600, 40, 120, 40)
+    fb.add_button(a, "前のボタン", lambda b: None)
+    fb.add_button(Rect(300, 100, 120, 40), "検索", lambda b: clock.after(0.5, dialog))
+    hover_looks(fb, a)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    ex.run([{"action": "left_click", "coordinate": [660, 60]}])
+    real_element_at = fb.element_at
+
+    def element_at(x, y):
+        if a.contains(x, y):
+            raise OSError("UI Automation did not answer")
+        return real_element_at(x, y)
+
+    fb.element_at = element_at
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [360, 120]}]))
+
+
+def test_a_tooltip_that_goes_away_at_the_click_is_no_answer(monkeypatch):
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    tip = Rect(520, 60, 160, 24)
+    fb.fill(tip, (90, 90, 90))
+    fb.fill(Rect(521, 61, 158, 22), (255, 255, 225))
+    fb.draw().text((526, 66), "Copy to clipboard", fill=(0, 0, 0))
+    fb.add_button(Rect(300, 100, 120, 40), "検索", lambda b: clock.after(0.5, dialog))
+    real_move = fb.move
+
+    def move(x, y):
+        real_move(x, y)
+        fb.fill(tip, BG)
+
+    fb.move = move
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [360, 120]}]))
+
+
+def test_an_immediate_answer_waits_only_a_moment_for_more(monkeypatch):
+    """The cost of the above: an answer already there at the first look waits react_quiet more,
+    not the whole react_wait."""
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    fb.add_button(Rect(300, 100, 120, 40), "OK", dialog)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [360, 120]}]))
+    first_look = REAL.settle_min + Clock.CAPTURE
+    assert first_look + REAL.react_quiet <= clock.closing_wait <= first_look + REAL.react_quiet + REAL.settle_poll + 0.03
+
+
+# ---- C2: what does not count as the answer (the verifier's F4, F5) ------------------------------
+def seeded_frames(seed, size, count=6):
+    rng = random.Random(seed)
+    return [Image.frombytes("RGB", size, rng.randbytes(size[0] * size[1] * 3)) for _ in range(count)]
+
+
+def playing(fb, clock, rect, frames, fps):
+    """A video or an animation in ``rect`` that shows the frame of the moment at every capture."""
+    real = fb.capture
+
+    def capture(r):
+        with fb._lock:
+            fb._screen.paste(frames[int(clock.now * fps) % len(frames)], (rect.left, rect.top))
+        return real(r)
+
+    fb.capture = capture
+
+
+def test_a_video_that_has_not_been_seen_before_does_not_end_the_wait_for_a_late_answer(monkeypatch):
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    fb.add_button(Rect(100, 100, 120, 40), "検索", lambda b: clock.after(0.7, dialog))
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    playing(fb, clock, Rect(560, 60, 200, 120), seeded_frames(1, (200, 120)), fps=30)  # started after the screenshot
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [160, 120]}]))
+
+
+def spinner_frames(size):
+    frames = []
+    for n in range(12):
+        image = Image.new("RGB", (size, size), BG)
+        ImageDraw.Draw(image).pieslice((2, 2, size - 3, size - 3), n * 30, n * 30 + 90, fill=(0, 103, 192))
+        frames.append(image)
+    return frames
+
+
+@pytest.mark.parametrize("size", [32, 48, 64])
+def test_a_small_animation_elsewhere_does_not_end_the_wait_for_a_late_answer(size, monkeypatch):
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    fb.add_button(Rect(100, 100, 120, 40), "検索", lambda b: clock.after(0.5, dialog))
+    playing(fb, clock, Rect(700, 520, size, size), spinner_frames(size), fps=12)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    ex.run([{"action": "screenshot"}])
+    assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [160, 120]}]))
+
+
+@pytest.mark.parametrize("action", ["double_click", "triple_click"])
+def test_selecting_text_with_a_double_or_triple_click_does_not_wait_for_a_reaction(action, monkeypatch):
+    """A double click selects a word on a page (UI Automation: Text), a triple click the line."""
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    line = Rect(100, 300, 600, 20)
+    fb.add_button(line, "本文の段落", role="Text", color=(250, 250, 250))
+    real_up = fb.mouse_up
+
+    def mouse_up(button="left"):
+        real_up(button)
+        fb.fill(Rect(300, 302, 60, 16), (51, 153, 255))  # the selection
+
+    fb.mouse_up = mouse_up
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    full = count_full_captures(fb)
+    ex.run([{"action": action, "coordinate": [330, 310]}])
+    assert len(full) == 2
+
+
 # ---- C3: motion elsewhere ---------------------------------------------------------------------
-_NOISE = [Image.frombytes("RGB", (200, 120), os.urandom(200 * 120 * 3)) for _ in range(6)]
+_NOISE = seeded_frames(20261216, (200, 120))
 
 
-def play_video(fb, rect=Rect(560, 440, 200, 120)):
+def play_video(fb, rect=Rect(560, 440, 200, 120), frames=_NOISE):
     """A video that shows a new frame at every capture of the whole screen, until
     ``video["playing"]`` is set to False."""
     full = fb.monitors()[0].rect
@@ -265,21 +511,21 @@ def play_video(fb, rect=Rect(560, 440, 200, 120)):
         if r == full and video["playing"]:
             video["frame"] += 1
             with fb._lock:
-                fb._screen.paste(_NOISE[video["frame"] % len(_NOISE)], (rect.left, rect.top))
+                fb._screen.paste(frames[video["frame"] % len(frames)], (rect.left, rect.top))
         return real(r)
 
     fb.capture = capture
     return video
 
 
-def test_a_video_elsewhere_does_not_hold_up_every_wait():
+def test_a_video_elsewhere_does_not_hold_up_every_wait(monkeypatch):
     fb = FakeBackend(800, 600)
     play_video(fb)
-    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5))
+    clock = Clock(monkeypatch)
+    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5), clock=clock)
     full = count_full_captures(fb)
-    started = time.monotonic()
     first = ex.run([{"action": "screenshot"}])
-    assert first.observation is not None and len(full) <= 7 and time.monotonic() - started < 1.0
+    assert first.observation is not None and len(full) <= 7
     del full[:]
     ex.run([{"action": "screenshot"}])
     assert len(full) == 2  # the moving area is remembered
@@ -307,16 +553,58 @@ def test_a_change_elsewhere_is_still_waited_for_while_a_video_plays():
     assert result.observation.frame.getpixel((320, 70)) == (0, 160, 0)
 
 
-def test_a_video_that_shows_another_frame_is_not_taken_for_the_answer_to_a_click():
+def test_a_video_that_shows_another_frame_is_not_taken_for_the_answer_to_a_click(monkeypatch):
+    """Deterministic: the frames are fixed, they change only at captures, and all waiting runs
+    on the virtual clock (this test was flaky with random frames and wall-clock deadlines)."""
     fb = FakeBackend(800, 600)
     video = play_video(fb)
     fb.add_button(Rect(100, 100, 120, 40), "検索", lambda b: before_capture(b, 3, dialog))
-    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5, react_wait=2.0))
+    clock = Clock(monkeypatch)
+    fb, ex, log, asked = make(fb, timing=replace(FAST, settle_max=1.5, react_wait=2.0), clock=clock)
     ex.run([{"action": "screenshot"}])  # the video is known now
     video["playing"] = False  # paused on a frame the last screenshot did not show
     with fb._lock:
         fb._screen.paste(_NOISE[(video["frame"] + 1) % len(_NOISE)], (560, 440))
     assert shows_dialog(ex.run([{"action": "left_click", "coordinate": [160, 120]}]))
+
+
+@pytest.mark.parametrize("rect", [Rect(100, 100, 560, 340), Rect(0, 0, 800, 600)])
+def test_a_large_video_holds_up_only_its_first_wait(rect, monkeypatch):
+    """A player in a maximised browser (more than MOTION_SHARE of the screen) is a video once it
+    has kept changing for MOTION_BIG_PAIRS pairs of looks: that first wait is shorter than the
+    whole settle_max, and later waits leave it out from the start."""
+    fb = FakeBackend(800, 600)
+    play_video(fb, rect, seeded_frames(7, (rect.width, rect.height), count=4))
+    clock = Clock(monkeypatch)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    full = count_full_captures(fb)
+    ex.run([{"action": "screenshot"}])
+    assert len(full) <= executor_module.MOTION_BIG_PAIRS + 2 and clock.closing_wait < REAL.settle_max
+    del full[:]
+    ex.run([{"action": "left_click", "coordinate": [780, 590]}])
+    assert len(full) == 2
+
+
+def test_a_large_change_that_stops_is_still_waited_for(monkeypatch):
+    """A page loading over half of the screen (shorter than MOTION_BIG_PAIRS pairs of looks) is
+    a transition: the screenshot shows it finished."""
+    fb = FakeBackend(800, 600)
+    clock = Clock(monkeypatch)
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    frames = seeded_frames(3, (600, 400), count=6)
+    steps = [0]
+    real = fb.capture
+
+    def loading(rect):
+        if rect.width == 800 and steps[0] < 6:
+            steps[0] += 1
+            with fb._lock:
+                fb._screen.paste(frames[steps[0] - 1] if steps[0] < 6 else (0, 160, 0), (100, 100, 700, 500))
+        return real(rect)
+
+    fb.capture = loading
+    result = ex.run([{"action": "screenshot"}])
+    assert result.observation.frame.getpixel((400, 300)) == (0, 160, 0)
 
 
 def test_the_edge_of_a_video_is_left_out_with_it():
@@ -434,6 +722,12 @@ def test_no_tooltip_wait_mid_drag_or_right_before_another_pointer_action(actions
         [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "screenshot"}],
         [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "zoom", "region": [50, 50, 200, 200]}],
         [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "key", "text": "Down"}],
+        # a menu that opens on hover, then an entry of it somewhere else (the verifier's F6)
+        [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_click", "coordinate": [150, 160]}],
+        [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "mouse_move", "coordinate": [300, 100]},
+         {"action": "left_click", "coordinate": [300, 100]}],
+        [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "scroll", "coordinate": [400, 300],
+                                                              "scroll_direction": "down"}],
     ],
 )
 def test_the_tooltip_wait_stays_where_a_tooltip_or_menu_can_matter(actions):
@@ -441,6 +735,34 @@ def test_the_tooltip_wait_stays_where_a_tooltip_or_menu_can_matter(actions):
     taken = sleeps(ex)
     ex.run(actions)
     assert taken.count(0.45) == 1
+
+
+def test_a_click_after_moving_onto_a_menu_that_opens_on_hover_is_not_sent_to_what_was_under_it(monkeypatch):
+    """[mouse_move onto a menu title, left_click where its entry will be]: the menu opens 0.3 s
+    after the pointer arrives. The tooltip wait lets it open, so the click finds the screen
+    changed and is refused, instead of pressing the link the model's screenshot showed there."""
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    title = Rect(100, 20, 80, 24)
+    fb.add_button(title, "ファイル", role="MenuItem", color=(230, 230, 230))
+    pressed = []
+    fb.add_button(Rect(90, 45, 300, 40), "ページのリンク", lambda b: pressed.append("link"), role="Hyperlink")
+
+    def show_menu(b):
+        b.fill(Rect(96, 46, 220, 80), (250, 250, 250))
+        b.add_button(Rect(100, 50, 200, 24), "上書き保存", lambda b: pressed.append("menu"), role="MenuItem", color=(250, 250, 250))
+
+    real_move = fb.move
+
+    def move(x, y):
+        real_move(x, y)
+        if title.contains(x, y):
+            clock.after(0.3, show_menu)
+
+    fb.move = move
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    result = ex.run([{"action": "mouse_move", "coordinate": [140, 32]}, {"action": "left_click", "coordinate": [200, 62]}])
+    assert pressed == [] and "NOT DONE" in result.lines[1]
 
 
 # ---- S16: protected windows listed right before the capture -----------------------------------
@@ -578,6 +900,33 @@ def test_a_screen_that_turns_black_mid_batch_stops_the_batch():
     assert fb.clicks() == [(360, 120, "left")]
     assert result.lines[0].endswith("→ OK") and "NOT DONE" in result.lines[1] and "cannot be seen" in result.lines[1]
     assert result.observation is None and len(log.of(Notice)) == 1
+
+
+def test_a_fade_through_black_is_not_taken_for_a_hidden_screen(monkeypatch):
+    """A video or a slide show that fades through black at the closing look: looked at again a
+    moment later, the screen is back, and that screenshot is sent."""
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+
+    def fade(b):
+        black(b)
+        clock.after(0.4, lambda b: b.fill(b.monitors()[0].rect, (200, 120, 40)))
+
+    fb.add_button(Rect(300, 100, 120, 40), "次のスライド", fade, role="Pane")
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    result = ex.run([{"action": "left_click", "coordinate": [360, 120]}])
+    assert not result.failed and result.observation is not None and not result.observation.blank
+    assert result.observation.frame.getpixel((10, 10)) == (200, 120, 40) and log.of(Notice) == []
+
+
+def test_a_screen_that_stays_black_is_looked_at_again_before_the_batch_stops(monkeypatch):
+    clock = Clock(monkeypatch)
+    fb = FakeBackend(800, 600)
+    fb.add_button(Rect(300, 100, 120, 40), "ロック", black, role="Pane")
+    fb, ex, log, asked = make(fb, timing=REAL, clock=clock)
+    result = ex.run([{"action": "left_click", "coordinate": [360, 120]}])
+    assert result.observation is None and "cannot be seen" in result.text
+    assert len(clock.waits) == 1 and clock.closing_wait >= REAL.blank_recheck
 
 
 def test_the_screen_seen_again_after_a_black_one_is_sent_normally():

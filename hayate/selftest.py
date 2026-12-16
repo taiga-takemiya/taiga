@@ -424,6 +424,13 @@ def _check_voice(ctx: _Context) -> list[Check]:
         ]
     if broken:
         items = "、".join(T.DETAIL_VOICE_PACKAGE_ITEM.format(name=name, reason=reason) for name, reason in broken)
+        if all(reason.startswith("PortAudioError") for _name, reason in broken):
+            # Installed and loadable, but the sound system does not start: nothing to reinstall.
+            return [
+                Check(T.CHECK_VOICE_PACKAGES, "warn", T.DETAIL_VOICE_SOUND_SYSTEM.format(items=items), T.HINT_VOICE_SOUND_SYSTEM),
+                Check(T.CHECK_VOICE_MODEL, "skip", T.DETAIL_VOICE_BROKEN),
+                Check(T.CHECK_MICROPHONE, "skip", T.DETAIL_VOICE_BROKEN),
+            ]
         return [
             Check(
                 T.CHECK_VOICE_PACKAGES, "fail" if ctx.settings.voice_enabled else "warn",

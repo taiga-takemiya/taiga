@@ -130,7 +130,15 @@ function Test-HayateFolder {
 }
 
 function Get-ShortcutTarget {
+    # The program a shortcut starts ($null when it cannot be read). Read through the shell first:
+    # WScript.Shell gives the path in the ANSI code page, which loses a folder name the code page
+    # cannot hold (Japanese on a Windows set to another language).
     param([string]$Path)
+    try {
+        $folder = (New-Object -ComObject Shell.Application).Namespace([System.IO.Path]::GetDirectoryName($Path))
+        $item = if ($folder) { $folder.ParseName([System.IO.Path]::GetFileName($Path)) } else { $null }
+        if ($item -and $item.IsLink) { return [string]$item.GetLink.Path }
+    } catch { }
     try {
         $shell = New-Object -ComObject WScript.Shell
         return [string]$shell.CreateShortcut($Path).TargetPath

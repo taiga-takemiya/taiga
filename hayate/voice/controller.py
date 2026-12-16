@@ -514,7 +514,9 @@ def create_voice(store: SettingsStore, parent: QObject | None = None) -> VoiceIn
     for name in PACKAGES:
         try:
             __import__(name)
-        except (ImportError, OSError) as e:  # OSError: a native library (PortAudio, onnxruntime) does not load
+        # OSError: a native library (PortAudio, onnxruntime) does not load. Anything else: the
+        # package's own start failed, as sounddevice's PortAudioError without a sound system.
+        except Exception as e:
             if not _installed(name):
                 log.info("voice input is not available: %s is not installed", name)
                 return None

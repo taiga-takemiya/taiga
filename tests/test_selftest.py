@@ -353,6 +353,23 @@ def test_voice_packages_that_are_installed_but_do_not_load_are_reported(store, b
     assert packages.status == "warn" and packages.hint == T.HINT_VOICE_PACKAGES_BROKEN
 
 
+def test_a_sound_system_that_does_not_start_is_not_a_broken_installation(store, backend, no_cli, tmp_path, monkeypatch):
+    """sounddevice starts PortAudio when it is imported; without a sound system that fails: nothing to reinstall."""
+    name = "hayate_soundless_voice_part"
+    _site_package(tmp_path / "site", name, (
+        "class PortAudioError(Exception):\n    pass\n"
+        "raise PortAudioError(\"Error initializing PortAudio: Unanticipated host error [PaErrorCode -9999]: \"\n"
+        "                     \"'PulseAudio_Initialize: Can't connect to server'\")\n"
+    ), monkeypatch)
+    monkeypatch.setattr(selftest, "VOICE_PACKAGES", ("json", name))
+    checks = by_name(run_selftest(store=store))
+    packages = checks[T.CHECK_VOICE_PACKAGES]
+    assert packages.status == "warn" and packages.hint == T.HINT_VOICE_SOUND_SYSTEM
+    assert name in packages.detail and "PortAudioError" in packages.detail
+    for other in (T.CHECK_VOICE_MODEL, T.CHECK_MICROPHONE):
+        assert (checks[other].status, checks[other].detail) == ("skip", T.DETAIL_VOICE_BROKEN)
+
+
 def test_a_voice_package_that_hangs_while_loading_does_not_hold_back_the_report(store, backend, no_cli, tmp_path, monkeypatch):
     name = "hayate_slow_voice_part"
     _site_package(tmp_path / "site", name, "import time\ntime.sleep(60)\n", monkeypatch)

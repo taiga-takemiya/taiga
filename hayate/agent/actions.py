@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 from ..desktop.keys import MODIFIERS, KeyCombo, KeyParseError, normalize_key, parse_combo
@@ -148,8 +148,6 @@ class Action:
     keys: tuple[tuple[str, KeyCombo], ...] = ()
     #: for one of those key actions: where it came from, e.g. '1/2 of "Tab Return"'
     part_of: str | None = None
-    #: the kind of the action that follows in the same call (set by parse_actions)
-    next_kind: str | None = None
 
     def brief(self) -> str:
         """Compact echo of the action for the result text sent back to the model."""
@@ -727,11 +725,7 @@ def parse_actions(raw: Any) -> list[Action]:
         raise ActionError(f"too many actions in one call ({len(raw)}); send at most {MAX_ACTIONS}")
     actions = [parse_action(item, i) for i, item in enumerate(raw, start=1)]
     _check_button_pairs(actions)
-    actions = _split_key_sequences(actions)
-    return [
-        replace(action, next_kind=actions[n + 1].kind) if n + 1 < len(actions) else action
-        for n, action in enumerate(actions)
-    ]
+    return _split_key_sequences(actions)
 
 
 def _split_key_sequences(actions: list[Action]) -> list[Action]:

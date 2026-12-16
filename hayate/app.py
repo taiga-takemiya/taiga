@@ -33,6 +33,7 @@ from .logsetup import close_logging, log_path, setup_logging
 from .ui import native
 from .ui import shell_strings as T
 from .ui.bridge import EventBridge, ExclusionProbe, GuiCalls, OwnWindows, QtUiBridge
+from .ui.gcguard import collect_on_gui_thread
 from .ui.hotkeys import HotkeyError, HotkeyManager, parse_hotkey
 from .ui.tray import Tray
 from .voice import VoiceUnavailable
@@ -193,6 +194,9 @@ class HayateApp(QObject):
         hidden: bool = False,
     ):
         super().__init__()
+        # Before any thread of ours starts: a Qt object freed by the collector on another
+        # thread can deadlock the GUI thread (see gcguard).
+        collect_on_gui_thread(app)
         self._app = app
         self.store = store
         self._parts = parts or default_parts()

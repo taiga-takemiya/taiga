@@ -1,10 +1,18 @@
 """Shared test setup."""
 
+import gc
 import os
 import sys
 from pathlib import Path
 
 import pytest
+
+from hayate.ui.gcguard import collect_if_due
+
+# Garbage is collected on the main thread only, as in the app (hayate/ui/gcguard.py): a Qt object
+# that the collector frees on a worker thread can deadlock the whole run. While Qt runs, the
+# app's timer collects; after each test it is done here.
+gc.disable()
 
 # Qt widgets are tested without a display server; on Windows the real platform is used
 # so that window styles, hot keys and capture exclusion can be exercised.
@@ -36,3 +44,9 @@ def pytest_runtest_makereport(item, call):
         Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").save(folder / f"{index:02d}_{item.name[:60]}.png")
     except Exception:  # a missing picture must never hide the real failure
         pass
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    yield
+    collect_if_due()

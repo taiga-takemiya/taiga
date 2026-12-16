@@ -362,10 +362,14 @@ function Get-ShortcutFolder {
 }
 
 function Get-ShortcutTarget {
+    # Read through the shell, which keeps the path in Unicode (WScript.Shell gives it in the ANSI code
+    # page, which cannot hold the Japanese folder names of this job).
     param([string]$Path)
     try {
-        $shell = New-Object -ComObject WScript.Shell
-        return [string]$shell.CreateShortcut($Path).TargetPath
+        $folder = (New-Object -ComObject Shell.Application).Namespace([System.IO.Path]::GetDirectoryName($Path))
+        $item = if ($folder) { $folder.ParseName([System.IO.Path]::GetFileName($Path)) } else { $null }
+        if ($item -and $item.IsLink) { return [string]$item.GetLink.Path }
+        return ''
     } catch {
         return ''
     }

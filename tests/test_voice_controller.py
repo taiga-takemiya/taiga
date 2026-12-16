@@ -8,6 +8,7 @@ speech model, and only when ``HAYATE_VOICE_TEST_MODEL`` points at it.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -915,8 +916,13 @@ def test_devices_lists_the_default_first(make, monkeypatch):
 
 
 def test_create_voice(qtbot, tmp_path, monkeypatch):
+    from hayate.voice import VoiceUnavailable
+
     store = SettingsStore(tmp_path / "settings.json")
-    voice = create_voice(store)
+    try:
+        voice = create_voice(store)
+    except VoiceUnavailable as e:  # a machine without a sound system (a Linux runner without PulseAudio)
+        pytest.skip(f"the voice packages do not load here: {e.package} ({e.reason})")
     assert isinstance(voice, VoiceInput) and voice.state == "off"
     voice.shutdown()
 
@@ -928,8 +934,13 @@ def test_create_voice(qtbot, tmp_path, monkeypatch):
     assert create_voice(store) is None
 
 
+class PortAudioError(Exception):
+    """As sounddevice raises it at import when the sound system does not start (no PulseAudio, say)."""
+
+
 @pytest.mark.parametrize("package, error", [
     ("sounddevice", OSError("PortAudio library not found")),
+    ("sounddevice", PortAudioError("Error initializing PortAudio: 'PulseAudio_Initialize: Can't connect to server'")),
     ("sherpa_onnx", ImportError("DLL load failed while importing _sherpa_onnx: 指定されたモジュールが見つかりません。")),
 ])
 def test_an_installed_package_that_does_not_load_is_not_taken_for_a_missing_one(qtbot, tmp_path, monkeypatch, package, error):
@@ -1351,8 +1362,9 @@ def test_without_sounddevice_the_recorder_explains_itself(monkeypatch):
 
 
 def test_real_portaudio_lists_without_raising():
-    """Whatever this machine has (usually no sound device at all): a list, never an exception."""
-    pytest.importorskip("sounddevice")
+    """Whatever this machine has (usually no sound device at all, maybe no sound system): a list, never an exception."""
+    if importlib.util.find_spec("sounddevice") is None:  # not imported here: the import itself may fail
+        pytest.skip("sounddevice is not installed")
     devices = recorder.list_devices()
     assert isinstance(devices, list) and all(isinstance(d, tuple) and len(d) == 2 for d in devices)
 

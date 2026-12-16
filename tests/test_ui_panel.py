@@ -1069,7 +1069,9 @@ def test_on_a_narrow_panel_the_hint_of_a_crowded_field_is_never_cut_off(make, sc
     settle()
     edit = panel._edit
     assert edit.shown_lines() == 1  # the field gave way for the card (or the notice and the steps) ...
-    assert edit.placeholderText() in forms[1:]  # ... and shows a shorter form of its hint ...
+    # ... and shows its hint, or a shorter form of it where the font needs that (Windows' font is
+    # narrower: there the whole hint may fit in the line) ...
+    assert edit.placeholderText() in forms
     assert edit._placeholder_lines() <= edit.shown_lines()  # ... whole, not its first line cut off
 
 

@@ -15,6 +15,7 @@ uses a shell script as a stand-in for the CLI
 on Windows the rectangle comes from the window manager
 uses the compositor on Windows
 on Windows the state of the real buttons is asked
+the second form is how other systems read a path
 # These machines have no Japanese input method; the job "Japanese IME on" adds one.
 no Japanese input method is installed
 # The real speech model runs in the job "Real speech model".
@@ -42,6 +43,9 @@ test_keeping_awake_is_harmless_off_windows: off Windows only
 needs a Windows desktop
 needs a real Windows desktop
 Windows programs
+a Job Object holds Windows programs only
+# The runner has PortAudio with PulseAudio but no sound server: sounddevice cannot start it.
+the voice packages do not load here: sounddevice \(PortAudioError\)
 the Windows IME
 global hot keys exist on Windows only
 # These run in the next steps, on the virtual display.

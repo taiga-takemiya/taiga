@@ -2510,7 +2510,11 @@ class ActionExecutor:
             _around(then, STALE_PATCH, scale),
             Rect(x + round(left * scale), y + round(top * scale), round((right - left) * scale), round((bottom - top) * scale)),
         ]
-        element = self.backend.element_at(x, y)
+        try:
+            element = self.backend.element_at(x, y)
+        except Exception:  # without it, the boxes above still cover the usual hover look and tooltip
+            log.debug("Could not read the control the pointer left", exc_info=True)
+            element = None
         rect = element.rect if element is not None else None
         if rect is not None and rect.area > 0 and rect.area * 4 <= region.area and not rect.contains(*now):
             boxes.append(rect.inflated(round(REACT_PAD * scale)))

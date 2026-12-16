@@ -226,7 +226,7 @@ class Recorder:
 def _sounddevice() -> Any:
     try:
         import sounddevice
-    except (ImportError, OSError) as e:  # OSError: the PortAudio library itself is missing
+    except Exception as e:  # OSError: no PortAudio library; PortAudioError: no sound system to start
         raise RecorderError("failed", MSG_UNAVAILABLE) from e
     return sounddevice
 

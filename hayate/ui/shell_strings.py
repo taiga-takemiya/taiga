@@ -255,6 +255,7 @@ DETAIL_VOICE_PACKAGES_OK = "インストール済み"
 DETAIL_VOICE_PACKAGES_MISSING = "未インストール: {names}"
 DETAIL_VOICE_PACKAGES_BROKEN = "インストール済みですが、読み込めません: {items}"
 DETAIL_VOICE_PACKAGE_ITEM = "{name}（{reason}）"
+DETAIL_VOICE_SOUND_SYSTEM = "音声入力のパッケージは入っていますが、パソコンの音の仕組みを使い始められません: {items}"
 DETAIL_VOICE_IMPORT_CRASHED = "読み込み中に異常終了・終了コード {code}"
 DETAIL_VOICE_IMPORT_HUNG = "{name} の読み込みが{seconds}秒たっても終わりませんでした"
 DETAIL_VOICE_MODEL_OK = "ダウンロード済み"
@@ -292,6 +293,10 @@ HINT_EXCLUSION = "そのままでも使えます。パネルの下にあるも�
 HINT_HOTKEYS = "設定の「操作」で別の組み合わせに変更してください（ハヤテの起動中にコマンドからチェックした場合も、使用不可と表示されます）。"
 HINT_HOTKEYS_APP = "設定の「操作」で別の組み合わせに変更してください。"
 HINT_VOICE_PACKAGES = f"音声入力を使う場合は、{_RUN_INSTALLER}してください（インターネット接続が必要です）。"
+HINT_VOICE_SOUND_SYSTEM = (
+    "マイクがつながっているか、Windows の「設定」→「システム」→「サウンド」で入力デバイスを使えるかを確認して、"
+    "ハヤテを起動し直してください。文字での依頼はこのままでも使えます。"
+)
 HINT_VOICE_PACKAGES_BROKEN = (
     f"{_RUN_INSTALLER}すると、直ることがあります。"
     "直らないときは、設定の「音声」で音声入力をオフにしてください（文字での依頼は使えます）。"

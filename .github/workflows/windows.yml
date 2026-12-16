@@ -57,11 +57,19 @@ jobs:
 
       # --continue-on-collection-errors: a test file that cannot be imported is reported as an error,
       # and the other files still run (their failures are listed too).
+      # faulthandler_timeout: a test that takes longer writes the stacks of all threads to pytest.txt,
+      # so a hang shows where it waits (the step below prints the end of the file to the log).
       - name: Tests
         continue-on-error: true
         timeout-minutes: 20 # a hung test must still leave time for the report
         shell: cmd
-        run: .venv\Scripts\python.exe -m pytest -q -ra --continue-on-collection-errors --durations=25 --junitxml=report.xml > pytest.txt 2>&1
+        run: .venv\Scripts\python.exe -m pytest -q -ra --continue-on-collection-errors --durations=25 -o faulthandler_timeout=150 --junitxml=report.xml > pytest.txt 2>&1
+
+      - name: End of the pytest output
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: if (Test-Path pytest.txt) { Get-Content -LiteralPath pytest.txt -Tail 400 -Encoding utf8 }
 
       - name: Self-test
         continue-on-error: true

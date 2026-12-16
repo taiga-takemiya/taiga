@@ -589,6 +589,14 @@ def test_the_action_limit_applies_after_a_sequence_is_split():
     assert refused(two).startswith("too many actions in one call (14 after the key sequences in actions 1, 3 and 4 became")
 
 
+@pytest.mark.parametrize("field", ["repeat", "presses"])
+def test_the_action_limit_counts_a_sequence_with_its_repeat_as_asked(field):
+    """repeat 150 is above MAX_REPEAT (100); the message counts the 150 the model sent."""
+    assert refused([{"action": "key", "text": "Tab Return", field: 150}]).startswith(
+        "too many actions in one call (300 after the key sequence in action 1 became one key action per key)"
+    )
+
+
 def test_hold_key_holds_one_combination_and_refuses_several_keys():
     assert one(action="hold_key", text="ctrl + shift", duration=1).combo.canonical() == "ctrl+shift"
     with pytest.raises(ActionError) as e:
@@ -599,11 +607,19 @@ def test_hold_key_holds_one_combination_and_refuses_several_keys():
     )
 
 
-def test_the_next_action_of_each_action_is_known():
-    """The executor needs it to skip the tooltip wait when another pointer action follows at once."""
-    actions = parse_actions([{"action": "mouse_move", "coordinate": [1, 2]}, {"action": "key", "text": "Tab Tab"},
-                             {"action": "screenshot"}])
-    assert [a.next_kind for a in actions] == ["key", "key", "screenshot", None]
+@pytest.mark.parametrize("field,value", [("presses", 3), ("repeat", 2), ("presses", "many")])
+def test_hold_key_refuses_a_number_of_presses(field, value):
+    """hold_key holds once: several presses would be silently dropped."""
+    with pytest.raises(ActionError) as e:
+        one(action="hold_key", text="shift", duration=1, **{field: value})
+    assert str(e.value) == (
+        f"action 1: hold_key holds the key down once, for `duration` seconds, so it takes no `{field}`; "
+        "to press a key several times, send key with `repeat`"
+    )
+
+
+def test_hold_key_with_one_press_is_accepted():
+    assert one(action="hold_key", text="shift", duration=1, presses=1, repeat=1).duration == 1
 
 
 # ---- parser leftovers: pyautogui's `clicks` on scroll and `presses` on key -------------------
@@ -651,6 +667,14 @@ def test_scroll_clicks_that_cannot_be_read_are_refused(item, message):
     with pytest.raises(ActionError) as e:
         one(action="scroll", **item)
     assert str(e.value) == message
+
+
+@pytest.mark.parametrize("name", ["click_count", "clickCount", "num_clicks"])
+def test_scroll_refuses_other_click_counts(name):
+    """Only pyautogui's `clicks` is a number of wheel clicks; another click count would be dropped."""
+    with pytest.raises(ActionError) as e:
+        one(action="scroll", scroll_direction="down", **{name: 2})
+    assert str(e.value) == f"action 1: scroll takes the number of wheel clicks as `scroll_amount`, not `{name}`"
 
 
 @pytest.mark.parametrize(

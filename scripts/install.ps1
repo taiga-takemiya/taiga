@@ -64,6 +64,7 @@ $script:OtherFolders = @()
 $script:OldUv = @()
 $script:Uv = $null
 $script:UvInstalledTo = $null
+$script:ShellLinkReady = $null  # see Test-ShellLink
 
 # ---- output and the log file ---------------------------------------------------
 
@@ -667,17 +668,124 @@ function New-HayateIcon {
     return $null
 }
 
+# Shortcuts are written through IShellLinkW, the shell's own interface. WScript.Shell keeps a shortcut's
+# paths in the ANSI code page: a folder name that the code page cannot hold (Japanese on a Windows set to
+# another language) fails there with "Value does not fall within the expected range".
+$ShellLinkSource = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+namespace HayateSetup
+{
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    internal class ShellLinkObject { }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+    internal interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int size, IntPtr findData, uint flags);
+        void GetIDList(out IntPtr idList);
+        void SetIDList(IntPtr idList);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int size);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder folder, int size);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string folder);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int size);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+        void GetHotkey(out short hotkey);
+        void SetHotkey(short hotkey);
+        void GetShowCmd(out int showCommand);
+        void SetShowCmd(int showCommand);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder iconPath, int size, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string iconPath, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string relativePath, uint reserved);
+        void Resolve(IntPtr window, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
+    }
+
+    public static class ShellLink
+    {
+        public static void Write(string path, string target, string workingDirectory, string description, string iconPath)
+        {
+            IShellLinkW link = (IShellLinkW)new ShellLinkObject();
+            try
+            {
+                link.SetPath(target);
+                link.SetWorkingDirectory(workingDirectory);
+                if (!String.IsNullOrEmpty(description)) { link.SetDescription(description); }
+                if (!String.IsNullOrEmpty(iconPath)) { link.SetIconLocation(iconPath, 0); }
+                ((IPersistFile)link).Save(path, true);
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(link);
+            }
+        }
+
+        public static string Target(string path)
+        {
+            IShellLinkW link = (IShellLinkW)new ShellLinkObject();
+            try
+            {
+                ((IPersistFile)link).Load(path, 0);
+                StringBuilder target = new StringBuilder(1024);
+                link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+                return target.ToString();
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(link);
+            }
+        }
+    }
+}
+'@
+
+function Test-ShellLink {
+    # $true once the class above is ready. Where it cannot be compiled (a locked-down PC),
+    # WScript.Shell is used, which is fine for folder names the ANSI code page can hold.
+    if ($null -eq $script:ShellLinkReady) {
+        try {
+            if (-not ('HayateSetup.ShellLink' -as [type])) { Add-Type -TypeDefinition $ShellLinkSource -ErrorAction Stop }
+            $script:ShellLinkReady = $true
+        } catch {
+            Add-LogLine ('   IShellLinkW: ' + $_.Exception.Message)
+            $script:ShellLinkReady = $false
+        }
+    }
+    return $script:ShellLinkReady
+}
+
+function Get-ShortcutTarget {
+    # The program an existing shortcut starts ('' when there is none or it cannot be read).
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    try {
+        if (Test-ShellLink) { return [string][HayateSetup.ShellLink]::Target($Path) }
+        return [string](New-Object -ComObject WScript.Shell).CreateShortcut($Path).TargetPath
+    } catch {
+        Add-LogLine ('   ' + $_.Exception.Message)
+        return ''
+    }
+}
+
 function New-HayateShortcut {
     param([string]$Folder, [string]$IconPath)
     if (-not $Folder -or -not (Test-Path -LiteralPath $Folder)) { return $false }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $Folder $ShortcutName))
-    Add-OtherFolder (Get-InstallFolder ([string]$shortcut.TargetPath))  # an existing shortcut names the copy it started
-    $shortcut.TargetPath = $Launcher
-    $shortcut.WorkingDirectory = $RepoRoot
-    $shortcut.Description = $DisplayName
-    if ($IconPath) { $shortcut.IconLocation = "$IconPath,0" }
-    $shortcut.Save()
+    $path = Join-Path $Folder $ShortcutName
+    Add-OtherFolder (Get-InstallFolder (Get-ShortcutTarget $path))  # an existing shortcut names the copy it started
+    if (Test-ShellLink) {
+        [HayateSetup.ShellLink]::Write($path, $Launcher, $RepoRoot, $DisplayName, [string]$IconPath)
+    } else {
+        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+        $shortcut.TargetPath = $Launcher
+        $shortcut.WorkingDirectory = $RepoRoot
+        $shortcut.Description = $DisplayName
+        if ($IconPath) { $shortcut.IconLocation = "$IconPath,0" }
+        $shortcut.Save()
+    }
     return $true
 }
 
@@ -927,11 +1035,16 @@ try {
     $iconPath = New-HayateIcon
     if (-not $NoShortcuts) {
         $made = @()
-        try {
-            if (New-HayateShortcut ([Environment]::GetFolderPath('Desktop')) $iconPath) { $made += 'デスクトップ' }
-            if (New-HayateShortcut ([Environment]::GetFolderPath('Programs')) $iconPath) { $made += 'スタートメニュー' }
-        } catch {
-            Write-Caution "ショートカットを作成できませんでした: $($_.Exception.Message)"
+        $places = @(
+            @{ Name = 'デスクトップ'; Folder = [Environment]::GetFolderPath('Desktop') },
+            @{ Name = 'スタートメニュー'; Folder = [Environment]::GetFolderPath('Programs') }
+        )
+        foreach ($place in $places) {
+            try {
+                if (New-HayateShortcut $place.Folder $iconPath) { $made += $place.Name }
+            } catch {
+                Write-Caution "$($place.Name)のショートカットを作成できませんでした: $($_.Exception.Message)"
+            }
         }
         if ($made.Count -gt 0) {
             Write-Note ('作成しました: ' + ($made -join '、') + ' の「Hayate」')
