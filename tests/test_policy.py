@@ -144,6 +144,7 @@ from hayate.safety.policy import (  # noqa: E402
     FOR_MODEL_PROTECTED,
     PREVIEW_LIMIT,
     PROTECTED_POINT,
+    access_keys_matter,
     is_access_key_press,
     is_command_box,
     is_double_click,
@@ -2161,6 +2162,49 @@ def test_a_menu_entry_whose_menu_is_not_known_asks():
     # keys that choose by the focus, not by a letter, keep their rules
     assert p.check_key(key("enter"), POPUP, button("コピー(C)", role="MenuItem"), controls=None, paste_into=target).allowed
     assert p.check_key(key("down"), POPUP, None, controls=None, paste_into=target).allowed
+
+
+# ---- BPS-3: the controls an access key can press are searched for only where it may press one -------
+def test_where_access_keys_matter():
+    chrome, group = win("YouTube - Google Chrome", "chrome.exe"), ElementInfo(name="動画プレーヤー", role="Group")
+    link, edit = ElementInfo(name="ホーム", role="Hyperlink"), ElementInfo(name="件名", role="Edit")
+    shell = ElementInfo(name="Terminal 1, pwsh", role="Edit")
+    # Alt and a letter or digit: everywhere but in a terminal
+    for window, focus in ((win(), None), (chrome, group), (chrome, edit), (SAVE_PROMPT, None), (CODE, PALETTE_BOX)):
+        assert access_keys_matter(key("alt+d"), window, focus) and access_keys_matter(key("alt+1"), window, focus), window.title
+    for window, focus in ((CONSOLE, None), (WT, None), (CODE, shell)):
+        assert not access_keys_matter(key("alt+f"), window, focus), window.title
+    # a letter alone: in a dialog box, on a program's button, in an open menu
+    for window, focus, menu in ((SAVE_PROMPT, None, None), (SAVE_PROMPT, button("保存する(S)"), None),
+                                (win("設定", "SystemSettings.exe"), button("通知", role="CheckBox"), None),
+                                (POPUP, button("開く(O)", role="MenuItem"), None), (POPUP, None, (explorer(), item("a.txt"))),
+                                (CONSOLE, None, (CONSOLE, None))):
+        assert access_keys_matter(key("n"), window, focus, menu) and access_keys_matter(key("shift+n"), window, focus, menu), window.title
+    # ... and nowhere else: a web page, a list, no control or no focus that can be read, a text field
+    for window, focus in ((chrome, group), (chrome, link), (chrome, button("再生 (k)")), (chrome, None), (win(), None),
+                          (win(), group), (explorer(), item("setup.exe")), (SAVE_PROMPT, edit), (CONSOLE, None)):
+        assert not access_keys_matter(key("n"), window, focus), (window.title, focus)
+    # VS Code's quick input opened from its terminal: a letter filters the list, Alt and a letter goes to VS Code
+    for focus in (PALETTE_BOX, item("Terminal: Paste into Active Terminal"), None):
+        assert not access_keys_matter(key("p"), CODE, focus, (CODE, SHELL))
+        assert access_keys_matter(key("alt+p"), CODE, focus, (CODE, SHELL))
+    for combo in ("ctrl+n", "win+n", "f5", "enter", "space", "-"):  # no access keys
+        assert not access_keys_matter(key(combo), SAVE_PROMPT, None), combo
+
+
+def test_a_letter_alone_presses_no_control_where_buttons_do_not_take_it():
+    """BPS-3: a list of controls changes nothing for a letter alone that presses none (the same rule as for None)."""
+    p = Policy()
+    delete = button("削除(D)")
+    for window, focus in ((win("Wiki - Google Chrome", "chrome.exe"), ElementInfo(name="本文", role="Group")),
+                          (win("Wiki - Google Chrome", "chrome.exe"), None), (explorer(), item("report.docx")), (win(), None)):
+        assert p.check_key(key("d"), window, focus, controls=[delete]).allowed, (window.title, focus)
+        assert p.check_key(key("alt+d"), window, focus, controls=[delete]).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+    for window, focus in ((SAVE_PROMPT, None), (win(), button("キャンセル")), (win("設定", "SystemSettings.exe"), button("通知", role="CheckBox"))):
+        assert p.check_key(key("d"), window, focus, controls=[delete]).title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)"), window.title
+    # in an open menu the letter chooses its entry, as before
+    menu = p.check_key(key("d"), POPUP, None, controls=[button("削除(D)", role="MenuItem")], paste_into=(explorer(), item("a.txt")))
+    assert menu.title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
 
 
 # ---- the helpers part 2 uses --------------------------------------------------------------------------

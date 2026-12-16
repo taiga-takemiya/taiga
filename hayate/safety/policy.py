@@ -1086,8 +1086,7 @@ def takes_commands(window: WindowInfo | None, element: ElementInfo | None = None
 def is_access_key_press(combo: KeyCombo, element: ElementInfo | None = None) -> bool:
     """Whether this key can press a control through its access key (the underlined letter of
     「保存しない(N)」): a letter or digit with Alt, or on its own (Shift at most) while the focus
-    is not in a text field. For these the executor passes ``backend.access_key_controls()`` to
-    ``check_key``."""
+    is not in a text field. Where it may really press one is ``access_keys_matter``."""
     key = combo.key
     if len(key) != 1 or not key.isascii() or not key.isalnum():
         return False
@@ -1097,11 +1096,36 @@ def is_access_key_press(combo: KeyCombo, element: ElementInfo | None = None) -> 
     return "alt" in mods or element is None or element.role.casefold() not in _TEXT_ROLES
 
 
+def access_keys_matter(
+    combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None = None,
+    paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+) -> bool:
+    """Whether ``check_key`` needs the controls an access key can press for this key (the executor
+    then passes ``backend.access_key_controls()``, a search that can take a while): an access key
+    press (``is_access_key_press``) that may press one, that is a letter or digit while a menu is open
+    (``_in_menu``: it chooses an entry), Alt and a letter or digit outside a terminal (there it goes to
+    the shell, or opens a terminal's menu bar: ``opens_menu``), and a letter or digit alone where a
+    dialog's buttons take it (``_buttons_take_letters``). In VS Code's quick input opened from its
+    terminal (``in_terminal_palette``) only Alt and a letter: a letter alone filters its list.
+    ``paste_into``: as for ``check_key``."""
+    if not is_access_key_press(combo, element):
+        return False
+    alt = "alt" in combo.modifiers
+    if in_terminal_palette(window, element, paste_into):
+        return alt
+    if _in_menu(element, paste_into):
+        return True
+    if alt:
+        return not (is_terminal(window) or _is_integrated_terminal(window, element))
+    return _buttons_take_letters(window, element)
+
+
 def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None) -> bool:
     """Whether a letter pressed alone may press a button through its access key: in a dialog box, or
     with the focus on a button, check box or radio button of a program (a web page takes no access key
     without Alt). A letter typed into a text field never gets here (``is_access_key_press``), nor one
-    typed into a password field (the password rule asks first)."""
+    typed into a password field (the password rule asks first). Elsewhere a letter alone presses no
+    control but in an open menu, whether the controls it could press are known or not."""
     if _is_file_dialog(window):
         return True
     browser = window is not None and window.app.casefold().removesuffix(".exe") in _BROWSER_APPS
@@ -1381,7 +1405,7 @@ class Policy:
         """A key press in ``window`` (the window that gets the keys), with ``element`` the
         control that has the focus there (None if unknown), ``clipboard`` its text if known
         (shown when the key pastes), ``controls`` what an access key can press there
-        (``backend.access_key_controls()``, passed when ``is_access_key_press``: a list is
+        (``backend.access_key_controls()``, passed when ``access_keys_matter``: a list is
         complete, ``[]`` = nothing to press; None = not known) and ``paste_into`` the target of
         the menu now being used (see ``check_click``).
 
@@ -1399,7 +1423,8 @@ class Policy:
 
         ``controls`` None (the backend could not tell what an access key presses): a key that may
         press one (Alt and a letter outside a terminal, a letter in an open menu or where a dialog's
-        buttons take it) asks 「… キーを押します」, saying what could not be read.
+        buttons take it) asks 「… キーを押します」, saying what could not be read. A letter alone
+        elsewhere presses no control, whatever ``controls`` holds (``access_keys_matter``).
 
         In a terminal, a command box or a password field this is ``check_keyboard`` for the one
         key; the executor asks once for a whole run of keys with ``check_keyboard`` instead.
@@ -1462,7 +1487,7 @@ class Policy:
             return ALLOW
         if controls is None:
             return self._unknown_key_verdict(combo, window, element) or ALLOW
-        if controls:
+        if controls and ("alt" in mods or _buttons_take_letters(window, element)):  # as ``_unknown_key_verdict``
             return self._access_key_verdict(combo, window, controls, clipboard=clipboard, paste_into=paste_into)
         return ALLOW
 
@@ -1512,7 +1537,9 @@ class Policy:
         for step in steps:
             chooses = menu is not None and not in_terminal_palette(window, element, menu) and _in_menu(element, menu)
             if isinstance(step, str):
-                verdict = self._check_type(step, window, element, before=typed, keys=tuple(keys), paste_into=menu)
+                verdict = self._check_type(
+                    step, window, element, before=typed, keys=tuple(keys), paste_into=menu, clipboard=clipboard
+                )
                 typed += step
                 chooses = chooses and bool(step)
                 if verdict.allowed and ("\n" in step or "\r" in step):
@@ -1550,7 +1577,7 @@ class Policy:
 
     def check_type(
         self, text: str, window: WindowInfo | None, element: ElementInfo | None = None, *,
-        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None, clipboard: str | None = None,
     ) -> Verdict:
         """Typing ``text`` (a final line break is Enter). In a terminal, a command box or a
         password field it is asked about with everything shown (``check_keyboard``). In the
@@ -1559,13 +1586,15 @@ class Policy:
         the menu now open (see ``check_click``); there the first character chooses an entry, as the
         key it is typed with (``check_key``). In VS Code's quick input opened from its integrated
         terminal (``in_terminal_palette``) text filters the list and a line break runs the highlighted
-        entry, as Enter does there; in VS Code where the focus cannot be told a line break may run the
-        line in that terminal (``_code_focus_unknown``)."""
-        return self._check_type(text, window, element, paste_into=paste_into)
+        entry, as Enter does there (``clipboard``, its text if known, is shown when that may paste); in
+        VS Code where the focus cannot be told a line break may run the line in that terminal
+        (``_code_focus_unknown``)."""
+        return self._check_type(text, window, element, paste_into=paste_into, clipboard=clipboard)
 
     def _check_type(
         self, text: str, window: WindowInfo | None, element: ElementInfo | None, *, before: str = "",
         keys: Sequence[KeyCombo] = (), paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+        clipboard: str | None = None,
     ) -> Verdict:
         """``check_type``; ``before``: what ``check_keyboard`` typed into ``element`` before ``text``, ``keys``:
         the other keys it pressed there before it."""
@@ -1583,8 +1612,8 @@ class Policy:
             head, _, rest = lines.partition("\n")
             if rest:  # the entry runs, and the rest goes where the focus goes then: back to the terminal, likely
                 target_window, target = paste_into
-                return self._input_verdict([before + text], target_window, target, None, in_menu=True)
-            verdict = self._palette_enter_verdict(window, element, paste_into, None, typed=before + head, keys=keys)
+                return self._input_verdict([before + text], target_window, target, clipboard, in_menu=True)
+            verdict = self._palette_enter_verdict(window, element, paste_into, clipboard, typed=before + head, keys=keys)
             return verdict or ALLOW
         if text and _in_menu(element, paste_into):
             first = _key_for(text[0])

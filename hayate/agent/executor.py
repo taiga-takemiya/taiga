@@ -53,8 +53,9 @@ from ..desktop.keys import KeyCombo, parse_combo
 from ..events import Emit, Notice, PointerFeedback, StepFinished, StepStarted
 from ..safety.guard import RunGuard, RunStopped, StopReason
 from ..safety.policy import (
-    ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _access_key, _is_paste_item,
-    is_access_key_press, is_double_click, is_paste_combo, opens_menu, takes_commands,
+    ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _access_key, _focus_unknown,
+    _is_paste_item, access_keys_matter, in_terminal_palette, is_access_key_press, is_double_click, is_paste_combo,
+    opens_menu, takes_commands,
 )
 from .actions import CLICKS, PASSIVE_ACTIONS, Action, ActionError, parse_actions
 from .observe import (
@@ -174,6 +175,18 @@ _DRAG_CHANGED = (
     "the place where the drag ends changed while dragging, so the drag was cancelled with Esc and nothing was "
     "dropped. Look at the new screenshot."
 )
+#: Words of the desktop's English refusals (``BackendError``) that tell the panel why one came
+#: (``S.STEP_FAILED_WHY``); the first that matches counts ("blocked by Windows" names an
+#: administrator as well).
+_FAILURE_WORDS = (
+    ("modifier key", "modifier"),
+    ("blocked by windows", "blocked"),
+    ("running as administrator", "admin"),
+    ("locked", "locked"),
+    ("security prompt", "locked"),
+    ("clipboard", "clipboard"),
+    ("not responding", "not_responding"),
+)
 
 
 class UiBridge(Protocol):
@@ -231,7 +244,9 @@ class _Menu:
     ``handle``: the window that had the keys then; the menu closes when another window comes to the
     front. ``before``: the windows on the screen before it opened (None: not known), to tell its
     pop-ups, ``popups`` the ones seen since. ``depth``: the levels open as far as the keys tell (Esc
-    closes one; a key that may choose an entry may open a submenu, so it counts one more)."""
+    closes one; a key that may choose an entry may open a submenu, so it counts one more). ``ran``:
+    VS Code's quick input opened from its terminal (``in_terminal_palette``) took an Enter, which ran
+    its highlighted entry; ``ran_on``: the control that had the focus then (see ``_palette_left``)."""
 
     target: tuple[WindowInfo | None, ElementInfo | None]
     opener: KeyCombo | None
@@ -240,6 +255,8 @@ class _Menu:
     opened_on: ElementInfo | None = None
     popups: set = field(default_factory=set)
     depth: int = 1
+    ran: bool = False
+    ran_on: ElementInfo | None = None
 
 
 @dataclass(frozen=True)
@@ -344,6 +361,20 @@ def _is_palette_key(combo: KeyCombo) -> bool:
     return (combo.key == "p" and mods == {"ctrl", "shift"}) or (combo.key == "f1" and not mods)
 
 
+def _key_menu_target(
+    combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None,
+    current: tuple[WindowInfo | None, ElementInfo | None] | None,
+) -> tuple[WindowInfo | None, ElementInfo | None]:
+    """The target of the menu a key that ``opens_menu`` opens: with the focus on an entry of a menu
+    already open (``current``: its target), that menu's; a terminal's command palette, whose own box
+    takes the focus: the terminal; else the control that has the focus."""
+    if current is not None and _role_name(focus) in MENU_ROLES:
+        return current
+    if _is_palette_key(combo) and takes_commands(window, None):
+        return (window, None)
+    return (window, focus)
+
+
 def _key_for_character(ch: str) -> KeyCombo | None:
     """The key a typed character stands for in an open menu, where it chooses an entry: a letter or
     digit, Space or Enter; None for the others (they choose nothing)."""
@@ -394,6 +425,32 @@ def _plan_action(action: Action) -> list[_Piece]:
 
 def _piece_text(piece: _Piece) -> str:
     return {"tab": "\t", "enter": "\n"}.get(piece.kind, piece.text)
+
+
+def _line_before(pieces: list[_Piece], k: int) -> str:
+    """What the pieces before piece ``k`` of a ``type`` action put on the line that an Enter at ``k``
+    enters: their text after its last tab or line break."""
+    return re.split(r"[\t\n]", "".join(_piece_text(p) for p in pieces[:k]))[-1]
+
+
+def _failure_note(action: Action, error: Exception, partly: str | None = None) -> str:
+    """The panel's note for a step that the desktop refused or failed, or that pointed outside the
+    screenshot: Japanese, with the reason where the desktop's English text tells it. ``partly``:
+    the note on what had gone out before (``ActionExecutor._partly``)."""
+    text = str(error).lower()
+    if isinstance(error, ActionError):
+        return S.STEP_OUTSIDE if "outside the screenshot" in text else S.STEP_FAILED
+    if action.kind == "open":  # its texts name the target, which tells nothing here
+        return S.STEP_OPEN_UNFINISHED if "has not finished opening" in text else S.STEP_OPEN_FAILED
+    why = next((S.STEP_FAILED_WHY[kind] for words, kind in _FAILURE_WORDS if words in text), None)
+    if partly is not None:
+        return S.STEP_PARTLY_BECAUSE.format(why=why, partly=partly) if why else partly
+    return S.STEP_FAILED_BECAUSE.format(why=why) if why else S.STEP_FAILED
+
+
+def _nothing_more(text: str) -> str:
+    """A desktop refusal after part of the action had gone out: what it did not send was only the rest."""
+    return text.replace("nothing was ", "nothing more was ")
 
 
 def _card_text(text: str, *, masked: bool = False) -> str:
@@ -538,11 +595,13 @@ class ActionExecutor:
         self._retry_point: tuple[int, int] | None = None  # allowed to skip one stale check
         self._stale_retry: tuple[int, int] | None = None  # that allowance, for the first press of this batch
         self._batch_approved = False
+        self._answered = 0.0  # when the user last answered a question of this batch (monotonic)
         self._card: dict[int, frozenset[str]] = {}  # action number -> the control names its card line shows
 
         # the batch being run
         self._actions: list[Action] = []
         self._index = 0  # number of the action being run (1-based)
+        self._sent = 0  # how much of it has gone out: characters typed, keys, button presses or scroll steps
         self._plans: dict[int, list[_Piece]] = {}
         self._run: _Run | None = None  # the keyboard run the last question covered
         self._keys_windows: set[int | None] = set()  # handles keys may go to (S2)
@@ -706,15 +765,16 @@ class ActionExecutor:
             self._approve_batch(actions, confirm)
             self.guard.check()
             if any(a.kind not in PASSIVE_ACTIONS for a in actions):
-                # Do not yank the pointer out of the user's hand: wait for it to rest.
-                self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout)
+                # Do not yank the pointer out of the user's hand: wait for it to rest (counted
+                # from the answer to the batch card at the earliest, see ``_ask``).
+                self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout, since=self._answered)
             self.guard.arm(self.backend.cursor_pos())
             for index, action in enumerate(actions, start=1):
                 if stopped_early:
                     result.lines.append(f"{index}. {action.brief()} → {skipped}")
                     continue
                 self.guard.check()
-                self._index = index
+                self._index, self._sent = index, 0
                 step = self._start_step(action)
                 try:
                     self._before_action(action)
@@ -734,8 +794,13 @@ class ActionExecutor:
                 except (BackendError, ActionError) as e:
                     stopped_early = True
                     result.failed = True
-                    result.lines.append(f"{index}. {action.brief()} → FAILED: {e}")
-                    self._finish_step(step, False, str(e))
+                    partly = self._partly(action) if isinstance(e, BackendError) else None
+                    if partly is None:
+                        result.lines.append(f"{index}. {action.brief()} → FAILED: {e}")
+                    else:  # the desktop's "nothing was typed" is about the rest only
+                        said = _nothing_more(str(e))
+                        result.lines.append(f"{index}. {action.brief()} → FAILED partway ({partly[0]}): {said}")
+                    self._finish_step(step, False, _failure_note(action, e, partly[1] if partly else None))
                     continue
                 except RunStopped:
                     self._finish_step(step, False, "")
@@ -799,6 +864,7 @@ class ActionExecutor:
         self._index = 0
         self._stale_retry, self._retry_point = self._retry_point, None
         self._batch_approved = False
+        self._answered = 0.0
         self._card = {}
         self._card_typed = {}
         self._plans = {}
@@ -930,7 +996,8 @@ class ActionExecutor:
         a menu entry. When no pop-up was ever seen: open if the backend cannot list pop-ups at all;
         one a press opened was none (a right click that pasted into a console); one a key opened
         has no window of its own (a command palette, a menu bar), so it is open while the focus is
-        elsewhere than on the control it was opened for, or while nothing tells where it is."""
+        elsewhere than on the control it was opened for, or while nothing tells where it is (VS
+        Code's quick input opened from its terminal: until the focus tells it closed, ``_palette_left``)."""
         evidence = self._menu_evidence(menu)
         front = _handle(foreground)
         if front != menu.handle and front not in menu.popups:
@@ -938,6 +1005,8 @@ class ActionExecutor:
         if evidence is not None:
             return evidence
         focus = self._focused()
+        if self._palette_left(menu, foreground, focus):
+            return False
         if _role_name(focus) in MENU_ROLES or menu.before is None:
             return True
         if menu.opener is None:
@@ -962,16 +1031,12 @@ class ActionExecutor:
         control that had the focus (with the focus on an entry of a menu already open: for that
         menu's target; a terminal's command palette, whose own box takes the focus: for the
         terminal); a key that takes the keyboard to another window closes it; Esc closes one level
-        of it; a key that may choose an entry may open a submenu. Other keys (Shift, Ctrl, the
-        arrows, Tab ...) leave it as it is."""
+        of it; Enter in VS Code's quick input opened from its terminal runs its highlighted entry (it
+        is followed only while it keeps the focus: ``_palette_left``); a key that may choose an entry
+        may open a submenu. Other keys (Shift, Ctrl, the arrows, Tab ...) leave it as it is."""
         menu = self._menu
         if opens_menu(combo, window, focus):
-            if menu is not None and _role_name(focus) in MENU_ROLES:
-                target = menu.target
-            elif _is_palette_key(combo) and takes_commands(window, None):
-                target = (window, None)
-            else:
-                target = (window, focus)
+            target = _key_menu_target(combo, window, focus, menu.target if menu is not None else None)
             self._start_menu(target, combo, _handle(window), before, focus)
             return
         if menu is None:
@@ -982,12 +1047,30 @@ class ActionExecutor:
             menu.depth -= 1
             if menu.depth <= 0:
                 self._menu = None
+        elif combo.key == "enter" and "win" not in combo.modifiers and in_terminal_palette(window, focus, menu.target):
+            menu.ran, menu.ran_on = True, focus
         elif _may_choose(combo):
             menu.depth = min(menu.depth + 1, MENU_DEPTH_LIMIT)
 
+    def _palette_left(self, menu: _Menu, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
+        """With the focus just read: whether ``menu`` is VS Code's quick input opened from its terminal
+        (``in_terminal_palette``) and it no longer has the keys, so that it is followed no more: a text
+        control it does not count as its box has the focus (the terminal again), or, once an Enter ran
+        its highlighted entry (``ran``), any text control but the one that had the focus at that Enter
+        (the editor or another box: the quick input closed). One of its rows, or a focus that cannot be
+        told, tells nothing."""
+        if not in_terminal_palette(window, None, menu.target):
+            return False  # no such menu, or not in this window (a menu closes when its window loses the keys)
+        if not in_terminal_palette(window, focus, menu.target):
+            return _in_text_field(focus)
+        return menu.ran and _in_text_field(focus) and not _same_control(focus, menu.ran_on)
+
     # ------------------------------------------------------------ approval
     def _ask(self, title: str, detail: str, source: str) -> bool:
-        """Ask the user; the takeover watch is paused while they answer."""
+        """Ask the user; the takeover watch is paused while they answer. It comes back after a yes
+        only once the pointer rests, counted from the answer at the earliest: the user may have
+        answered with the mouse and still be moving it away from the card. After a no nothing
+        more of the batch runs, so it does not come back."""
         if self.confirm_fn is None:
             return False
         self.guard.check()  # a request that was stopped has nothing left to ask
@@ -995,11 +1078,14 @@ class ActionExecutor:
         self.guard.disarm()
         self._escape_drag()  # a question in the middle of a drag cancels it: nothing is dropped
         self.release_all()
+        approved = False
         try:
             approved = bool(self.confirm_fn(title, detail, source))
         finally:
+            self._answered = time.monotonic()
             self.guard.check()
-            if was_armed:
+            if was_armed and approved:
+                self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout, since=self._answered)
                 self.guard.arm(self.backend.cursor_pos())
         return approved
 
@@ -1055,6 +1141,7 @@ class ActionExecutor:
             cursor = None
         focus = self._focused()
         front = self._obs.foreground if self._obs is not None else None
+        menu = self._menu_target  # the target of a menu open at the line, as far as the card can tell
         controls: list[ElementInfo] | None = None
         for n, action in enumerate(actions, start=1):
             kind = action.kind
@@ -1075,7 +1162,13 @@ class ActionExecutor:
                 cursor = points[-1] if points[-1] is not None else cursor
                 if kind in CLICKS and CLICKS[kind][0] == "right":
                     focus = None  # a menu opens: what Enter presses there is not known
+                    at = self._obs.window_at(*cursor) if self._obs is not None and cursor is not None else None
+                    menu = (at or front, elements[0])
                 elif kind != "left_mouse_up":
+                    if _role_name(elements[0]) not in MENU_ROLES:
+                        menu = None  # a press outside a menu closes it
+                    elif menu is None:
+                        menu = (front, focus)  # a menu bar's menu, for the control that had the focus
                     focus = elements[0]
             elif kind == "mouse_move":
                 cursor = self._card_point(action.coordinate, cursor) or cursor
@@ -1102,11 +1195,12 @@ class ActionExecutor:
                 count = min(action.repeat, PRESS_LIMIT) if kind == "key" and combo.key in LIMITED_KEYS else action.repeat
                 what = combo.display() + (f" ×{count}" if count > 1 else "")
                 detail = what
-                pressed = combo.key in ("tab", "enter", "space", "esc") or opens_menu(combo, front, focus)
+                opening = opens_menu(combo, front, focus)
+                pressed = combo.key in ("tab", "enter", "space", "esc") or opening
                 if combo.key in ("enter", "space") and focus is not None and focus.name.strip():
                     detail = S.CARD_ON.format(what=what, name=_card_name(focus.name))
                     names |= _names(focus)
-                elif is_access_key_press(combo, focus):
+                elif access_keys_matter(combo, front, focus, menu):
                     if controls is None:
                         controls = self._access_controls() or []
                     letter = combo.key.casefold()
@@ -1116,14 +1210,18 @@ class ActionExecutor:
                         detail = S.CARD_ON.format(what=what, name="、".join(_card_name(c.name) for c in matched))
                         for control in matched:
                             names |= _names(control)
+                if opening:
+                    menu = _key_menu_target(combo, front, focus, menu)
+                elif _switches_window(combo) or combo.key == "esc":
+                    menu = None
                 if pressed:
                     focus = None  # where the focus is next is not known
             elif kind == "open":
                 detail = f"「{_card_text(self._open_target(action.text or ''))}」"
-                focus = None
+                focus = menu = None
             elif kind == "focus_window":
                 detail = S.quote(action.text or "", 36)
-                focus = None
+                focus = menu = None
             elif kind == "wait":
                 detail = f"{action.duration:g}秒"
             self._card[n] = frozenset(names)
@@ -1190,6 +1288,30 @@ class ActionExecutor:
 
     def _finish_step(self, step: int, ok: bool, note: str) -> None:
         self.emit(StepFinished(self._task_id, step, ok, note))
+
+    def _partly(self, action: Action) -> tuple[str, str] | None:
+        """What of ``action`` had gone out when the desktop failed it, when that was a part of it
+        (``_sent``): words for the model and the panel's note. None when nothing, or all of it, had.
+        A desktop call that fails may have sent some of its own input before: the count is of
+        the calls that went through."""
+        done = self._sent
+        if not done:
+            return None
+        if action.kind == "type":
+            total = sum(len(_piece_text(p)) for p in self._plan(self._index))
+            words, note = f"{done} of its {total} characters had gone in", S.STEP_PARTLY_TYPED
+        elif action.kind == "key":
+            total = len(self._plan(self._index))
+            words, note = f"the key had been pressed {done} of {total} times", S.STEP_PARTLY_PRESSED
+        elif action.kind in CLICKS:
+            total = CLICKS[action.kind][1]
+            words, note = f"{done} of its {total} clicks had been made", S.STEP_PARTLY_CLICKED
+        elif action.kind == "scroll":
+            total = action.amount
+            words, note = f"{done} of its {total} scroll steps had been made", S.STEP_PARTLY_SCROLLED
+        else:
+            return None
+        return (words, note.format(done=done)) if done < total else None
 
     # ------------------------------------------------------------ dispatch
     def _dispatch(self, action: Action, result: BatchResult) -> str:
@@ -1359,7 +1481,7 @@ class ActionExecutor:
         if not self.backend.supports_capture_exclusion:
             for rect in self.observer.own_rects(self._obs.region if self._obs else Rect(x, y, 1, 1)):
                 if rect.contains(x, y):
-                    raise _Stop("that point is covered by this assistant's own panel.")
+                    raise _Stop("that point is covered by this assistant's own panel.", note=S.STEP_OWN_PANEL)
         front: WindowInfo | None = None
         handles: list[int | None] = []
         for w in everything:  # front-most first
@@ -1406,7 +1528,8 @@ class ActionExecutor:
         if any(rect.contains(x, y) for rect in own for x, y in points):
             raise _Stop(
                 "this assistant's own panel is in the way of that point and could not move aside. "
-                "Choose another way, or ask the user to move the panel."
+                "Choose another way, or ask the user to move the panel.",
+                note=S.STEP_OWN_PANEL,
             )
 
     def _check_unchanged(
@@ -1426,7 +1549,10 @@ class ActionExecutor:
             return None  # the model looked again and chose the same spot: the area is just animated
         self._settle_if_dirty()
         if not obs.region.contains(x, y):
-            raise _Stop("that point is not on the display shown in your screenshot. Look at the new screenshot.")
+            raise _Stop(
+                "that point is not on the display shown in your screenshot. Look at the new screenshot.",
+                note=S.STEP_OUTSIDE,
+            )
         element = self._visited_control(x, y, point)
         if element is not None:
             return element
@@ -1543,10 +1669,16 @@ class ActionExecutor:
             alone = self.policy.check_click(element, window, button=button, clicks=single, paste_into=paste_into)
             coverable = alone.kind == "confirm" and (alone.title, alone.detail) == (verdict.title, verdict.detail)
         pasted_into = paste_into or (window, None)
+        into_password = pasted_into[1] is not None and pasted_into[1].is_password
         if (button == "right" and verdict.title == S.CONFIRM_TERMINAL_PASTE) or (
-            button != "right" and _is_paste_item(element) and not (pasted_into[1] is not None and pasted_into[1].is_password)
+            button != "right" and _is_paste_item(element) and not into_password
         ):
             verdict = self._private_paste(verdict, pasted_into[0])
+        elif (
+            paste_into is not None and not into_password
+            and verdict.kind == "confirm" and S.CLIPBOARD_PLACEHOLDER in verdict.detail
+        ):  # what may paste in the open menu (a palette's Paste row, a part of an entry): the question says so
+            verdict = self._private_paste(verdict, paste_into[0], asks=False)
         return verdict, clip, coverable
 
     def _private_paste(self, verdict: Verdict, window: WindowInfo | None, *, asks: bool = True) -> Verdict:
@@ -1703,6 +1835,7 @@ class ActionExecutor:
             try:
                 for n in range(count):
                     self._press_button(button)
+                    self._sent += 1
                     if button == "left":
                         self._last_left = (time.monotonic(), x, y)
                     self.guard.sleep(self.timing.click_hold)
@@ -1843,7 +1976,7 @@ class ActionExecutor:
 
     def _button_up_action(self) -> str:
         if "left" not in self._held_buttons:
-            raise _Stop("the left button is not held. Press and release within one call.")
+            raise _Stop("the left button is not held. Press and release within one call.", note=S.STEP_BUTTON_NOT_HELD)
         x, y = self.backend.cursor_pos()
         planned, self._release = self._release, None
         seen = planned[1] if planned is not None and planned[0] == (x, y) else None
@@ -1870,6 +2003,7 @@ class ActionExecutor:
             for _ in range(action.amount):
                 self.guard.check()
                 self.backend.scroll(dx, dy)
+                self._sent += 1
                 self.guard.sleep(self.timing.scroll_gap)
         self._dirty = True
         self.guard.sleep(self.timing.after_scroll)
@@ -1896,7 +2030,10 @@ class ActionExecutor:
                 self.guard.sleep(self.timing.focus_wait)
             fg = self.backend.foreground_window()
             if fg is not None and self.observer.is_own(fg):
-                raise _Stop("keyboard focus is on this assistant's own panel. Click the window you want to type in first.")
+                raise _Stop(
+                    "keyboard focus is on this assistant's own panel. Click the window you want to type in first.",
+                    note=S.STEP_KEYS_ON_PANEL,
+                )
         self._enforce(self.policy.check_window(fg))
         if _handle(fg) not in self._keys_windows:
             raise _Stop(_OTHER_WINDOW, note=S.STEP_OTHER_WINDOW)
@@ -1941,8 +2078,8 @@ class ActionExecutor:
         focus: ElementInfo | None = None
         fresh = False  # ``focus`` was read for the piece at hand
         if action.kind == "type" and self._menu is not None and not self._covered(number, 0):
-            focus, fresh = self._focused(), True
-            if not _in_text_field(focus) and self._type_in_menu(number, window, focus):
+            focus, fresh = self._focus_for_keys(window), True
+            if self._menu is not None and not _in_text_field(focus) and self._type_in_menu(number, window, focus):
                 self._dirty = True
                 self.guard.sleep(self.timing.after_type)
                 return ""
@@ -1961,14 +2098,21 @@ class ActionExecutor:
                 self._check_run_target(run, piece)
             else:
                 if not fresh:
-                    focus, fresh = self._focused(), True
+                    focus, fresh = self._focus_for_keys(window), True
                 if self._starts_run(piece, window, focus):
                     run = self._start_run(number, k, window, focus)
                 else:
-                    asked = self._check_piece(piece, window, focus)
+                    typed = ""
+                    if piece.kind == "enter" and _focus_unknown(focus) and (
+                        self._menu is None or in_terminal_palette(window, focus, self._menu_target)
+                    ):  # the box cannot be read: the question shows what this Enter enters (VS Code's terminal, a chat)
+                        typed = _line_before(pieces, k)
+                    asked = self._check_piece(piece, window, focus, typed=typed)
             moves = piece.kind in ("tab", "paste", "enter") or (
-                piece.combo is not None
-                and (piece.combo.key in ("tab", "enter", "space") or is_access_key_press(piece.combo, focus))
+                piece.combo is not None and (
+                    piece.combo.key in ("tab", "enter", "space")
+                    or access_keys_matter(piece.combo, window, focus, self._menu_target)
+                )
             )
             self._send(piece, window, focus, run)
             if moves:
@@ -1987,6 +2131,14 @@ class ActionExecutor:
         if action.kind == "key" and action.combo is not None and action.combo.key in LIMITED_KEYS and action.repeat > PRESS_LIMIT:
             return f"pressed {PRESS_LIMIT} times: Enter, Space and Escape are pressed at most {PRESS_LIMIT} times in one key action"
         return ""
+
+    def _focus_for_keys(self, window: WindowInfo | None) -> ElementInfo | None:
+        """The focused control, read right before a piece of keyboard input. The menu followed is let go
+        when the focus tells it was VS Code's quick input and that closed (``_palette_left``)."""
+        focus = self._focused()
+        if self._menu is not None and self._palette_left(self._menu, window, focus):
+            self._menu = None
+        return focus
 
     def _starts_run(self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
         """Whether this piece starts a run (W§2): input into a terminal, a command box or a password
@@ -2098,8 +2250,11 @@ class ActionExecutor:
         if run.clip is not None and (asked or pastes) and self._clip_for_question() != run.clip:
             raise _Stop(message, note=note)
 
-    def _check_piece(self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
-        """S5: a piece outside a run is checked as it comes. True when the user was asked (and said yes)."""
+    def _check_piece(
+        self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None, *, typed: str = "",
+    ) -> bool:
+        """S5: a piece outside a run is checked as it comes. True when the user was asked (and said yes).
+        ``typed``: for the Enter of a line break, what the action typed on that line (see ``_key_check``)."""
         if piece.kind == "tab":
             return False
         if piece.kind in ("text", "paste"):
@@ -2110,7 +2265,7 @@ class ActionExecutor:
             return False
         combo = ENTER if piece.kind == "enter" else piece.combo
         assert combo is not None
-        verdict, names, clip = self._key_check(combo, window, focus)
+        verdict, names, clip = self._key_check(combo, window, focus, typed=typed)
         if self._enforce(verdict, covered_by_batch=self._on_card(names) and self._card_shows_message(verdict, focus)):
             self._recheck_keys(window, focus, clip)
             return True
@@ -2141,22 +2296,26 @@ class ActionExecutor:
         return target if (element is not None and element.is_password) or takes_commands(window, element) else None
 
     def _key_check(
-        self, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None,
+        self, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None, *, typed: str = "",
     ) -> tuple[Verdict, frozenset[str], str | None]:
         """``check_key`` with the focused control, the menu's target, the controls an access key can
-        press (asked for only when it can be one, W§4) and the clipboard when a question shows it.
+        press (searched for only where the key may press one, ``access_keys_matter``, W§4) and the
+        clipboard when a question shows it.
         Enter and Space in the menu of a terminal, a command box or a password field, with no menu
         entry known to have the focus, may choose 「貼り付け」 or (the menu being closed) run the line
-        or send the form: ``check_keyboard`` asks one question that shows both (V1-07). Returns the
-        verdict, the names of the controls it is about (for the batch card) and the clipboard text
-        the question showed."""
-        controls: list[ElementInfo] | None = self._access_controls() if is_access_key_press(combo, focus) else []
+        or send the form: ``check_keyboard`` asks one question that shows both (V1-07). ``typed``: what
+        the action typed before the key into a control that cannot be read (VS Code's terminal may run
+        it, a chat may send it): ``check_keyboard`` checks it with the key, so the question shows it.
+        Returns the verdict, the names of the controls it is about (for the batch card) and the
+        clipboard text the question showed."""
+        matter = access_keys_matter(combo, window, focus, self._menu_target)
+        controls: list[ElementInfo] | None = self._access_controls() if matter else []
         both = (
             combo.key in ("enter", "space") and not set(combo.modifiers) & {"alt", "win"}
             and self._menu_paste_target() is not None and _role_name(focus) not in MENU_ROLES
         )
-        if both:
-            verdict, clip = self._keyboard_verdict([combo], window, focus)
+        if typed or both:
+            verdict, clip = self._keyboard_verdict([typed, combo] if typed else [combo], window, focus)
         else:
             verdict = self.policy.check_key(combo, window, focus, controls=controls, paste_into=self._menu_target)
             clip = None
@@ -2229,17 +2388,22 @@ class ActionExecutor:
                     else:
                         self._check_same_window(_handle(window))
                 self.guard.check()
-                self.backend.type_text(piece.text[start:start + TYPE_CHUNK])
+                chunk = piece.text[start:start + TYPE_CHUNK]
+                self.backend.type_text(chunk)
+                self._sent += len(chunk)
                 self.guard.sleep(self.timing.type_chunk_gap)
         elif piece.kind == "tab":
             self.guard.check()
             self.backend.type_text("\t")
+            self._sent += 1
             self.guard.sleep(self.timing.type_chunk_gap)
         elif piece.kind == "paste":
             self._paste(piece.text)
+            self._sent += len(piece.text)
         elif piece.kind == "enter":
             self.guard.sleep(self.timing.after_type)
             self._press_combo(ENTER)
+            self._sent += 1
             self._menu_after_key(ENTER, window, focus, None)
         else:
             combo = piece.combo
@@ -2250,6 +2414,7 @@ class ActionExecutor:
                 self._note_copy()
             before = self._windows_now() if opens_menu(combo, window, focus) else None
             self._press_combo(combo)
+            self._sent += 1
             self._menu_after_key(combo, window, focus, before)
 
     def _type_in_menu(self, number: int, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
@@ -2258,11 +2423,25 @@ class ActionExecutor:
         「貼り付け」: one question shows what the text and a paste would put in, and the caller sends the
         text (False). Elsewhere the text is typed here character by character, each letter, digit or
         space checked right before it as the key it is (an access key, or Space choosing the
-        highlighted entry), against the menu as it is then (a letter may open a submenu): True."""
+        highlighted entry), against the menu as it is then (a letter may open a submenu): True.
+        VS Code's quick input opened from its terminal, with one of its rows read as the focus
+        (``in_terminal_palette``), is no such menu: the text goes to its box and filters the list, and
+        a line break runs the highlighted entry; it is checked as typed there (``check_type``), and the
+        caller sends it (False)."""
         menu = self._menu
         assert menu is not None
         target_window, target = menu.target
         pieces = self._plan(number)
+        if in_terminal_palette(window, focus, menu.target):
+            text = "".join(_piece_text(p) for p in pieces)
+            verdict, clip = self._keyboard_verdict([text], window, focus)  # ``check_type``, with the clipboard
+            verdict = self._private_paste(verdict, target_window, asks=False)  # its Enter may run "Paste"
+            asked = self._enforce(verdict)  # never answered by the batch card
+            run = _Run((number, 0), (number, len(pieces)), _handle(window), False, False, clip, loose=True)
+            self._run = run
+            if asked:
+                self._check_run_target(run, None, asked=True)
+            return False
         if (target is not None and target.is_password) or takes_commands(target_window, target):
             text = "".join(_piece_text(p) for p in pieces)
             verdict, clip = self._keyboard_verdict([menu.opener or _MENU_KEY, text], target_window, target)
@@ -2301,6 +2480,7 @@ class ActionExecutor:
                         self._recheck_keys(window, focus, clip)
                 self.guard.check()
                 self.backend.type_text(ch)
+                self._sent += 1
                 self.guard.sleep(self.timing.type_chunk_gap)
                 if combo is not None and self._menu is not None:
                     self._menu.depth = min(self._menu.depth + 1, MENU_DEPTH_LIMIT)
@@ -2657,11 +2837,11 @@ class ActionExecutor:
             partial = [w for w in named if low in w.title.lower() or low in w.app.lower()]
             match = (exact or partial or [None])[0]
         if match is None:
-            raise _Stop(f"no open window matches {wanted!r}.")
+            raise _Stop(f"no open window matches {wanted!r}.", note=S.STEP_NO_SUCH_WINDOW)
         self._enforce(self.policy.check_window(match))
         self.guard.check()
         if not self.backend.focus_window(match.handle):
-            raise _Stop(f'could not bring "{short_title(match.title)}" to the front.')
+            raise _Stop(f'could not bring "{short_title(match.title)}" to the front.', note=S.STEP_NOT_TO_FRONT)
         self._keys_windows = {match.handle}
         self._dirty = True
         self.guard.sleep(self.timing.focus_wait)

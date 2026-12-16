@@ -291,17 +291,20 @@ class RunGuard:
             self._armed = False
             self._gen += 1
 
-    def wait_idle(self, idle: float, timeout: float) -> bool:
+    def wait_idle(self, idle: float, timeout: float, *, since: float = 0.0) -> bool:
         """Wait until the human has not moved the pointer for ``idle`` seconds.
 
         Returns False if they were still moving after ``timeout``. Used before a batch
-        so the agent does not yank the pointer out of the user's hand.
+        so the agent does not yank the pointer out of the user's hand. The quiet time is
+        counted from ``since`` (a ``time.monotonic()`` value) at the earliest: after the
+        user answered a question with the mouse, the hand may still be on its way back.
+        Ends at once (raising) when the run is stopped.
         """
         if idle <= 0 or self._thread is None:
             return True
         deadline = time.monotonic() + timeout
         while True:
-            quiet_for = time.monotonic() - self._last_user_motion
+            quiet_for = time.monotonic() - max(self._last_user_motion, since)
             if quiet_for >= idle:
                 return True
             if time.monotonic() >= deadline:

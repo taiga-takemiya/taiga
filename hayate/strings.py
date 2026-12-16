@@ -278,3 +278,31 @@ SCREEN_NOT_VISIBLE = (
     "画面が真っ黒で読み取れないため、操作を止めました。"
     "画面がロックされていないか、リモート接続の画面が最小化されていないかを確認してください。"
 )
+# ---- safety final round (executor) ----
+# Shown under a step in the panel when the desktop refused or failed it; the model gets the desktop's English text.
+STEP_FAILED = "実行できませんでした"
+# {why} is one of STEP_FAILED_WHY: why the desktop refused, where its text tells.
+STEP_FAILED_BECAUSE = "{why}、実行できませんでした"
+STEP_FAILED_WHY = {
+    "modifier": "Ctrl や Shift などのキーが押されていたため",
+    "blocked": "Windows が入力を受け付けなかったため",
+    "admin": "管理者の権限で動いているアプリのため",
+    "locked": "画面がロックされているか、Windows の確認画面が出ているため",
+    "clipboard": "クリップボードを使えなかったため",
+    "not_responding": "アプリが応答しなかったため",
+}
+STEP_OPEN_FAILED = "開けませんでした"
+STEP_OPEN_UNFINISHED = "まだ開いていません。Windows の確認画面が出ていないか確かめてください"
+# Part of the step had gone out when it failed; {done} is how many, {partly} one of these four.
+STEP_PARTLY_TYPED = "途中まで入力したところで止まりました"
+STEP_PARTLY_PRESSED = "{done} 回押したところで止まりました"
+STEP_PARTLY_CLICKED = "{done} 回クリックしたところで止まりました"
+STEP_PARTLY_SCROLLED = "{done} 回スクロールしたところで止まりました"
+STEP_PARTLY_BECAUSE = "{why}、{partly}"
+# Steps that did not run for reasons of the executor's own.
+STEP_OWN_PANEL = "ハヤテのパネルが重なっている位置のため、実行しませんでした"
+STEP_OUTSIDE = "指定された位置が画面の外だったため、実行しませんでした"
+STEP_BUTTON_NOT_HELD = "マウスのボタンが押されていないため、実行しませんでした"
+STEP_KEYS_ON_PANEL = "入力先がハヤテのパネルだったため、入力しませんでした"
+STEP_NO_SUCH_WINDOW = "該当するウィンドウが見つかりませんでした"
+STEP_NOT_TO_FRONT = "ウィンドウを前面に出せませんでした"

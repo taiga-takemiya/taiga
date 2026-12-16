@@ -387,9 +387,16 @@ class _Hold:
     reset_known: bool  # ``until`` is Claude Code's reset time, not a guess
     model: str = ""
     usage: dict[str, Any] = field(default_factory=dict)  # the UsageChanged the panel shows meanwhile
+    # (until, reset_known) as they were before a clock set back lowered ``until`` for this run
+    # (``_note_clock_jump``). The work folder keeps them: once the clock is set right while
+    # Hayate is closed, a restart needs the end Claude Code gave, not the lowered one.
+    kept_end: tuple[float, bool] | None = None
 
     def kept(self, boot: str = "") -> dict[str, Any]:
-        entry = {"until": self.until, "reset_known": self.reset_known, "model": self.model, "usage": self.usage}
+        until, known = self.until, self.reset_known
+        if self.kept_end is not None and self.kept_end[0] > until:
+            until, known = self.kept_end  # restored with the clock still set back, it is limited again
+        entry = {"until": until, "reset_known": known, "model": self.model, "usage": self.usage}
         if boot:  # the end on _awake() means something only within the same boot (see restored)
             entry.update(boot=boot, deadline=self.deadline)
         return entry
@@ -1843,6 +1850,8 @@ class AgentController:
         for hold in self._holds.values():
             later = min(now + hold.deadline - clock, longest_until)
             if later > hold.until + 1.0 or hold.until > longest_until:
+                if hold.until > longest_until and (hold.kept_end is None or hold.until > hold.kept_end[0]):
+                    hold.kept_end = (hold.until, hold.reset_known)  # lowered for this run only (see _Hold.kept)
                 hold.until, hold.reset_known = max(later, min(hold.until, longest_until)), False  # no longer the reset time Claude Code gave
                 if hold.usage.get("status") == "rejected":
                     hold.usage["resets_at"] = None

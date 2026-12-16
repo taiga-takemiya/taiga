@@ -258,6 +258,55 @@ def test_wait_idle_is_immediate_when_nothing_moved(setup):
     assert time.monotonic() - started < 0.2
 
 
+def test_wait_idle_counts_the_quiet_time_from_since_at_the_earliest(setup):
+    # After an answer given with the mouse the pointer must rest from the answer on, however long
+    # it rested on the card before the click.
+    fb, guard, reasons = setup
+    guard.begin_task()
+    time.sleep(0.1)
+    answered = time.monotonic()
+    assert guard.wait_idle(0.15, 2.0, since=answered) is True
+    assert time.monotonic() - answered >= 0.15
+    assert guard.wait_idle(0.15, 2.0, since=answered - 1.0) is True  # an older moment changes nothing
+
+
+def test_wait_idle_since_still_waits_for_a_move_after_it(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    look = fb.poll_user_input
+    moves = iter([(300, 300), (340, 300), (380, 300)])
+
+    def moving():  # the hand moves on right after the answer, one step a look
+        step = next(moves, None)
+        if step is not None:
+            fb.user_moves_mouse(*step)
+        return look()
+
+    answered = time.monotonic()
+    fb.poll_user_input = moving
+    assert guard.wait_idle(0.15, 2.0, since=answered) is True
+    assert time.monotonic() - guard._last_user_motion >= 0.15 and guard._last_user_motion > answered
+    assert not guard.stopped
+
+
+def test_wait_idle_ends_at_once_on_a_stop(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    look = fb.poll_user_input
+    moves = itertools.count()
+
+    def moving():
+        fb.user_moves_mouse(300 + next(moves) % 2 * 40, 300)
+        return look()
+
+    fb.poll_user_input = moving
+    threading.Timer(0.05, guard.cancel).start()
+    started = time.monotonic()
+    with pytest.raises(RunStopped):
+        guard.wait_idle(0.3, 5.0, since=time.monotonic())
+    assert time.monotonic() - started < 1.0
+
+
 # ---- the user holds the talk key: the agent's input waits
 
 

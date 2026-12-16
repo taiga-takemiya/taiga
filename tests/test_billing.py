@@ -492,6 +492,41 @@ def test_a_clock_set_back_by_days_while_running_holds_at_most_the_longest_and_ov
     assert len(rig.hub.sent_texts) == 1
 
 
+@pytest.mark.parametrize("boot", ["", "boot-1"])
+def test_a_hold_lowered_by_a_clock_set_back_keeps_its_reset_for_a_restart_with_the_clock_set_right(make_rig, monkeypatch, boot):
+    # The clock is set back by ten days while Hayate runs, so the hold is lowered to the longest
+    # for this run. Hayate closes, time sync puts the clock right and Hayate starts again three
+    # days before the reset: the work folder must still hold until the reset Claude Code gave.
+    monkeypatch.setattr(session_module, "_boot_id", lambda: boot)
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * 86400
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    real = time.time
+    monkeypatch.setattr(session_module.time, "time", lambda: real() - 10 * 86400)
+    time.sleep(0.3)  # a few housekeeping rounds with the moved clock
+    hold = rig.controller._holds[""]
+    assert hold.until <= time.time() + session_module.CREDITS_HOLD_LONGEST + 1  # lowered for this run
+    rig.close()
+
+    monkeypatch.setattr(session_module.time, "time", real)  # set right while Hayate was closed
+    again = make_rig().start()  # the same work folder
+    hold = again.controller._holds[""]
+    assert hold.until >= reset - 1  # never before the reset (in the same boot, the end on the awake clock is later)
+    if not boot:
+        assert hold.reset_known and abs(hold.until - reset) <= 1
+    again.controller.submit("二つ目")
+    assert again.finished(1).outcome == "limit" and again.hub.sent_texts == []
+    assert len(rig.hub.sent_texts) == 1
+
+
 def test_a_kept_hold_further_away_than_the_longest_holds_for_the_longest(make_rig, tmp_path):
     # Kept by a clock ahead of the PC's now (set back since Hayate closed, with no boot to tell).
     kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE
