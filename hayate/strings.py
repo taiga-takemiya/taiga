@@ -238,6 +238,7 @@ STEP_DECLINED = "「やめる」が選ばれたため、実行しませんでし
 STEP_DECLINED_PARTLY = "「やめる」が選ばれたため、ここから先は実行しませんでした"
 STEP_OTHER_WINDOW = "前面のウィンドウが変わっていたため、入力しませんでした"
 STEP_CHANGED_WHILE_ASKED = "確認している間に画面が変わったため、実行しませんでした"
+STEP_CHANGED_WHILE_ASKED_PARTLY = "確認している間に画面が変わったため、ここから先は実行しませんでした"  # part of the step had gone out
 STEP_INPUT_TARGET_CHANGED = "入力先が変わったため、ここから先は入力しませんでした"
 STEP_DRAG_CANCELLED = "ドラッグの行き先が変わったため、Esc キーで取り消しました"
 # The Esc that cancels a drag could not be sent (the user kept Ctrl, Alt, Shift or Win down, say), so the mouse

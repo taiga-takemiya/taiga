@@ -3573,3 +3573,23 @@ def test_the_models_own_esc_that_goes_out_late_is_not_taken_for_the_users():
         guard.close()
     assert fb.looks_at_esc >= 2 and fb.events_of("key_up") == [("key_up", "esc")] and fb.held_keys == []
     assert guard.reason is None and result.stopped is None and result.lines == ["1. key esc → OK"], result.lines
+
+
+def test_a_screen_change_while_asked_after_part_of_the_step_went_out_says_from_here_on():
+    """The text is in the chat box when the focus moves while its sending Enter is asked about: the Enter is not
+    pressed, and the panel says nothing more was done from there on (it said the step was not run at all)."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("general | Slack", Rect(0, 0, 1000, 800), "slack.exe")
+    box = ElementInfo("#general へのメッセージ", "Edit")
+    fb.focused = box
+
+    def moved(title, detail, source):
+        fb.focused = ElementInfo("検索", "Edit")
+
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    asker.hook = moved
+    result = ex.run([{"action": "type", "text": "よろしく\n"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_SEND_MESSAGE] and fb.typed == ["よろしく"]
+    assert "enter" not in [e[1] for e in fb.events_of("key_down")]
+    assert "NOT DONE partway (4 of its 5 characters had gone in)" in result.lines[0], result.lines
+    assert log.of(StepFinished)[-1].note == S.STEP_CHANGED_WHILE_ASKED_PARTLY

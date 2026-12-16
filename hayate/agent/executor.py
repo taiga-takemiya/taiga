@@ -2407,16 +2407,17 @@ class ActionExecutor:
             (_CHANGED_WHILE_ASKED_KEYS, S.STEP_CHANGED_WHILE_ASKED) if asked
             else (_INPUT_TARGET_CHANGED, S.STEP_INPUT_TARGET_CHANGED)
         )
+        partly_note = S.STEP_CHANGED_WHILE_ASKED_PARTLY if asked else None  # STEP_INPUT_TARGET_CHANGED says "from here on"
         window = self.backend.foreground_window()
         if _handle(window) != run.handle:
-            raise _Stop(message, note=note)
+            raise _Stop(message, note=note, partly_note=partly_note)
         if not run.loose and not takes_commands(window, None):
             focus = self._focused()
             if takes_commands(window, focus) != run.commands or bool(focus is not None and focus.is_password) != run.password:
-                raise _Stop(message, note=note)
+                raise _Stop(message, note=note, partly_note=partly_note)
         pastes = piece is not None and piece.combo is not None and is_paste_combo(piece.combo, window)
         if run.clip is not None and (asked or pastes) and self._clip_for_question() != run.clip:
-            raise _Stop(message, note=note)
+            raise _Stop(message, note=note, partly_note=partly_note)
 
     def _check_piece(
         self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None, *, typed: str = "",
@@ -2584,9 +2585,9 @@ class ActionExecutor:
         """S3 for a key: after the user approved it, the same window and focused control, and the
         clipboard the question showed."""
         if _handle(self.backend.foreground_window()) != _handle(window) or not _same_control(self._focused(), focus):
-            raise _Stop(_CHANGED_WHILE_ASKED_KEYS, note=S.STEP_CHANGED_WHILE_ASKED)
+            raise _Stop(_CHANGED_WHILE_ASKED_KEYS, note=S.STEP_CHANGED_WHILE_ASKED, partly_note=S.STEP_CHANGED_WHILE_ASKED_PARTLY)
         if clip is not None and self._clip_for_question() != clip:
-            raise _Stop(_CHANGED_WHILE_ASKED_KEYS, note=S.STEP_CHANGED_WHILE_ASKED)
+            raise _Stop(_CHANGED_WHILE_ASKED_KEYS, note=S.STEP_CHANGED_WHILE_ASKED, partly_note=S.STEP_CHANGED_WHILE_ASKED_PARTLY)
 
     def _send(self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None, run: _Run | None) -> None:
         if piece.kind == "text":

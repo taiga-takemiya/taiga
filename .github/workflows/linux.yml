@@ -31,11 +31,12 @@ jobs:
       # Xvfb, openbox and the X tools test_x11.py and the desktop suites use (xterm, setxkbmap,
       # xrandr, xdpyinfo, xprop), the libraries Qt's xcb platform needs, PortAudio for the voice
       # extra, and Japanese fonts so that screenshots of failures can be read.
+      # 15 minutes: a slow package mirror has taken more than 6 to send the Japanese fonts alone.
       - name: Virtual display, window manager and X tools
-        timeout-minutes: 6
+        timeout-minutes: 15
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends xvfb openbox xterm x11-utils x11-xkb-utils x11-xserver-utils libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libegl1 libgl1 libportaudio2 fonts-noto-cjk
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q -o Acquire::Retries=3 --no-install-recommends xvfb openbox xterm x11-utils x11-xkb-utils x11-xserver-utils libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libegl1 libgl1 libportaudio2 fonts-noto-cjk
 
       - uses: actions/setup-python@v6
         with:

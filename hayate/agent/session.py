@@ -1780,8 +1780,10 @@ class AgentController:
         else:
             # A model's own limit, and a weekly one, can last up to a week (a weekly reset is not
             # believed when the PC's clock is days off). So can one whose reset lies further away
-            # than the longest, whatever window it names: the PC's clock is days behind.
-            weekly = str(info.rate_limit_type or "").startswith("seven_day") or (reset is not None and reset >= now + CREDITS_HOLD_LONGEST)
+            # than the longest: the PC's clock is days behind. Not the credits window's own reset,
+            # which is the end of the credits period and says nothing of the plan's.
+            kind = str(info.rate_limit_type or "")
+            weekly = kind.startswith("seven_day") or (reset is not None and reset >= now + CREDITS_HOLD_LONGEST and kind != "overage")
             until, known = now + (CREDITS_HOLD_MODEL_GUESS if scope or plan_open or weekly else CREDITS_HOLD_GUESS), False
         if plan_open:
             # The panel goes on showing the plan's own figures: its limit is not reached.

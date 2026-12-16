@@ -720,18 +720,27 @@ def test_a_weekly_limit_reported_with_the_clock_days_off_holds_for_a_week(make_r
     assert refused(rig, count=2)
 
 
-@pytest.mark.parametrize("window", [None, "overage"])
-def test_a_reset_further_away_than_the_longest_holds_for_a_week_whatever_window_it_names(make_rig, monkeypatch, window):
+def test_a_reset_further_away_than_the_longest_in_a_report_naming_no_window_holds_for_a_week(make_rig, monkeypatch):
     # The clock is six days slow: a reset three days away reads as nine, and is not believed.
     clocks(monkeypatch, wall=-6 * DAY)
     rig = make_rig().start()
-    report = rate("rejected", rate_limit_type=window, overage_status="allowed", resets_at=int(time.time()) + 9 * DAY, raw={"isUsingOverage": True})
+    report = rate("rejected", rate_limit_type=None, overage_status="allowed", resets_at=int(time.time()) + 9 * DAY, raw={"isUsingOverage": True})
     billed(rig, report)
     hold = rig.controller._holds[""]
     assert not hold.reset_known and hold.until >= time.time() + session_module.CREDITS_HOLD_MODEL_GUESS - 60
     clocks(monkeypatch, wall=-6 * DAY + 5 * HOUR + 120, awake=5 * HOUR + 120)
     time.sleep(0.3)
     assert refused(rig, count=2)
+
+
+def test_the_credits_windows_own_far_reset_holds_for_the_usual_guess(make_rig):
+    # The credits window names the end of the credits period (weeks away) as its reset: that is
+    # no sign of a slow clock, and says nothing of the plan's reset.
+    rig = make_rig().start()
+    report = rate("rejected", rate_limit_type="overage", overage_status="allowed", resets_at=int(time.time()) + 20 * DAY, raw={"isUsingOverage": True})
+    billed(rig, report)
+    hold = rig.controller._holds[""]
+    assert not hold.reset_known and abs(hold.until - (time.time() + session_module.CREDITS_HOLD_GUESS)) < 60
 
 
 def test_a_guess_never_ends_a_hold_that_is_there_sooner(make_rig, monkeypatch):
