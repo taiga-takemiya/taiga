@@ -40,8 +40,10 @@ PATCH_COLOUR = (200, 30, 90)
 
 def _show_practice_windows() -> int:
     """Body of the helper process: JSON commands on stdin, one JSON answer per command on stdout."""
-    from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, QSocketNotifier, Qt
-    from PySide6.QtWidgets import QApplication, QFrame, QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QWidget
+    from PySide6.QtCore import QAbstractNativeEventFilter, QByteArray, QMimeData, QPoint, QSocketNotifier, Qt
+    from PySide6.QtWidgets import (
+        QApplication, QDialog, QFrame, QLineEdit, QListWidget, QMenu, QPlainTextEdit, QPushButton, QWidget,
+    )
 
     buttons = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right", Qt.MouseButton.MiddleButton: "middle"}
     modifiers = (
@@ -143,6 +145,7 @@ def _show_practice_windows() -> int:
     other.setGeometry(20, 20, 280, 34)
     widgets = {"patch": patch, "button": button, "pad": pad, "line": line, "text": text, "rows": rows, "other": other}
     windows = {"a": first, "b": second}
+    extras: dict[str, QWidget] = {}  # windows that belong to window A: "dialog", "tool", "menu"
     for name, widget in widgets.items():
         widget.setObjectName(name)
     first.resize(640, 440)
@@ -168,15 +171,26 @@ def _show_practice_windows() -> int:
                 "shown": window.windowHandle().isExposed(), "active": window.isActiveWindow(),
                 "minimized": window.isMinimized(), "maximized": window.isMaximized(),
             }
+        shown = {}
+        for name, window in extras.items():
+            inner = window.geometry()
+            shown[name] = {"id": int(window.winId()), "rect": [inner.x(), inner.y(), inner.width(), inner.height()]}
         return {
-            "pid": os.getpid(), "windows": described, "geometry": geometry,
+            "pid": os.getpid(), "windows": described, "geometry": geometry, "extras": shown,
             "focus": focus.objectName() if focus is not None else "",
             "clicks": clicks[0], "mouse": pad.mouse, "wheel": pad.wheel, "keys": pad.keys,
             "line": line.text(), "text": text.toPlainText(), "other": other.text(),
             "scroll": [rows.horizontalScrollBar().value(), rows.verticalScrollBar().value()],
         }
 
+    def close_extras() -> None:
+        for window in extras.values():
+            window.close()
+            window.deleteLater()
+        extras.clear()
+
     def reset() -> None:
+        close_extras()
         for field in (line, text, other):
             field.clear()
         clicks[0] = 0
@@ -190,6 +204,32 @@ def _show_practice_windows() -> int:
             reset()
         elif do == "copy":
             QApplication.clipboard().setText(command["text"])
+        elif do == "copy_secret":  # the way KeePassXC copies a password on Linux (src/gui/Clipboard.cpp)
+            secret = QMimeData()
+            secret.setText(command["text"])
+            secret.setData("x-kde-passwordManagerHint", QByteArray(b"secret"))
+            QApplication.clipboard().setMimeData(secret)
+        elif do == "dialog":  # a dialog of window A that keeps A from being used while it is open
+            dialog = QDialog(first)
+            dialog.setWindowTitle(TITLE_A + " の確認")
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            dialog.resize(260, 120)
+            dialog.show()
+            extras["dialog"] = dialog
+        elif do == "tool":  # a tool window of window A
+            tool = QWidget(first, Qt.WindowType.Tool)
+            tool.setWindowTitle(TITLE_A + " の道具")
+            tool.setGeometry(*command["rect"])
+            tool.show()
+            extras["tool"] = tool
+        elif do == "popup":  # a menu of window A, open at a point of the screen
+            menu = QMenu(first)
+            for name in ("切り取り", "コピー", "貼り付け", "すべて選択"):
+                menu.addAction(name)
+            menu.popup(QPoint(*command["at"]))
+            extras["menu"] = menu
+        elif do == "close_extras":
+            close_extras()
         elif do == "clear_clipboard":
             QApplication.clipboard().clear()
         elif do == "clipboard":
@@ -237,7 +277,7 @@ pytest.importorskip("Xlib", reason="the X11 backend needs python-xlib")
 if not os.environ.get("DISPLAY"):
     pytest.skip("needs an X display (DISPLAY is not set)", allow_module_level=True)
 
-from Xlib import XK, X, Xatom  # noqa: E402
+from Xlib import XK, X, Xatom, Xutil  # noqa: E402
 from Xlib import display as xdisplay  # noqa: E402
 from Xlib import error as xerror  # noqa: E402
 from Xlib.ext import xinput  # noqa: E402
@@ -437,6 +477,11 @@ def focus(backend: X11Backend, bench: Bench, name: str) -> None:
 def find_window(backend: X11Backend, handle: int):
     """The window as ``list_windows`` reports it, or None."""
     return next((window for window in backend.list_windows() if window.handle == handle), None)
+
+
+def find_all(backend: X11Backend, handle: int):
+    """The window as ``all_windows`` reports it, or None."""
+    return next((window for window in backend.all_windows() if window.handle == handle), None)
 
 
 def press(backend: X11Backend, *keys: str) -> None:
@@ -736,26 +781,65 @@ def test_typing_into_a_busy_application(backend, bench):
     bench.expect("line", IROHA)
 
 
-def test_typing_into_an_application_that_does_not_answer_pings(backend, bench, server, monkeypatch):
-    """A client that never answers gets its text all the same, and is trusted again once it answers."""
+def test_an_application_that_never_answers_pings_gets_its_text_all_the_same(backend, bench, server, monkeypatch):
+    """A client that takes _NET_WM_PING but never answers is deaf, not hung: rests stand in for its answers."""
     focus(backend, bench, "line")
     window = bench.window("a")["id"]
-    backend.type_text(IROHA)  # every borrowed key code holds a character now
-    bench.expect("line", IROHA)
+    keyboard = backend._keyboard
+    keyboard._answered.pop(window, None)  # as if the backend met the window for the first time
+    keyboard._deaf.discard(window)
+    monkeypatch.setattr(x11, "_PING_TIMEOUT", 0.5)  # how long the first ping waits for an answer
     bench.ask("deaf", ping=server.d.get_atom("_NET_WM_PING"))
     try:
-        with monkeypatch.context() as patch:
-            patch.setattr(x11, "_PING_TIMEOUT", 0.5)  # how long the first unanswered ping holds typing up
-            backend.type_text(IROHA[:8])  # one batch, on key codes whose last keys were read long ago
-        bench.expect("line", IROHA + IROHA[:8])
-        assert window in backend._keyboard._deaf
+        backend.type_text(IROHA)  # more different characters than borrowed key codes: they are rebound
+        bench.expect("line", IROHA)
+        assert window in keyboard._deaf
     finally:
         bench.ask("hear")
-    # A client that did not answer is asked again for as long as the rest lasts: plenty, also on a loaded machine.
-    monkeypatch.setattr(x11, "_SETTLE", 1.0)
-    backend.type_text(IROHA[8:] + IROHA[::-1])
-    bench.expect("line", IROHA * 2 + IROHA[::-1])
-    assert window not in backend._keyboard._deaf
+    # It is asked again while a rest lasts anyway, and trusted once it answers.
+    backend.type_text(IROHA[::-1])
+    bench.expect("line", IROHA + IROHA[::-1])
+    assert window not in keyboard._deaf and window in keyboard._answered
+
+
+def test_typing_stops_when_the_application_stops_answering(backend, bench, server, monkeypatch):
+    """Rebinding the key codes whose keys a hung application has not read yet would change what they type."""
+    focus(backend, bench, "line")
+    window = bench.window("a")["id"]
+    backend.type_text(IROHA)  # every borrowed key code holds a character typed into this window
+    bench.expect("line", IROHA)
+    assert window in backend._keyboard._answered
+    monkeypatch.setattr(x11, "_PING_TIMEOUT", 0.5)
+    bench.ask("deaf", ping=server.d.get_atom("_NET_WM_PING"))
+    try:
+        started = time.monotonic()
+        with pytest.raises(BackendError, match="not responding"):
+            backend.type_text("アイウエオカキクケコサシスセソタチツテト")  # needs every borrowed key code anew
+        assert time.monotonic() - started < 2.0
+        assert bench.state()["line"] == IROHA  # stopped before the first key
+        # Another window is not held up by it: the keys still waiting there get a rest instead.
+        focus(backend, bench, "other")
+        backend.type_text("ナニヌネノ")
+        bench.expect("other", "ナニヌネノ")
+    finally:
+        bench.ask("hear")
+    focus(backend, bench, "line")
+    backend.type_text("アイウ")  # answering again, it gets its keys again
+    bench.expect("line", IROHA + "アイウ")
+
+
+def test_keys_are_not_held_up_by_an_application_that_has_read_the_earlier_ones(backend, bench):
+    """No ping, and so no wait for a busy application, when it confirmed reading a key code's last keys before."""
+    focus(backend, bench, "pad")
+    backend.type_text(IROHA)  # the window confirms in between that it has read the batches before
+    bench.wait(lambda s: len(s["keys"]) == 2 * len(IROHA), "the typed keys")
+    bench.ask("sleep", seconds=1.0)  # busy from now on
+    started = time.monotonic()
+    press(backend, "鍵")  # rebinds the key code used longest ago
+    took = time.monotonic() - started
+    state = bench.wait(lambda s: len(s["keys"]) == 2 * len(IROHA) + 2, "the key", timeout=5)
+    assert [k["type"] for k in state["keys"][-2:]] == ["press", "release"] and state["keys"][-2]["text"] == "鍵"
+    assert took < 0.5
 
 
 def test_repeated_characters_are_separate_key_presses(backend, bench):
@@ -886,6 +970,130 @@ def test_a_key_pressed_twice_goes_down_once(backend, bench):
     assert [(k["type"], k["key"], k["repeat"]) for k in state["keys"]] == [("press", "Key_X", False), ("release", "Key_X", False)]
 
 
+# ------------------------------------------------------------------------ input methods
+# Stand-ins for the input methods' command-line tools: they log their arguments and keep their state in a file.
+FCITX5_REMOTE = """#!{python}
+import sys
+from pathlib import Path
+state = Path({state!r})
+with open({log!r}, "a") as out:
+    out.write(" ".join(sys.argv[1:]) + "\\n")
+if not sys.argv[1:]:
+    print(state.read_text())  # 0: closed, 1: inactive, 2: active
+elif sys.argv[1:] in (["-c"], ["-o"]):
+    state.write_text("1" if sys.argv[1] == "-c" else "2")
+else:
+    sys.exit(1)
+"""
+
+IBUS = """#!{python}
+import sys
+from pathlib import Path
+engine, arguments = Path({state!r}), sys.argv[1:]
+with open({log!r}, "a") as out:
+    out.write(" ".join(arguments) + "\\n")
+if arguments == ["engine"]:
+    print(engine.read_text())
+elif arguments[:1] == ["engine"] and len(arguments) == 2:
+    engine.write_text(arguments[1])
+elif arguments == ["read-config"]:  # the layout of ibus 1.5's output
+    print("SCHEMA: org.freedesktop.ibus.general")
+    print("  embed-preedit-text: true")
+    print("  preload-engines: ['mozc-jp', 'xkb:jp::jpn']")
+    print("SCHEMA: org.freedesktop.ibus.general.hotkey")
+    print("  triggers: ['<Control>space']")
+else:
+    sys.exit(1)
+"""
+
+HANGS = """#!{python}
+import sys, time
+with open({log!r}, "a") as out:
+    out.write(" ".join(sys.argv[1:]) + "\\n")
+time.sleep(30)
+"""
+
+
+def fake_tool(folder: Path, name: str, program: str, state: str = "") -> tuple[Path, Path]:
+    """Install a stand-in tool; returns the files of its log and its state."""
+    log, kept = folder / f"{name}.log", folder / f"{name}.state"
+    kept.write_text(state)
+    script = folder / name
+    script.write_text(program.format(python=sys.executable, log=str(log), state=str(kept)))
+    script.chmod(0o755)
+    return log, kept
+
+
+def calls(log: Path) -> list[str]:
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_without_an_input_method_preparing_the_input_does_nothing(backend, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))  # neither fcitx5-remote nor ibus
+    started = time.monotonic()
+    for _ in range(3):
+        backend.prepare_input()
+    backend.restore_input()
+    assert time.monotonic() - started < 0.5
+
+
+def test_fcitx_is_switched_off_for_the_keys_and_on_again(server, tmp_path, monkeypatch):
+    log, state = fake_tool(tmp_path, "fcitx5-remote", FCITX5_REMOTE, state="2")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    desktop = X11Backend()
+    try:
+        desktop.prepare_input()
+        desktop.prepare_input()  # before the next keys: already off
+        assert state.read_text() == "1"
+        desktop.restore_input()
+        assert state.read_text() == "2" and calls(log) == ["", "-c", "", "-o"]
+        log.unlink()
+        state.write_text("1")  # switched off by the user: stays off
+        desktop.prepare_input()
+        desktop.restore_input()
+        assert state.read_text() == "1" and calls(log) == [""]
+        state.write_text("2")
+        desktop.prepare_input()
+        assert state.read_text() == "1"
+    finally:
+        desktop.close()
+    assert state.read_text() == "2"  # close() switches it back on
+
+
+def test_ibus_is_switched_to_a_keyboard_layout_engine_and_back(server, tmp_path, monkeypatch):
+    log, engine = fake_tool(tmp_path, "ibus", IBUS, state="mozc-jp")
+    monkeypatch.setenv("PATH", str(tmp_path))  # no fcitx5-remote: IBus is the input method
+    methods = x11._InputMethods(server.name)
+    methods.switch_off()
+    assert engine.read_text() == "xkb:jp::jpn"  # the layout engine the user set up next to Mozc
+    methods.switch_off()  # already a layout engine; the one to restore stays Mozc
+    methods.restore()
+    assert engine.read_text() == "mozc-jp"
+    methods.restore()  # nothing left to restore
+    assert calls(log) == ["engine", "read-config", "engine xkb:jp::jpn", "engine", "engine mozc-jp"]
+    engine.write_text("xkb:us::eng")  # an engine that leaves keys alone is left alone
+    log.unlink()
+    methods.switch_off()
+    methods.restore()
+    assert engine.read_text() == "xkb:us::eng" and calls(log) == ["engine"]
+
+
+def test_an_input_method_tool_that_hangs_is_given_up_on(server, tmp_path, monkeypatch):
+    hung, _ = fake_tool(tmp_path, "fcitx5-remote", HANGS)
+    _, engine = fake_tool(tmp_path, "ibus", IBUS, state="mozc-jp")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    methods = x11._InputMethods(server.name)
+    started = time.monotonic()
+    methods.switch_off()
+    assert time.monotonic() - started < x11._IME_TIMEOUT + 1.5
+    assert engine.read_text() == "xkb:jp::jpn"  # the next input method is still looked at
+    methods.restore()
+    methods.switch_off()
+    methods.restore()
+    assert engine.read_text() == "mozc-jp"
+    assert calls(hung) == [""]  # started once: a tool that hung is not asked again
+
+
 # ---------------------------------------------------------------------------- clipboard
 def test_clipboard_text_comes_back(backend):
     for text in ("plain", "日本語のテキスト ✓ 🎉\n二行目\tタブ", ""):
@@ -919,6 +1127,32 @@ def test_a_clipboard_without_text_reads_as_none(backend, bench):
     bench.ask("copy", text="something")
     bench.ask("clear_clipboard")
     assert backend.get_clipboard_text() is None
+
+
+def test_a_secret_or_text_from_a_protected_application_on_the_clipboard_is_private(backend, bench):
+    pid = bench.state()["pid"]
+    bench.ask("copy_secret", text="hunter2 の合言葉")  # marked the way KeePassXC marks a password
+    assert backend.clipboard_is_private() is True
+    assert backend.clipboard_is_private(lambda window: False) is True
+    bench.ask("copy", text="ふつうのテキスト")
+    assert backend.clipboard_is_private() is False
+    seen: list = []
+    assert backend.clipboard_is_private(lambda window: seen.append(window) or False) is False
+    owner = seen[0]  # Qt's invisible clipboard window, which X-Resource ties to its process
+    assert (owner.pid, owner.app) == (pid, os.path.basename(os.path.realpath(sys.executable)))
+    assert {window.title for window in seen} >= {TITLE_A, TITLE_B}  # and the windows of that process
+    assert backend.clipboard_is_private(lambda window: window.title == TITLE_A) is True
+    backend.set_clipboard_text("Hayate が置いたテキスト")
+    assert backend.clipboard_is_private(lambda window: True) is False  # never our own text
+    bench.ask("copy", text="消すテキスト")
+    bench.ask("clear_clipboard")
+    assert backend.clipboard_is_private(lambda window: True) is False  # nothing is on the clipboard
+    bench.ask("copy", text="忙しいアプリのテキスト")
+    bench.ask("sleep", seconds=1.0)  # an owner that does not answer cannot show that its text is no secret
+    started = time.monotonic()
+    assert backend.clipboard_is_private() is True
+    assert time.monotonic() - started < 1.5
+    bench.state()  # awake again
 
 
 def test_long_clipboard_text_is_transferred_in_pieces(backend, bench):
@@ -984,7 +1218,7 @@ def test_windows_are_listed_with_what_they_are(backend, bench, server, managed):
         assert not window.minimized and not window.maximized
 
 
-def test_windows_without_ewmh_names_are_listed_but_docks_and_desktops_are_not(backend, server, managed):
+def test_windows_without_ewmh_names_are_listed_but_docks_and_desktops_are_not(backend, server, managed, monkeypatch):
     """Panels and desktop backgrounds are no place to work; clients older than EWMH still get named."""
     d = server.d
 
@@ -1007,8 +1241,14 @@ def test_windows_without_ewmh_names_are_listed_but_docks_and_desktops_are_not(ba
         )
         listed = {window.handle: window for window in backend.list_windows()}
         assert dock.id not in listed and background.id not in listed
+        assert {dock.id, background.id, old.id} <= {window.handle for window in backend.all_windows()}
         described = listed[old.id]
-        assert (described.title, described.app, described.pid, described.class_name) == ("Old-style café", "old-app", 0, "old-app\0OldApp")
+        # Without _NET_WM_PID the process comes from X-Resource: here the one that made the window, this one.
+        me = os.path.basename(os.readlink("/proc/self/exe"))
+        assert (described.title, described.app, described.pid, described.class_name) == ("Old-style café", me, os.getpid(), "old-app\0OldApp")
+        monkeypatch.setattr(backend._display, "has_extension", lambda name: name != "X-Resource")
+        described = find_window(backend, old.id)
+        assert (described.app, described.pid) == ("old-app", 0)  # named after its class then
     finally:
         for window in (dock, background, old):
             window.destroy()
@@ -1071,6 +1311,76 @@ def test_a_maximized_window_is_reported_as_such(backend, bench, server, managed)
 
 def test_focus_window_reports_a_window_that_does_not_exist(backend):
     assert backend.focus_window(0x7FFFFFF) is False
+
+
+def foreground_handle(backend: X11Backend) -> int:
+    window = backend.foreground_window()
+    return window.handle if window is not None else 0
+
+
+def test_dialogs_tool_windows_and_menus_are_on_the_screen_but_not_in_the_window_list(backend, bench, managed):
+    """``list_windows`` holds what a taskbar shows; ``all_windows`` also what belongs to those windows."""
+    a, b = bench.window("a")["id"], bench.window("b")["id"]
+    assert backend.focus_window(a) is True
+    dialog = bench.ask("dialog")["extras"]["dialog"]["id"]  # modal: window A takes no input while it is open
+    wait_until(lambda: foreground_handle(backend) == dialog, what="the dialog to take the keyboard")
+    assert [window.handle for window in backend.list_windows() if window.foreground] == [a]
+    assert backend.focus_window(a) is True  # as far in front as it gets: its dialog keeps the keyboard
+    assert foreground_handle(backend) == dialog
+    frame = Rect(*bench.window("a")["frame"])
+    tool = bench.ask("tool", rect=[frame.right + 20, frame.top + 280, 160, 80])["extras"]["tool"]["id"]
+    menu = bench.ask("popup", at=[frame.right + 20, frame.top + 400])["extras"]["menu"]["id"]
+
+    def everything() -> list[int] | None:
+        handles = [window.handle for window in backend.all_windows()]
+        return handles if {a, b, dialog, tool, menu} <= set(handles) else None
+
+    handles = wait_until(everything, what="the tool window and the menu")
+    listed = [window.handle for window in backend.list_windows()]
+    assert {a, b} <= set(listed) and not {dialog, tool, menu} & set(listed)
+    # The menu bypasses the window manager and is put in front; owned windows are stacked above their owner.
+    assert handles.index(menu) < min(handles.index(handle) for handle in (a, b, dialog, tool))
+    assert handles.index(dialog) < handles.index(a) and handles.index(tool) < handles.index(a)
+    pid = bench.state()["pid"]
+    assert {window.pid for window in backend.all_windows() if window.handle in (dialog, tool, menu)} == {pid}
+
+
+def test_a_protected_application_is_blanked_out_in_its_menus_and_under_tool_windows(backend, bench, server, managed):
+    from hayate.agent.observe import ScreenObserver
+    from hayate.safety.policy import Policy
+
+    state = bench.state()
+
+    class ByProcess(Policy):
+        """Protects every window of the practice windows' process."""
+
+        def is_blocked_window(self, window) -> bool:
+            return window is not None and window.pid == state["pid"]
+
+    observer = ScreenObserver(backend, ByProcess(), own_pid=-1)  # -1: no window is Hayate's own
+    a = find_window(backend, state["windows"]["a"]["id"]).rect
+    # A tool window of another application across the edge of window A, like an on-screen marker: it may be
+    # transparent, so it covers nothing of window A in the screenshot.
+    d = server.d
+    overlay = server.root.create_window(a.right - 100, a.top + 300, 200, 60, 0, X.CopyFromParent)
+    overlay.change_property(d.get_atom("_NET_WM_WINDOW_TYPE"), Xatom.ATOM, 32, [d.get_atom("_NET_WM_WINDOW_TYPE_UTILITY")])
+    overlay.set_wm_normal_hints(flags=Xutil.USPosition)
+    overlay.set_wm_hints(flags=Xutil.InputHint, input=0)  # leaves the keyboard where it is
+    overlay.map()
+    d.sync()
+    try:
+        shown = wait_until(lambda: find_all(backend, overlay.id), what="the overlay").rect
+        menu = bench.ask("popup", at=[a.right + 20, a.top + 400])["extras"]["menu"]["id"]
+        popup = wait_until(lambda: find_all(backend, menu), what="the menu").rect
+        assert all(window.handle != overlay.id for window in backend.list_windows())
+        inside, beside = a.intersection(shown), Rect(a.right, shown.top, shown.right - a.right, shown.height)
+        assert inside is not None and beside.width > 0
+        assert observer.protected_at(*inside.center)
+        assert not observer.protected_at(*beside.center)
+        assert popup.left >= a.right and observer.protected_at(*popup.center)
+    finally:
+        overlay.destroy()
+        d.sync()
 
 
 # ------------------------------------------------------------------- the takeover watch
@@ -1256,6 +1566,35 @@ def test_close_gives_the_keyboard_back(server, backend, bench):
     bench.expect("line", "かきくけこ")
 
 
+def test_close_waits_until_the_application_has_read_the_last_keys(server, backend, bench):
+    """Emptying a borrowed key code before the application has read its keys would lose what they type."""
+    focus(backend, bench, "line")
+    desktop = X11Backend()
+    try:
+        desktop.type_text("α")  # the window answers the backend's first ping
+        bench.expect("line", "α")
+        bench.ask("sleep", seconds=0.6)  # behind, as an application on a loaded machine can be
+        desktop.type_text("Σ")
+    finally:
+        started = time.monotonic()
+        desktop.close()
+        took = time.monotonic() - started
+    bench.expect("line", "αΣ")
+    assert took < 2.0  # the application gives close() 3 s in all
+
+
+def test_close_rests_for_an_application_that_cannot_confirm(server, backend, bench, monkeypatch):
+    focus(backend, bench, "line")
+    desktop = X11Backend()
+    monkeypatch.setattr(desktop._keyboard, "_reader", lambda: 0)  # as if the window took no pings
+    try:
+        bench.ask("sleep", seconds=0.6)
+        desktop.type_text("β")
+    finally:
+        desktop.close()
+    bench.expect("line", "β")
+
+
 def test_close_works_after_an_interrupted_call(server, backend, bench):
     focus(backend, bench, "line")
     keymap, journal = server.keymap(), server.journal()
@@ -1422,6 +1761,34 @@ def bare_focus(bare, name: str = "line"):
     click(backend, bench.center(name))
     bench.wait(lambda s: s["focus"] == name, "the field to take the focus")
     return server, bench, backend
+
+
+def test_without_a_window_manager_menus_and_panels_are_on_the_screen_but_not_listed(bare):
+    server, bench, backend = bare_focus(bare)
+    d, state = server.d, bench.state()
+    a, b = state["windows"]["a"], state["windows"]["b"]
+    panel = server.root.create_window(0, 770, 1280, 30, 0, X.CopyFromParent)
+    panel.change_property(d.get_atom("_NET_WM_WINDOW_TYPE"), Xatom.ATOM, 32, [d.get_atom("_NET_WM_WINDOW_TYPE_DOCK")])
+    panel.map()
+    d.sync()
+    try:
+        wait_until(lambda: panel.get_attributes().map_state == X.IsViewable, what="the panel")
+        panel.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+        d.sync()
+        assert backend.foreground_window() is None  # a panel has the keyboard, no application
+        menu = bench.ask("popup", at=[a["inner"][0] + 700, a["inner"][1] + 300])["extras"]["menu"]["id"]
+
+        def everything() -> list[int] | None:
+            handles = [window.handle for window in backend.all_windows()]
+            return handles if {menu, panel.id, a["id"], b["id"]} <= set(handles) else None
+
+        handles = wait_until(everything, what="the menu")
+        assert handles.index(menu) < handles.index(panel.id) < handles.index(a["id"])  # the stacking order, top first
+        assert {window.handle for window in backend.list_windows()} == {a["id"], b["id"]}
+    finally:
+        bench.ask("close_extras")
+        panel.destroy()
+        d.sync()
 
 
 def test_every_named_key_can_be_pressed(bare):

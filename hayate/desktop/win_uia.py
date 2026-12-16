@@ -2,7 +2,8 @@
 
 Windows only and best effort. ``create_client`` returns None when comtypes or UI Automation
 cannot be used, and a look-up never raises: callers treat "no answer" as normal. The pure
-parts (role names, when to report a control's parent) import on any OS for the unit tests.
+parts (role names, when to report a control's parent, what Chromium answers before its
+accessibility tree exists) import on any OS for the unit tests.
 """
 
 from __future__ import annotations
@@ -74,11 +75,15 @@ ACTIONABLE_ROLES = frozenset(
     }
 )  # fmt: skip
 
-#: What a Chromium window answers with before its accessibility tree exists: a container
-#: without children, or a pane with one of these names, children or not. Chrome and Edge both
-#: answered with an unnamed pane on the test machines.
-CONTAINER_ROLES = frozenset({"", "Pane", "Document", "Window", "Group", "Custom"})
+#: What a Chromium window answers with before its accessibility tree exists: no element, or an
+#: element that fills the window under the point, either a pane with one of these names
+#: (children or not) or a pane or document without children. Chrome and Edge both answered
+#: with an unnamed pane on the test machines. Anything smaller is page content, also when it
+#: is an empty container: Chromium exposes every generic <div> as a group, an icon made of
+#: one for instance.
 PLACEHOLDER_PANE_NAMES = frozenset({"", "Chrome Legacy Window"})
+PLACEHOLDER_ROLES = frozenset({"Pane", "Document"})
+PLACEHOLDER_SHARE = 0.5  # of the window under the point that a placeholder covers at least
 
 #: List entries, and the roles of what they are made of in Explorer: the icon and the text of
 #: each column ("Edit" elements named after the column in the details view). A point on such a
@@ -86,10 +91,11 @@ PLACEHOLDER_PANE_NAMES = frozenset({"", "Chrome Legacy Window"})
 ITEM_ROLES = frozenset({"ListItem", "DataItem"})
 ITEM_PART_ROLES = frozenset({"", "Text", "Image", "Edit"})
 
-#: Explorer does not name the type of its entries itself (ItemType stayed empty on the test
-#: machines), but its details view shows the type column of each entry as a child of it, with
-#: the text ("Windows バッチ ファイル") as its value. The column is recognised by the property it
-#: shows or, failing that, by its name.
+#: Explorer does not name the type of its entries itself (ItemType stayed empty on Windows
+#: Server 2022), but its details view makes each column of an entry a child named after the
+#: column ("Name", "Date modified" were seen there), with the text as its value: the type
+#: column says "Windows バッチ ファイル". It is recognised by the property it shows or, failing
+#: that, by its name.
 TYPE_COLUMN_IDS = frozenset({"System.ItemTypeText"})
 TYPE_COLUMN_NAMES = frozenset({"type", "種類"})
 _COLUMN_LIMIT = 16  # children of an entry looked at for its type column
@@ -105,8 +111,9 @@ SLOW_QUERY_S = 0.8
 SKIP_SLOW_PROCESS_S = 60.0
 #: How long to keep asking a Chromium window that has no accessibility tree yet, and how often.
 #: On the test machines the button of a page that had just opened was there after 0.3 s in
-#: Chrome and after 1.8 s in Edge, whose look-ups ran into the timeout meanwhile.
-TREE_WAIT_S = 2.0
+#: Chrome and after 0.3 s or 1.8 s in Edge, whose look-ups once ran into the timeout meanwhile.
+#: The wait ends when the tree is there; a fruitless one costs this much, once a minute at most.
+TREE_WAIT_S = 3.0
 TREE_POLL_S = 0.05
 
 
@@ -129,6 +136,32 @@ def is_chromium_window(class_name: str) -> bool:
     return class_name == "Chrome_RenderWidgetHostHWND" or class_name.startswith("Chrome_WidgetWin_")
 
 
+def fills_window(rect: Rect | None, window: Rect) -> bool:
+    """Whether an element covers at least half of ``window``, as Chromium's placeholder does.
+
+    An element without a size counts too: it cannot be the control the user sees there.
+    """
+    if rect is None:
+        return True
+    overlap = rect.intersection(window)
+    return overlap is not None and overlap.area >= window.area * PLACEHOLDER_SHARE
+
+
+def is_placeholder(info: ElementInfo | None, window: Rect, has_children: Callable[[], bool]) -> bool:
+    """Whether the answer of a Chromium window is what it gives before its accessibility tree exists.
+
+    ``window`` is where the window under the point (or in front) is; ``has_children`` is only
+    asked when it decides, since it costs another round trip to the browser.
+    """
+    if info is None:
+        return True
+    if not fills_window(info.rect, window):
+        return False
+    if info.role == "Pane" and info.name in PLACEHOLDER_PANE_NAMES:
+        return True
+    return info.role in PLACEHOLDER_ROLES and not has_children()
+
+
 class UiaClient:
     """IUIAutomation for the thread that created it, with a time budget per process.
 
@@ -139,11 +172,12 @@ class UiaClient:
     machines.
 
     Chromium builds its accessibility tree only once a client asks for it, and the tree
-    arrives a moment later; until then a look-up finds a placeholder (an unnamed pane, the
-    "Chrome Legacy Window" pane, an empty document) instead of the button under the pointer.
-    For a Chromium window the client therefore asks again for a little while when the answer
-    looks like one, also when a look-up runs into the timeout meanwhile. A window that never
-    builds a tree is not waited for again for a minute.
+    arrives a moment later; until then a look-up finds a placeholder that fills the window
+    (an unnamed pane, the "Chrome Legacy Window" pane, an empty document) instead of the
+    button under the pointer (``is_placeholder``). For a Chromium window the client therefore
+    asks again for a little while when the answer looks like one, also when a look-up runs
+    into the timeout meanwhile. A window that never builds a tree is not waited for again for
+    a minute.
     """
 
     def __init__(self, automation: Any, point_type: Any) -> None:
@@ -154,31 +188,34 @@ class UiaClient:
         self._skip_until: dict[int, float] = {}
         self._no_wait_until: dict[int, float] = {}  # Chromium processes that built no tree when asked
 
-    def element_at(self, x: int, y: int, pid: int, chromium: bool = False) -> ElementInfo | None:
+    def element_at(self, x: int, y: int, pid: int, chromium_window: Rect | None = None) -> ElementInfo | None:
         """Control at a screen point; ``pid`` owns the window there (for the time budget).
 
-        ``chromium``: that window belongs to a Chromium-based program (``is_chromium_window``).
+        ``chromium_window``: where that window is, if it belongs to a Chromium-based program
+        (``is_chromium_window``); such a window may answer with a placeholder at first.
         """
         point = self._point_type(x, y)
-        return self._query(pid, lambda: self._automation.ElementFromPoint(point), chromium, at_point=True)
+        return self._query(pid, lambda: self._automation.ElementFromPoint(point), chromium_window, at_point=True)
 
-    def focused_element(self, pid: int, chromium: bool = False) -> ElementInfo | None:
-        """Control with the keyboard focus; ``pid`` owns the foreground window."""
-        return self._query(pid, lambda: self._automation.GetFocusedElement(), chromium, at_point=False)
+    def focused_element(self, pid: int, chromium_window: Rect | None = None) -> ElementInfo | None:
+        """Control with the keyboard focus; ``pid`` owns the foreground window, and ``chromium_window``
+        is where that one is if it belongs to a Chromium-based program."""
+        return self._query(pid, lambda: self._automation.GetFocusedElement(), chromium_window, at_point=False)
 
     def close(self) -> None:
         """Let go of the COM objects. COM itself stays initialised: the thread may still use it."""
         self._automation = self._walker = None
 
-    def _query(self, pid: int, find: Callable[[], Any], chromium: bool, at_point: bool) -> ElementInfo | None:
+    def _query(self, pid: int, find: Callable[[], Any], chromium_window: Rect | None, at_point: bool) -> ElementInfo | None:
         if self._automation is None or self._skip_until.get(pid, 0.0) > time.monotonic():
             return None
-        wait = chromium and self._no_wait_until.get(pid, 0.0) <= time.monotonic()
-        info, placeholder, elapsed = self._look_up(find, wait, at_point)
+        if self._no_wait_until.get(pid, 0.0) > time.monotonic():
+            chromium_window = None  # it built no tree when asked a moment ago: take what it answers
+        info, placeholder, elapsed = self._look_up(find, chromium_window, at_point)
         # A slow first answer is normal while Chromium sets up its accessibility; a slow failure
         # is a program that does not answer, and asking it again would only add to the delay.
         if placeholder and (info is not None or elapsed <= SLOW_QUERY_S):
-            info, elapsed = self._wait_for_tree(pid, lambda: self._look_up(find, True, at_point), info)
+            info, elapsed = self._wait_for_tree(pid, lambda: self._look_up(find, chromium_window, at_point), info)
         if elapsed <= SLOW_QUERY_S:
             self._slow.discard(pid)
         elif pid in self._slow:  # slow twice in a row, and again whenever it is still slow afterwards
@@ -188,20 +225,20 @@ class UiaClient:
             self._slow.add(pid)
         return info
 
-    def _look_up(self, find: Callable[[], Any], chromium: bool, at_point: bool) -> tuple[ElementInfo | None, bool, float]:
+    def _look_up(
+        self, find: Callable[[], Any], chromium_window: Rect | None, at_point: bool
+    ) -> tuple[ElementInfo | None, bool, float]:
         """One look-up: the answer, whether it looks like Chromium's placeholder, and its duration."""
         started = time.monotonic()
         try:
             element = find()
             info = self._describe(element, at_point) if element else None
-            placeholder = chromium and (
-                info is None
-                or (info.role == "Pane" and info.name in PLACEHOLDER_PANE_NAMES)
-                or (info.role in CONTAINER_ROLES and not self._walker.GetFirstChildElement(element))
+            placeholder = chromium_window is not None and is_placeholder(
+                info, chromium_window, lambda: bool(self._walker.GetFirstChildElement(element))
             )
         except Exception:  # COM errors, timeouts, elements that vanished: all mean "no answer"
             log.debug("UI Automation look-up failed", exc_info=True)
-            info, placeholder = None, chromium
+            info, placeholder = None, chromium_window is not None
         return info, placeholder, time.monotonic() - started
 
     def _wait_for_tree(

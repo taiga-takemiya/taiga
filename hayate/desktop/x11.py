@@ -45,15 +45,23 @@ try:
     from Xlib import XK, X, Xatom
     from Xlib import display as xdisplay
     from Xlib import error as xerror
+    from Xlib.ext import res as xres
     from Xlib.protocol import event as xevent
-except ImportError as exc:  # declared for Linux only; say so instead of a bare import failure
+    from Xlib.protocol import request as xrequest
+except ImportError as exc:  # say what is missing instead of failing with a bare import error
     raise BackendError("The X11 backend needs the python-xlib package, which is not installed.") from exc
 
 log = logging.getLogger(__name__)
 
 _SPARE_LIMIT = 16  # key codes borrowed at most
-_SETTLE = 0.25  # s a borrowed key code rests before it is rebound, when the client cannot confirm
-_PING_TIMEOUT = 5.0  # s the focused client gets to confirm that it has caught up; GNOME calls it frozen after as long
+# A borrowed key code rests this long after its last key before it is rebound, when the application
+# cannot confirm that it has read the key; it must outlast the application falling behind (an
+# xterm stopped for 1 s got wrong characters after 0.25 s).
+_SETTLE = 1.0
+_PING_TIMEOUT = 2.0  # s an application gets to confirm that it has read the keys; under load the slowest answer took 0.46 s
+_RESTORE_TIMEOUT = 1.0  # s close() waits for the last keys to be read; the application gives it 3 s in all
+_NOT_RESPONDING = "The application is not responding, so typing was stopped."
+_IME_TIMEOUT = 0.5  # s an input method's command-line tool gets to answer
 _FOCUS_TIMEOUT = 0.5  # s a window manager gets to activate a window
 _REGRAB_TIMEOUT = 3.0  # s a window manager gets at most to take in keyboard map changes
 _CLICK_TIMEOUT = 0.3  # s a window manager gets to pass a click on to the application
@@ -87,6 +95,18 @@ _KEYSYMS: dict[str, int] = {
 }
 
 _TEXT_KEYS: dict[str, int] = {"\n": XK.XK_Return, "\r": XK.XK_Return, "\t": XK.XK_Tab}
+
+# The standard _NET_WM_WINDOW_TYPE values. A window lists several, the preferred first, and
+# counts as the first standard one (Qt puts a KDE type before it for frameless windows).
+_WINDOW_TYPES = tuple(f"_NET_WM_WINDOW_TYPE_{kind}" for kind in (
+    "DESKTOP", "DOCK", "TOOLBAR", "MENU", "UTILITY", "SPLASH", "DIALOG",
+    "DROPDOWN_MENU", "POPUP_MENU", "TOOLTIP", "NOTIFICATION", "COMBO", "DND", "NORMAL",
+))
+_APP_WINDOW_TYPES = ("_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_WINDOW_TYPE_DIALOG")
+_SHELL_WINDOW_TYPES = ("_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_WINDOW_TYPE_DESKTOP")
+# The clipboard target KeePassXC and other password managers add to a secret, with the value
+# "secret", so that clipboard managers do not record it (KDE's convention).
+_SECRET_HINT = "x-kde-passwordManagerHint"
 
 
 def _char_keysym(char: str) -> int:
@@ -197,6 +217,7 @@ class _Spare:
     keycode: int
     keysym: int = 0  # 0 while unbound
     last_used: float = 0.0  # time.monotonic() of the last key event sent with this binding
+    reader: int = 0  # the window those keys went to, if it answers _NET_WM_PING; else 0
     pinned: bool = False  # held down by key_down, so it must keep its symbol
 
 
@@ -213,7 +234,7 @@ class _Keyboard:
     Keys the layout can produce are pressed as they are; everything else borrows a key code.
     Applications translate key codes with their own copy of the keyboard map, which they
     re-read when they get round to the change notice. A borrowed code is therefore only given
-    a new symbol once the focused application has read the keys sent with the old one;
+    a new symbol once the application that got the keys sent with the old one has read them;
     rebinding earlier would change what those keys mean.
     """
 
@@ -236,8 +257,12 @@ class _Keyboard:
         self._changes = 0  # keyboard map changes the window manager may still be working on
         self._held: dict[str, _HeldKey] = {}
         self._released_last = 0  # key code of the last key that went up
+        self._protocols = display.get_atom("WM_PROTOCOLS")
+        self._net_wm_ping = display.get_atom("_NET_WM_PING")
         self._ping_serial = int(time.time() * 1000) & 0x3FFFFFFF
-        self._deaf: set[int] = set()  # windows that advertise _NET_WM_PING but did not answer the last one
+        self._pings: dict[int, tuple[int, float]] = {}  # serial -> (window, time sent) of pings not answered yet
+        self._answered: dict[int, float] = {}  # window -> when the last ping it answered was sent
+        self._deaf: set[int] = set()  # windows that take _NET_WM_PING but have not answered one since we met them
 
     # ------------------------------------------------------------------ keys
     def press(self, key: str) -> None:
@@ -250,7 +275,9 @@ class _Keyboard:
         if found is None:
             if "shift" in self._held and len(key.upper()) == 1:
                 keysym = _char_keysym(key.upper())  # a borrowed key code has no Shift level: give it the capital
-            spare = self._bind([keysym])[keysym]
+            reader = self._reader()
+            spare = self._bind([keysym], reader)[keysym]
+            spare.reader = reader
             found = (spare.keycode, False)
         self._let_window_manager_catch_up()  # a shortcut it has for the key must be grabbed on the new key code
         keycode, shifted = found
@@ -317,12 +344,11 @@ class _Keyboard:
             display.xtest_fake_input(X.KeyRelease, held.keycode)
             if held.shifted:
                 display.xtest_fake_input(X.KeyRelease, self._shift_code)
+            if held.spare is not None:
+                held.spare.pinned, held.spare.last_used = False, time.monotonic()
         self._held.clear()
         if self._spares is not None:
-            # Applications must have read the last keys before their symbols disappear.
-            rest = max((s.last_used for s in self._spares if s.keysym), default=0.0) + _SETTLE - time.monotonic()
-            if rest > 0:
-                time.sleep(rest)
+            self._let_readers_finish(display)
             rows = display.get_keyboard_mapping(self._first, self._count)
             for spare in self._spares:
                 if spare.keysym and tuple(rows[spare.keycode - self._first][:2]) == (spare.keysym, spare.keysym):
@@ -339,11 +365,26 @@ class _Keyboard:
             self._bound.clear()
         display.sync()
 
+    def _let_readers_finish(self, display: Any) -> None:
+        """Before the borrowed key codes are emptied: wait, briefly, until their last keys have been read."""
+        assert self._spares is not None
+        deadline = time.monotonic() + _RESTORE_TIMEOUT
+        bound = [spare for spare in self._spares if spare.keysym]
+        for reader in {spare.reader for spare in bound}:
+            last_used = max(spare.last_used for spare in bound if spare.reader == reader)
+            # Another connection is only used when this one cannot be: then there is nobody to ask.
+            if display is self._d and self._has_read(reader, last_used, deadline - time.monotonic()):
+                continue
+            rest = min(last_used + _SETTLE, deadline) - time.monotonic()
+            if rest > 0:
+                time.sleep(rest)
+
     # --------------------------------------------------------------- typing
     def _type(self, keysyms: list[int], group: int) -> None:
         if self._spares is None and any(keysym not in self._tables[group] for keysym in keysyms):
             self._spares = self._claim()  # before looking at the layout: claiming can empty key codes
         layout = self._tables[group]
+        reader = self._reader() if any(keysym not in layout for keysym in keysyms) else 0
         capacity = sum(not spare.pinned for spare in self._spares or ())
         position = 0
         while position < len(keysyms):
@@ -359,7 +400,7 @@ class _Keyboard:
                 end += 1
             if end == position:
                 raise BackendError("The keyboard has no free key codes for characters that are not on its layout.")
-            spares = self._bind(wanted) if wanted else {}
+            spares = self._bind(wanted, reader) if wanted else {}
             shift_down = "shift" in self._held or self._borrowing_shift()
             for keysym in keysyms[position:end]:
                 spare = spares.get(keysym)
@@ -375,7 +416,7 @@ class _Keyboard:
             self._sync()
             now = time.monotonic()
             for spare in spares.values():
-                spare.last_used = now
+                spare.last_used, spare.reader = now, reader
             position = end
 
     def _tap_lock(self) -> None:
@@ -467,8 +508,8 @@ class _Keyboard:
             select.select([self._d.fileno()], [], [], remaining)
 
     # --------------------------------------------------- borrowed key codes
-    def _bind(self, keysyms: list[int]) -> dict[int, _Spare]:
-        """Make borrowed key codes produce ``keysyms`` and return them by keysym."""
+    def _bind(self, keysyms: list[int], reader: int) -> dict[int, _Spare]:
+        """Make borrowed key codes produce ``keysyms`` for keys about to go to ``reader``; return them by keysym."""
         if self._spares is None:
             self._spares = self._claim()
         missing = [keysym for keysym in keysyms if keysym not in self._bound]
@@ -479,9 +520,9 @@ class _Keyboard:
             )[: len(missing)]
             if len(idle) < len(missing):
                 raise BackendError("The keyboard has no free key codes for keys that are not on its layout.")
-            reused = [spare.last_used for spare in idle if spare.keysym]
+            reused = [spare for spare in idle if spare.keysym]
             if reused:
-                self._let_clients_catch_up(max(reused))
+                self._let_clients_catch_up(reused, reader)
             for spare, keysym in zip(idle, missing):
                 if self._bound.get(spare.keysym) is spare:
                     del self._bound[spare.keysym]
@@ -544,23 +585,24 @@ class _Keyboard:
         """True if ``owner`` is the marker window of a backend that is still connected."""
         return _read_property(self._d.create_resource_object("window", owner), self._d.get_atom(_JOURNAL)) is not None
 
-    def _let_clients_catch_up(self, last_used: float) -> None:
-        """Wait until the focused application has read every key sent so far.
+    def _let_clients_catch_up(self, spares: list[_Spare], typing_into: int) -> None:
+        """Wait until the applications that got keys through ``spares`` have read them.
 
-        A busy application answers late, and rebinding before it has caught up changes what
-        the keys still in its queue mean, so it gets long to answer. One that did not answer
-        last time may never do so: it only gets as long as the rest that stands in for the
-        answer takes anyway, so that it costs no more and is trusted again once it answers.
+        An application that cannot be asked gets ``_SETTLE`` after its last key instead. The
+        one being typed into that has answered before but does not now is hung or far behind:
+        typing stops with an error rather than change what the keys in its queue mean, and the
+        caller regains control. Another application that stops answering does not hold up
+        typing elsewhere: it gets the rest, like one that cannot be asked.
         """
-        settled = last_used + _SETTLE
-        target = self._ping_target()
-        if target is not None:
-            patience = settled - time.monotonic() if target.id in self._deaf else _PING_TIMEOUT
-            if patience > 0 and self._answers(target, patience):
-                return
-        rest = settled - time.monotonic()
-        if rest > 0:
-            time.sleep(rest)
+        for reader in {spare.reader for spare in spares}:
+            last_used = max(spare.last_used for spare in spares if spare.reader == reader)
+            if self._has_read(reader, last_used, _PING_TIMEOUT):
+                continue
+            if reader and reader == typing_into and reader in self._answered:
+                raise BackendError(_NOT_RESPONDING)
+            rest = last_used + _SETTLE - time.monotonic()
+            if rest > 0:
+                time.sleep(rest)
 
     def _let_window_manager_catch_up(self) -> None:
         """Wait until the window manager has taken in the keyboard map changes made so far.
@@ -586,56 +628,86 @@ class _Keyboard:
             time.monotonic() + min(_REGRAB_TIMEOUT, 0.1 + 0.05 * changes),
         )
 
-    def _answers(self, target: Any, patience: float) -> bool:
-        """Ping ``target`` and wait up to ``patience`` seconds for its answer.
+    def _has_read(self, reader: int, since: float, patience: float) -> bool:
+        """Whether the application of ``reader`` has read the keys sent to it up to ``since``.
 
-        Toolkits answer ``_NET_WM_PING`` in the order they handle events, so the answer
-        proves that every earlier key event has been translated.
+        Toolkits answer ``_NET_WM_PING`` in the order they handle events, so an answer to a
+        ping sent after the keys proves that they have been translated; if no such answer has
+        come in yet, ``reader`` is pinged and gets up to ``patience`` seconds. One that has not
+        answered since we met it gets no longer than the rest that stands in for an answer
+        takes anyway, so asking costs nothing and it is trusted once it answers.
         """
+        if not reader:
+            return False
+        if self._answered.get(reader, -1.0) >= since:
+            return True
+        if reader in self._deaf:
+            patience = min(patience, since + _SETTLE - time.monotonic())
+        return patience > 0 and self._ask(reader, since, patience)
+
+    def _ask(self, reader: int, since: float, patience: float) -> bool:
+        """Ping ``reader``; True once it has answered a ping sent after ``since``, or if it is gone."""
         d, root = self._d, self._root
-        protocols, ping = d.get_atom("WM_PROTOCOLS"), d.get_atom("_NET_WM_PING")
+        window = d.create_resource_object("window", reader)
+        sent = time.monotonic()
         self._ping_serial = self._ping_serial % 0x7FFFFFFF + 1
-        expected = (ping, self._ping_serial, target.id)
-        message = xevent.ClientMessage(window=target, client_type=protocols, data=(32, [*expected, 0, 0]))
+        self._pings = {serial: ping for serial, ping in self._pings.items() if ping[1] > sent - 60.0}
+        self._pings[self._ping_serial] = (reader, sent)
+        data = [self._net_wm_ping, self._ping_serial, reader, 0, 0]
+        message = xevent.ClientMessage(window=window, client_type=self._protocols, data=(32, data))
         refused = xerror.CatchError()
         # The answer goes to the root window, addressed to SubstructureNotify listeners by
         # EWMH clients and to StructureNotify listeners by Qt.
         root.change_attributes(event_mask=X.SubstructureNotifyMask | X.StructureNotifyMask)
         try:
-            target.send_event(message, onerror=refused)
+            window.send_event(message, onerror=refused)
             d.sync()
-            answered = refused.get_error() is None and self._await(
-                lambda event: event.type == X.ClientMessage
-                and event.client_type == protocols
-                and tuple(event.data[1][:3]) == expected,
+            if refused.get_error() is not None:
+                return True  # the window is gone: nothing is left that could read its keys wrongly
+            return self._await(
+                lambda event: self._pong(event) and self._answered.get(reader, -1.0) >= since,
                 time.monotonic() + patience,
             )
         finally:
             root.change_attributes(event_mask=X.NoEventMask)
-        if answered:
-            self._deaf.discard(target.id)
-        else:
-            self._deaf.add(target.id)
-        return answered
 
-    def _ping_target(self) -> Any:
-        """The focused client's window that takes ``_NET_WM_PING``, if there is one."""
+    def _pong(self, event: Any) -> bool:
+        """Note ``event`` if it answers one of our pings; True if it does."""
+        if event.type != X.ClientMessage or event.client_type != self._protocols:
+            return False
+        kind, serial, window = event.data[1][:3]
+        ping = self._pings.pop(serial, None) if kind == self._net_wm_ping else None
+        if ping is None or ping[0] != window:
+            return False
+        self._answered[window] = max(self._answered.get(window, -1.0), ping[1])
+        self._deaf.discard(window)
+        return True
+
+    def _reader(self) -> int:
+        """The window keys sent now go to, if it takes ``_NET_WM_PING`` (the focused client's top-level window); else 0.
+
+        A window met for the first time is pinged at once, before it has any of our keys to
+        read: whether it answers at all is best learnt while it is not stuck. One that does
+        answer and later does not has stopped; one that never does is merely deaf.
+        """
         focus = self._d.get_input_focus().focus
         if isinstance(focus, int):
-            return None  # no focus window (None or PointerRoot)
-        protocols, ping = self._d.get_atom("WM_PROTOCOLS"), self._d.get_atom("_NET_WM_PING")
+            return 0  # no focus window (None or PointerRoot)
         window = focus
         for _ in range(8):  # the focus may sit on a child of the top-level window
-            if ping in _cardinals(window, protocols):
-                return window
+            if self._net_wm_ping in _cardinals(window, self._protocols):
+                met = window.id in self._answered or window.id in self._deaf
+                if not met and not self._has_read(window.id, time.monotonic(), _PING_TIMEOUT):
+                    self._deaf.add(window.id)
+                return window.id
             try:
                 parent = window.query_tree().parent
             except xerror.XError:
-                return None
+                return 0
             if isinstance(parent, int) or parent == self._root:
-                return None
+                return 0
             window = parent
-        return None
+        return 0
 
 
 def _looks_borrowed(row: tuple[int, ...]) -> bool:
@@ -688,6 +760,11 @@ class _ClipboardProcess:
 
     def set_text(self, text: str) -> None:
         self._request(b"S", text.encode("utf-8", "replace"))
+
+    def examine(self) -> tuple[bool, int]:
+        """See ``_Clipboard.examine``."""
+        kind, body = self._request(b"P")
+        return (True, 0) if kind == b"Y" else (False, struct.unpack(">I", body)[0])
 
     def close(self) -> None:
         for pipe in (self._process.stdin, self._process.stdout):
@@ -763,6 +840,7 @@ class _Clipboard:
         self._timestamp = atom("TIMESTAMP")
         self._incr = atom("INCR")
         self._utf8 = atom("UTF8_STRING")
+        self._secret_hint = atom(_SECRET_HINT)
         self._any_text = atom("TEXT")  # the owner chooses the encoding
         self._text_kinds = (self._utf8, atom("text/plain;charset=utf-8"), self._any_text, Xatom.STRING)
         self._scratch = atom("_HAYATE_CLIPBOARD")  # property on our window that receives the text we ask for
@@ -806,10 +884,34 @@ class _Clipboard:
             return self._text
         deadline = time.monotonic() + _SELECTION_TIMEOUT
         for kind, encoding in ((self._utf8, "utf-8"), (Xatom.STRING, "latin-1")):
-            data = self._convert(kind, deadline)
-            if data is not None:
-                return data if encoding == "utf-8" else data.decode(encoding).encode("utf-8")
+            try:
+                data = self._convert(kind, deadline)
+            except TimeoutError:
+                return None
+            if data is not None and data[0] == 8:
+                text = bytes(data[1])
+                return text if encoding == "utf-8" else text.decode(encoding).encode("utf-8")
         return None
+
+    def examine(self) -> tuple[bool, int]:
+        """Whether the text must not be handed on, and the window that owns it (0: nobody or we do).
+
+        The text must not be handed on when its owner marks it as a secret, and when the owner
+        does not answer in time: then it cannot show that the text is none.
+        """
+        owner = self._d.get_selection_owner(self._selection)
+        if owner == X.NONE or owner == self._window:
+            return False, 0
+        deadline = time.monotonic() + _SELECTION_TIMEOUT
+        try:
+            offered = self._convert(self._targets, deadline)
+            if offered is None or offered[0] != 32 or self._secret_hint not in offered[1]:
+                return False, owner.id
+            hint = self._convert(self._secret_hint, deadline)
+        except TimeoutError:
+            return True, owner.id
+        # An owner that offers the mark and then withholds it is taken at its first word.
+        return hint is None or hint[0] != 8 or bytes(hint[1]).strip() == b"secret", owner.id
 
     # ---------------------------------------------------------------- events
     def _handle(self, event: Any) -> None:
@@ -913,8 +1015,12 @@ class _Clipboard:
             self._d.sync()
 
     # --------------------------------------------------------------- reading
-    def _convert(self, kind: int, deadline: float) -> bytes | None:
-        """Ask the owner for the text as ``kind``; None if it declines or does not answer in time."""
+    def _convert(self, kind: int, deadline: float) -> tuple[int, Any] | None:
+        """Ask the owner for the selection as ``kind``.
+
+        Returns the format and value of what it hands over (a transfer in pieces joined into
+        one value), None if it declines; raises ``TimeoutError`` if it does not answer in time.
+        """
         stamp = self._server_time()
         self._window.delete_property(self._scratch)
         self._window.convert_selection(self._selection, kind, self._scratch, stamp)
@@ -926,11 +1032,11 @@ class _Clipboard:
             and event.time == stamp,
             deadline,
         )
-        if notice is None or notice.property == X.NONE:
-            return None
-        reply = self._take()
+        if notice is None:
+            raise TimeoutError
+        reply = self._take() if notice.property != X.NONE else None
         if reply is None or reply.property_type != self._incr:
-            return bytes(reply.value) if reply is not None and reply.format == 8 else None
+            return (reply.format, reply.value) if reply is not None else None
         pieces: list[bytes] = []
         while True:  # taking (deleting) the property asked the owner for the next piece
             arrived = self._await(
@@ -940,11 +1046,13 @@ class _Clipboard:
                 and event.state == X.PropertyNewValue,
                 time.monotonic() + _SELECTION_TIMEOUT,
             )
-            reply = self._take() if arrived is not None else None
+            if arrived is None:
+                raise TimeoutError
+            reply = self._take()
             if reply is None or reply.format != 8:
                 return None
             if not reply.value:
-                return b"".join(pieces)
+                return 8, b"".join(pieces)
             pieces.append(bytes(reply.value))
 
     def _take(self) -> Any:
@@ -986,6 +1094,12 @@ def _serve_clipboard() -> None:
             if header[:1] == b"S":
                 clipboard.set_text(body)
                 reply(b"K")
+            elif header[:1] == b"P":
+                private, owner = clipboard.examine()
+                if private:
+                    reply(b"Y")
+                else:
+                    reply(b"N", struct.pack(">I", owner))
             else:
                 text = clipboard.get_text()
                 if text is None:
@@ -994,6 +1108,73 @@ def _serve_clipboard() -> None:
                     reply(b"T", text)
         except BackendError as exc:
             reply(b"E", str(exc).encode())
+
+
+# ---------------------------------------------------------------------- input methods
+class _InputMethods:
+    """Switches the input method off while keys are sent, and back on afterwards (Fcitx 5, IBus).
+
+    XTEST keys pass through the input method like the user's own: switched on with a Japanese
+    engine it turns ASCII into kana, and a conversion the user left open takes in what is
+    typed. Each input method's own command-line tool switches it. Every step gives up after
+    ``_IME_TIMEOUT``, and a tool that did not answer in time is not asked again.
+    """
+
+    def __init__(self, display_name: str) -> None:
+        self._env = {**os.environ, "DISPLAY": display_name}
+        self._fcitx_off = False  # Fcitx was active and has been deactivated
+        self._ibus_engine = ""  # the IBus engine that a keyboard layout engine replaced
+        self._layout_engine: str | None = None  # IBus engine that leaves keys alone, once looked up
+        self._hung: set[str] = set()
+
+    def switch_off(self) -> None:
+        # 2: Fcitx 5 is active, 1: it runs but is inactive. 0 ("closed") is not taken as proof
+        # that it runs: it has nothing to switch off then, and IBus may be the one in use.
+        state = self._run("fcitx5-remote")
+        if state in ("1", "2"):
+            if state == "2" and self._run("fcitx5-remote", "-c") is not None:
+                self._fcitx_off = True
+            return
+        engine = self._run("ibus", "engine")
+        if engine and not engine.startswith("xkb:"):
+            layout = self._ibus_layout_engine()
+            if layout and self._run("ibus", "engine", layout) is not None:
+                self._ibus_engine = self._ibus_engine or engine
+
+    def restore(self) -> None:
+        fcitx, self._fcitx_off = self._fcitx_off, False
+        engine, self._ibus_engine = self._ibus_engine, ""
+        if fcitx:
+            self._run("fcitx5-remote", "-o")
+        if engine:
+            self._run("ibus", "engine", engine)
+
+    def _ibus_layout_engine(self) -> str:
+        """The first keyboard layout engine (``xkb:...``) the user set up for IBus; "" if none."""
+        if self._layout_engine is None:
+            # Printed as "SCHEMA: org.freedesktop.ibus.general" and then indented "  key: value" lines.
+            config = self._run("ibus", "read-config") or ""
+            preload = next((line.strip() for line in config.splitlines() if line.strip().startswith("preload-engines:")), "")
+            names = re.findall(r"'([^']*)'", preload)
+            self._layout_engine = next((name for name in names if name.startswith("xkb:")), "")
+        return self._layout_engine
+
+    def _run(self, *command: str) -> str | None:
+        """What the tool printed, or None if it is missing, failed or did not answer in time."""
+        program = shutil.which(command[0]) if command[0] not in self._hung else None
+        if program is None:
+            return None
+        try:
+            done = subprocess.run(
+                [program, *command[1:]], env=self._env, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=_IME_TIMEOUT, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._hung.add(command[0])
+            return None
+        except OSError:
+            return None
+        return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
 
 
 # ---------------------------------------------------------------------------- backend
@@ -1016,6 +1197,16 @@ def _operation(method: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+@dataclass(frozen=True)
+class _Desk:
+    """What the windows of one listing are judged against."""
+
+    managed: bool  # an EWMH window manager runs
+    tops: frozenset[int]  # the top-level windows on the screen; one that is transient for another is owned by it
+    foreground: frozenset[int]  # the window with the keyboard and the windows that own it
+    desktop: tuple[int, ...]  # the current virtual desktop, () if unknown
+
+
 class X11Backend(DesktopBackend):
     """Desktop primitives for an X11 display (the one in ``DISPLAY`` unless named)."""
 
@@ -1034,6 +1225,7 @@ class X11Backend(DesktopBackend):
         self._atom_names: dict[int, str] = {}
         self._screenshots: Any = None
         self._clipboard: _ClipboardProcess | None = None
+        self._input_methods = _InputMethods(self._display_name)
         self._buttons_down: dict[str, int] = {}  # button name -> physical button we pressed for it
         # The takeover watchdog polls from its own thread, so it gets its own connection.
         self._poll_lock = threading.Lock()
@@ -1227,6 +1419,19 @@ class X11Backend(DesktopBackend):
     def type_text(self, text: str) -> None:
         self._keyboard.type(text)
 
+    def prepare_input(self) -> None:
+        """Switch an input method that is on (Fcitx 5, IBus) off until ``restore_input``; never raises."""
+        try:
+            self._input_methods.switch_off()
+        except Exception:  # best effort by contract: the keys are sent all the same
+            log.debug("Could not switch the input method off", exc_info=True)
+
+    def restore_input(self) -> None:
+        try:
+            self._input_methods.restore()
+        except Exception:  # best effort by contract
+            log.debug("Could not switch the input method back on", exc_info=True)
+
     # --------------------------------------------------------------- clipboard
     @_operation
     def get_clipboard_text(self) -> str | None:
@@ -1236,6 +1441,36 @@ class X11Backend(DesktopBackend):
     def set_clipboard_text(self, text: str) -> None:
         self._clipboard_process().set_text(text)
 
+    def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
+        """Whether the clipboard content must not be handed to the model; never raises.
+
+        Private is text that its owner marks as a secret, as KeePassXC and other password
+        managers do on X11 (``x-kde-passwordManagerHint``), and text whose owner belongs to a
+        process with a window ``is_protected`` calls protected. The owner is often an invisible
+        window of the program that copied, without a process id of its own (Qt's); X-Resource
+        tells its process. Content that cannot be examined, because the owner does not answer
+        in time or the helper fails, counts as private. The backend's own text never does.
+        """
+        try:
+            return self._clipboard_is_private(is_protected)
+        except Exception:  # best effort by contract
+            log.debug("The clipboard could not be examined; treating it as private", exc_info=True)
+            return True
+
+    @_operation
+    def _clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None) -> bool:
+        marked, owner = self._clipboard_process().examine()
+        if marked:
+            return True
+        if is_protected is None or not owner:
+            return False
+        window = self._display.create_resource_object("window", owner)
+        pid = self._window_pid(window)
+        classes = _text(_read_property(window, Xatom.WM_CLASS)).rstrip("\0")
+        named = WindowInfo(owner, "", self._app_name(pid, classes), Rect(0, 0, 0, 0), pid=pid, class_name=classes)
+        windows = [named, *(info for info in self._windows(everything=True) if pid and info.pid == pid)]
+        return any(is_protected(info) for info in windows)
+
     def _clipboard_process(self) -> _ClipboardProcess:
         if self._clipboard is None or not self._clipboard.running:
             self._clipboard = _ClipboardProcess(self._display_name)
@@ -1244,15 +1479,11 @@ class X11Backend(DesktopBackend):
     # ----------------------------------------------------------------- windows
     @_operation
     def list_windows(self) -> list[WindowInfo]:
-        managed = _window_manager_present(self._display)
-        if managed:
-            handles = self._root_list("_NET_CLIENT_LIST_STACKING") or self._root_list("_NET_CLIENT_LIST")
-        else:
-            handles = [child.id for child in self._root.query_tree().children]
-        active = self._active_handle(managed)
-        desktop = self._root_list("_NET_CURRENT_DESKTOP")[:1] if managed else []
-        windows = (self._window_info(handle, managed, active, desktop) for handle in reversed(handles))
-        return [window for window in windows if window is not None]
+        return self._windows(everything=False)
+
+    @_operation
+    def all_windows(self) -> list[WindowInfo]:
+        return self._windows(everything=True)
 
     @_operation
     def foreground_window(self) -> WindowInfo | None:
@@ -1260,7 +1491,10 @@ class X11Backend(DesktopBackend):
         active = self._active_handle(managed)
         if not active:
             return None
-        return self._window_info(active, managed, active, self._root_list("_NET_CURRENT_DESKTOP")[:1] if managed else [])
+        window = self._display.create_resource_object("window", active)
+        if self._window_type(window) in {self._display.get_atom(kind) for kind in _SHELL_WINDOW_TYPES}:
+            return None  # a panel or the desktop itself: no application has the keyboard
+        return self._window_info(active, self._desk(managed, frozenset()))
 
     @_operation
     def focus_window(self, handle: int) -> bool:
@@ -1284,14 +1518,118 @@ class X11Backend(DesktopBackend):
         deadline = time.monotonic() + _FOCUS_TIMEOUT
         while True:
             self._display.sync()
-            if self._active_handle(managed) == handle:
+            if self._in_front(handle, managed):
                 return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.01)
 
+    def _in_front(self, handle: int, managed: bool) -> bool:
+        """Whether ``handle`` has the keyboard, itself or through a modal dialog of its own.
+
+        A window manager asked to activate a window that has a modal dialog activates the
+        dialog instead, which is as far forward as the window can come.
+        """
+        d = self._display
+        active = self._active_handle(managed)
+        if active == handle:
+            return True
+        if not active:
+            return False
+        state = _cardinals(d.create_resource_object("window", active), d.get_atom("_NET_WM_STATE"))
+        return d.get_atom("_NET_WM_STATE_MODAL") in state and handle in self._owners(active)
+
     def _root_list(self, name: str) -> list[int]:
         return _cardinals(self._root, self._display.get_atom(name))
+
+    def _windows(self, everything: bool) -> list[WindowInfo]:
+        """Top-level windows front-most first: the application windows, or with ``everything`` all of them.
+
+        All of them are the window manager's clients of every type, and in front of them the
+        windows that bypass it (menus, tooltips, drop-down lists). Those are put front-most
+        although the window manager may stack a window above one: what belongs to a protected
+        application is then blanked out wherever it may show. Without a window manager the
+        windows are the root window's children on the screen, in their stacking order.
+        """
+        managed = _window_manager_present(self._display)
+        children = self._root.query_tree().children if everything or not managed else []  # bottom to top
+        shown = self._shown(children)
+        if managed:
+            clients = self._root_list("_NET_CLIENT_LIST_STACKING") or self._root_list("_NET_CLIENT_LIST")
+            popups = [handle for handle, attributes in shown.items() if attributes.override_redirect]
+            handles, tops = popups[::-1] + clients[::-1], frozenset(clients)
+        else:
+            handles = list(shown)[::-1]
+            tops = frozenset(handle for handle, attributes in shown.items() if not attributes.override_redirect)
+        desk = self._desk(managed, tops)
+        windows = (self._window_info(handle, desk, app_windows_only=not everything) for handle in handles)
+        return [window for window in windows if window is not None]
+
+    def _shown(self, windows: list[Any]) -> dict[int, Any]:
+        """Attributes of those ``windows`` that are on the screen and can show something, by handle, in order."""
+        asked = [  # all at once: a desktop has a hundred windows and more, most of them never mapped
+            (window.id, xrequest.GetWindowAttributes(display=self._display.display, defer=True, window=window.id))
+            for window in windows
+        ]
+        shown = {}
+        for handle, attributes in asked:
+            try:
+                attributes.reply()
+            except xerror.XError:
+                continue  # closed meanwhile
+            if attributes.map_state == X.IsViewable and attributes.win_class == X.InputOutput:
+                shown[handle] = attributes
+        return shown
+
+    def _desk(self, managed: bool, tops: frozenset[int]) -> _Desk:
+        active = self._active_handle(managed)
+        foreground = frozenset([active, *self._owners(active)]) if active else frozenset()
+        return _Desk(managed, tops, foreground, tuple(self._root_list("_NET_CURRENT_DESKTOP")[:1]) if managed else ())
+
+    def _owners(self, handle: int) -> list[int]:
+        """The windows ``handle`` is transient for, nearest first (a dialog's main window, ...)."""
+        owners: list[int] = []
+        while len(owners) < 8:
+            window = self._display.create_resource_object("window", handle)
+            handle = (_cardinals(window, Xatom.WM_TRANSIENT_FOR)[:1] or [0])[0]
+            if not handle or handle in owners:
+                break
+            owners.append(handle)
+        return owners
+
+    def _window_type(self, window: Any) -> int:
+        """The first standard type the window gives itself (``_NET_WM_WINDOW_TYPE``), 0 if none."""
+        known = {self._display.get_atom(kind) for kind in _WINDOW_TYPES}
+        return next((kind for kind in _cardinals(window, self._display.get_atom("_NET_WM_WINDOW_TYPE")) if kind in known), 0)
+
+    def _is_app_window(self, window: Any, state: list[int], tops: frozenset[int]) -> bool:
+        """Whether a top-level window is one the user switches to, as Alt+Tab on Windows lists them.
+
+        Left out are windows owned by another top-level window (WM_TRANSIENT_FOR names it:
+        dialogs, tool windows), windows of a type that is no application window (tool windows,
+        splash screens, panels, the desktop) and windows that ask to stay off the taskbar. Qt
+        makes a dialog without a parent transient for an invisible group leader, which owns
+        nothing on the screen: such a dialog counts, as an unowned dialog does on Windows.
+        """
+        d = self._display
+        if set(_cardinals(window, Xatom.WM_TRANSIENT_FOR)[:1]) & tops:
+            return False
+        kind = self._window_type(window)
+        if kind and kind not in {d.get_atom(app_kind) for app_kind in _APP_WINDOW_TYPES}:
+            return False
+        return d.get_atom("_NET_WM_STATE_SKIP_TASKBAR") not in state
+
+    def _window_pid(self, window: Any) -> int:
+        """The process a window belongs to: its ``_NET_WM_PID``, else its client's as X-Resource knows it; 0 if unknown."""
+        d = self._display
+        pid = (_cardinals(window, d.get_atom("_NET_WM_PID"))[:1] or [0])[0]
+        if pid or not d.has_extension(xres.extname):
+            return pid
+        try:
+            reply = d.res_query_client_ids([{"client": window.id, "mask": xres.LocalClientPIDMask}])
+        except xerror.XError:
+            return 0
+        return next((found.value[0] for found in reply.ids if found.spec.mask & xres.LocalClientPIDMask and found.value), 0)
 
     def _ask_window_manager(self, window: Any, message: str, values: list[int]) -> None:
         request = xevent.ClientMessage(
@@ -1320,7 +1658,7 @@ class X11Backend(DesktopBackend):
         except xerror.XError:
             return 0
 
-    def _window_info(self, handle: int, managed: bool, active: int, desktop: list[int]) -> WindowInfo | None:
+    def _window_info(self, handle: int, desk: _Desk, app_windows_only: bool = False) -> WindowInfo | None:
         d = self._display
         window = d.create_resource_object("window", handle)
         try:
@@ -1330,16 +1668,16 @@ class X11Backend(DesktopBackend):
         except xerror.XError:
             return None  # closed while we were looking
         viewable = attributes.map_state == X.IsViewable
-        if not managed and (not viewable or attributes.override_redirect or attributes.win_class != X.InputOutput):
-            return None
-        kinds = _cardinals(window, d.get_atom("_NET_WM_WINDOW_TYPE"))
-        if d.get_atom("_NET_WM_WINDOW_TYPE_DOCK") in kinds or d.get_atom("_NET_WM_WINDOW_TYPE_DESKTOP") in kinds:
-            return None
+        managed = desk.managed and not attributes.override_redirect
+        if attributes.win_class != X.InputOutput or not (viewable or managed):
+            return None  # shows nothing; only a window manager's client also counts while it is minimized
         state = _cardinals(window, d.get_atom("_NET_WM_STATE"))
+        if app_windows_only and (attributes.override_redirect or not self._is_app_window(window, state, desk.tops)):
+            return None
         home = _cardinals(window, d.get_atom("_NET_WM_DESKTOP"))[:1]
-        elsewhere = bool(home and desktop) and home[0] != _ALL_DESKTOPS and home != desktop
+        elsewhere = bool(home and desk.desktop) and home[0] != _ALL_DESKTOPS and tuple(home) != desk.desktop
         left, right, top, bottom = (_cardinals(window, d.get_atom("_NET_FRAME_EXTENTS")) + [0] * 4)[:4]
-        pid = (_cardinals(window, d.get_atom("_NET_WM_PID"))[:1] or [0])[0]
+        pid = self._window_pid(window)
         title = _text(_read_property(window, d.get_atom("_NET_WM_NAME"))) or _text(_read_property(window, Xatom.WM_NAME))
         classes = _text(_read_property(window, Xatom.WM_CLASS)).rstrip("\0")  # instance and class, "\0" between
         return WindowInfo(
@@ -1351,7 +1689,7 @@ class X11Backend(DesktopBackend):
             minimized=not viewable or elsewhere or d.get_atom("_NET_WM_STATE_HIDDEN") in state,
             maximized=d.get_atom("_NET_WM_STATE_MAXIMIZED_VERT") in state
             and d.get_atom("_NET_WM_STATE_MAXIMIZED_HORZ") in state,
-            foreground=handle == active,
+            foreground=handle in desk.foreground,
             pid=pid,
             class_name=classes,
         )
@@ -1413,6 +1751,8 @@ class X11Backend(DesktopBackend):
             self._closed = True
             atexit.unregister(self.close)
             self._restore_input(locked)
+            if locked:  # otherwise the worker thread may be switching it this moment
+                self.restore_input()
             if self._clipboard is not None:
                 self._clipboard.close()
                 self._clipboard = None

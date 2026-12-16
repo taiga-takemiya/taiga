@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterator
 import pytest
 
 from hayate.desktop import win32, win_uia, windows
-from hayate.desktop.base import BackendError, Rect
+from hayate.desktop.base import BackendError, ElementInfo, Rect
 from hayate.desktop.keys import NAMED_KEYS
 from hayate.desktop.windows import WindowsBackend
 
@@ -422,10 +422,53 @@ def test_chromium_windows_are_recognised_by_their_class(class_name, chromium):
 
 
 def test_the_placeholder_roles_never_include_a_control_worth_checking():
-    assert win_uia.CONTAINER_ROLES.isdisjoint(win_uia.ACTIONABLE_ROLES)
-    assert win_uia.CONTAINER_ROLES - {""} <= set(win_uia.CONTROL_TYPE_ROLES.values())
+    assert win_uia.PLACEHOLDER_ROLES == {"Pane", "Document"}  # not Group: Chromium exposes every <div> as one
+    assert win_uia.PLACEHOLDER_ROLES.isdisjoint(win_uia.ACTIONABLE_ROLES)
+    assert win_uia.PLACEHOLDER_ROLES <= set(win_uia.CONTROL_TYPE_ROLES.values())
     assert win_uia.PLACEHOLDER_PANE_NAMES == {"", "Chrome Legacy Window"}
-    assert 1.8 < win_uia.TREE_WAIT_S <= 2.0  # Edge took 1.8 s on a test machine; a fruitless wait costs this much
+    assert 2.5 <= win_uia.TREE_WAIT_S <= 3.0  # Edge took 1.8 s once on a test machine; a fruitless wait costs this much
+
+
+@pytest.mark.parametrize(
+    "rect, fills",
+    [
+        (Rect(100, 50, 800, 600), True),  # the whole window: the browser's own pane
+        (Rect(100, 130, 800, 520), True),  # below a toolbar
+        (Rect(-50, 0, 1000, 1000), True),  # larger than the window: only the part inside counts
+        (Rect(100, 50, 800, 300), True),  # exactly half
+        (Rect(100, 50, 800, 299), False),
+        (Rect(500, 300, 20, 20), False),  # an icon
+        (Rect(2000, 50, 800, 600), False),  # beside the window
+        (None, True),  # no size: not something the user sees under the pointer
+    ],
+)
+def test_an_element_fills_the_window_when_it_covers_at_least_half_of_it(rect, fills):
+    assert win_uia.fills_window(rect, Rect(100, 50, 800, 600)) is fills
+    assert win_uia.fills_window(Rect(0, 0, 10, 10), Rect(0, 0, 0, 0)) is False  # a window that has gone
+
+
+def test_a_placeholder_is_an_empty_pane_or_document_that_fills_the_window():
+    window, whole, icon = Rect(0, 0, 900, 600), Rect(0, 0, 900, 600), Rect(10, 10, 20, 20)
+    asked: list[bool] = []
+
+    def children(present: bool) -> Callable[[], bool]:
+        return lambda: asked.append(present) or present
+
+    def placeholder(role: str, name: str = "", rect: Rect | None = whole, present: bool = False) -> bool:
+        return win_uia.is_placeholder(ElementInfo(name, role, rect), window, children(present))
+
+    assert win_uia.is_placeholder(None, window, children(False)) and not asked  # no answer at all
+    assert placeholder("Pane") and placeholder("Pane", present=True) and not asked  # seen on the test machines
+    assert placeholder("Pane", "Chrome Legacy Window", present=True)
+    assert placeholder("Document") and placeholder("Pane", "サイドバー") and asked == [False, False]
+    assert not placeholder("Document", present=True) and not placeholder("Pane", "サイドバー", present=True)
+    asked.clear()
+    for role in ("Group", "Custom", "Window", "", "Button", "Text"):  # a <div> over the whole page, say
+        assert not placeholder(role) and not placeholder(role, "名前")
+    for role in ("Pane", "Document", "Group"):  # an icon or a small frame
+        assert not placeholder(role, rect=icon) and not placeholder(role, "Chrome Legacy Window", rect=icon)
+    assert not asked  # the size decided: no round trip to the browser
+    assert placeholder("Pane", rect=None) and placeholder("Document", rect=None)
 
 
 # ------------------------------------------------------------------- off-Windows guard
@@ -2276,6 +2319,69 @@ def test_restored_content_is_exactly_as_private_as_it_was_when_saved(fake, backe
         assert backend.clipboard_is_private(_is_keepass) is protected
 
 
+def _paste_and_put_back(backend: WindowsBackend, *texts: str) -> None:
+    """What hayate/agent/executor.py does around Ctrl+V (``_paste``, ``_return_clipboard``), the keys left out:
+    its texts replace the user's one after the other, then the user's text goes back with set_clipboard_text."""
+    before = backend.get_clipboard_text()
+    for text in texts:
+        backend.set_clipboard_text(text)
+    if before is not None and backend.get_clipboard_text() == texts[-1]:
+        backend.set_clipboard_text(before)
+
+
+@pytest.mark.parametrize(
+    "texts", [("a long text\nsecond line",), ("first paste\n", "second paste\n"), tuple(f"paragraph {i}\n" for i in range(40))]
+)
+def test_text_put_back_after_a_paste_is_exactly_as_private_as_it_was(fake, backend, keepass, texts):
+    exclude = fake.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+    fake.put_formats({win32.CF_UNICODETEXT: PASSWORD, exclude: b"\0"})
+    _paste_and_put_back(backend, *texts)
+    assert (backend.get_clipboard_text(), backend.clipboard_is_private()) == ("hunter2", True)
+    fake.put_text("copied from KeePass", owner=keepass.handle)
+    _paste_and_put_back(backend, *texts)
+    assert backend.get_clipboard_text() == "copied from KeePass"
+    assert (backend.clipboard_is_private(), backend.clipboard_is_private(_is_keepass)) == (False, True)
+    fake.put_text("an ordinary copy")
+    _paste_and_put_back(backend, *texts)
+    assert (backend.clipboard_is_private(), backend.clipboard_is_private(lambda window: True)) == (False, False)
+
+
+def test_text_put_back_stays_as_private_through_more_pastes_and_a_restore(fake, backend, keepass):
+    fake.put_text("copied from KeePass", owner=keepass.handle)
+    for _round in range(3):
+        _paste_and_put_back(backend, "pasted\n")
+        assert backend.clipboard_is_private(_is_keepass) is True
+    saved = backend.save_clipboard()
+    backend.set_clipboard_text("something else")
+    backend.restore_clipboard(saved)
+    _paste_and_put_back(backend, "pasted\n")
+    assert (backend.get_clipboard_text(), backend.clipboard_is_private(_is_keepass)) == ("copied from KeePass", True)
+
+
+def test_a_later_copy_of_the_same_text_decides_how_private_it_is(fake, backend, keepass):
+    fake.put_text("same words", owner=keepass.handle)
+    _paste_and_put_back(backend, "pasted\n")
+    assert backend.clipboard_is_private(_is_keepass) is True
+    fake.put_text("same words")  # copied again, by a program that leaves no owner
+    _paste_and_put_back(backend, "pasted\n")
+    assert backend.clipboard_is_private(_is_keepass) is False
+
+
+def test_the_assistants_own_text_written_again_is_still_its_own_and_only_hashes_are_kept(fake, backend, keepass):
+    backend.set_clipboard_text("from the assistant")
+    _paste_and_put_back(backend, "pasted\n")
+    assert backend.get_clipboard_text() == "from the assistant"
+    assert backend.clipboard_is_private(lambda window: True) is False
+    fake.put_formats({win32.CF_UNICODETEXT: PASSWORD, fake.RegisterClipboardFormatW("CanIncludeInClipboardHistory"): b"\0\0\0\0"})
+    _paste_and_put_back(backend, "pasted\n")
+    assert len(backend._replaced) == 1 and all(len(digest) == 16 for digest in backend._replaced)
+    assert "hunter2" not in repr(vars(backend))  # a keyed hash, never the text
+    for i in range(30):  # the user's copies of a long session: the oldest are forgotten
+        fake.put_text(f"copy {i}", owner=keepass.handle)
+        _paste_and_put_back(backend, "pasted\n")
+    assert len(backend._replaced) == windows._REPLACED_KEEP
+
+
 def test_a_clipboard_that_cannot_be_examined_counts_as_private(fake, backend):
     fake.put_text("copied elsewhere")
     fake.clipboard_busy = 1000
@@ -3229,13 +3335,41 @@ def test_answers_of_other_programs_are_final(fake, backend, uia):
 
 def test_a_chromium_answer_with_content_or_a_control_is_final(fake, backend, uia, chrome):
     uia.build_time = None
-    uia.at_point[(1100, 500)] = FakeElement(50030, "送信フォーム", child=FakeElement(50020, "ご注意ください"))
+    uia.at_point[(1100, 500)] = FakeElement(50030, "送信フォーム", box=(1000, 80, 1900, 600), child=FakeElement(50020, "ご注意ください"))
     uia.at_point[(1100, 550)] = FakeElement(50020, "ご注意ください")
     started = fake.clock.now
     assert backend.element_at(1100, 500).role == "Document"  # the background of a page that is there
     assert backend.element_at(1100, 550).role == "Text"
     assert backend.element_at(1500, 300).role == "Button"
     assert (uia.calls, uia.child_queries, fake.clock.now) == (3, 1, started)
+
+
+@pytest.mark.parametrize("name", ["", "閉じる"])
+def test_a_small_element_without_children_in_a_chromium_page_is_final(fake, backend, uia, chrome, name):
+    """Chromium exposes every generic <div> as a group: an icon made of one is page content, not a placeholder."""
+    uia.build_time = None  # the page is there
+    for role in (50026, 50025, 50032, 50033, 50030, 59999):  # Group, Custom, Window, Pane, Document, unknown
+        uia.at_point[(1100, 500)] = FakeElement(role, name, box=(1090, 490, 1110, 510))  # 20 x 20
+        calls, started = uia.calls, fake.clock.now
+        assert backend.element_at(1100, 500).name == name
+        assert (uia.calls - calls, uia.child_queries, fake.clock.now) == (1, 0, started)
+    uia.build_time, uia.built_at = 0.18, None  # a page of the same browser that has only just opened ...
+    started = fake.clock.now
+    assert backend.element_at(1500, 300).name == "送信する"  # ... is still waited for
+    assert fake.clock.now - started == pytest.approx(0.2)
+
+
+def test_an_empty_container_over_the_whole_page_is_final_unless_it_is_a_pane_or_a_document(fake, backend, uia, chrome):
+    uia.build_time = None
+    for role in (50026, 50025, 50032):  # Group (a dialog's backdrop, say), Custom, Window
+        uia.at_point[(1100, 500)] = FakeElement(role, "", box=(1000, 0, 1900, 600))
+        started = fake.clock.now
+        assert backend.element_at(1100, 500).role == win_uia.role_for_control_type(role)
+        assert fake.clock.now == started
+    uia.at_point[(1100, 500)] = FakeElement(50030, "", box=(1000, 80, 1900, 600))  # a page without content
+    started = fake.clock.now
+    assert backend.element_at(1100, 500).role == "Document"
+    assert fake.clock.now - started >= win_uia.TREE_WAIT_S  # it looks exactly like a page still being built
 
 
 def test_a_chromium_window_that_builds_no_tree_is_waited_for_once_a_minute_at_most(fake, backend, uia, chrome, caplog):
@@ -3258,7 +3392,7 @@ def test_a_chromium_window_that_builds_no_tree_is_waited_for_once_a_minute_at_mo
 @pytest.mark.parametrize("name", ["", "Chrome Legacy Window"])
 def test_a_pane_with_the_name_of_a_placeholder_is_one_even_with_children(fake, backend, uia, chrome, name):
     """Chrome and Edge answered ('Pane', '') on the test machines before their tree was there."""
-    uia.placeholder = FakeElement(50033, name, child=FakeElement(50030, ""))
+    uia.placeholder = FakeElement(50033, name, box=(1000, 0, 1900, 600), child=FakeElement(50030, ""))
     started = fake.clock.now
     assert backend.element_at(1500, 300).name == "送信する"
     assert fake.clock.now - started == pytest.approx(0.2)
@@ -3266,15 +3400,17 @@ def test_a_pane_with_the_name_of_a_placeholder_is_one_even_with_children(fake, b
 
 def test_a_named_pane_of_a_chromium_window_is_final(fake, backend, uia, chrome):
     uia.build_time = None
-    uia.at_point[(1100, 500)] = FakeElement(50033, "サイドバー", child=FakeElement(50020, "メニュー"))
+    uia.at_point[(1100, 500)] = FakeElement(50033, "サイドバー", box=(1000, 0, 1900, 600), child=FakeElement(50020, "メニュー"))
+    uia.at_point[(1100, 550)] = FakeElement(50033, "", box=(1050, 520, 1350, 590), child=FakeElement(50000, "再生"))  # a widget
     started = fake.clock.now
     assert (backend.element_at(1100, 500).role, uia.calls, fake.clock.now) == ("Pane", 1, started)
+    assert (backend.element_at(1100, 550).role, uia.calls, fake.clock.now) == ("Pane", 2, started)
 
 
 def test_look_ups_that_run_into_the_timeout_while_the_tree_is_built_do_not_end_the_wait(fake, backend, uia, chrome):
     """Edge on a test machine: quick placeholders, a look-up that timed out, then the button after 1.8 s."""
     uia.build_time = None
-    pane = FakeElement(50033, "", child=FakeElement(50030, ""))
+    pane = FakeElement(50033, "", box=(1000, 0, 1900, 600), child=FakeElement(50030, ""))
     uia.answers = [pane, pane, OSError("UIA_E_TIMEOUT"), OSError("UIA_E_TIMEOUT")]
     uia.delays = [0.01, 0.01, 1.0, 0.6]
     started = fake.clock.now

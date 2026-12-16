@@ -226,6 +226,19 @@ def close_window(handle: int) -> None:
     user32.PostMessageW(handle, WM_CLOSE, 0, 0)
 
 
+def top_level_windows() -> set[int]:
+    """Every top-level window there is, shown or not, on another virtual desktop or not."""
+    handles: set[int] = set()
+
+    @win32.WNDENUMPROC
+    def collect(window: int, _data: int) -> int:
+        handles.add(window)
+        return 1
+
+    win32.user32().EnumWindows(collect, 0)
+    return handles
+
+
 def create_shortcut(path: Path, target: str) -> bool:
     """Write a .lnk file the way installers do (through the Windows Script Host)."""
     script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:HAYATE_LNK); $s.TargetPath = $env:HAYATE_LNK_TARGET; $s.Save()"
@@ -716,13 +729,35 @@ def test_the_clipboard_tells_protected_content_from_the_assistants_own(backend, 
     assert worker.call(backend.clipboard_is_private, ours) is True
     note(f"Clipboard owner after a copy in Qt: class {owners[0].class_name!r} of {owners[0].app!r}")
 
-    marked = QMimeData()
-    marked.setText("hunter2")
-    marked.setData('application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"', QByteArray(b"\0\0\0\0"))
-    app.clipboard().setMimeData(marked)
-    wait_until(lambda: worker.call(backend.get_clipboard_text) == "hunter2", "the marked copy on the clipboard")
-    assert worker.call(backend.clipboard_is_private) is True
+    def paste_and_put_back() -> None:  # the executor around a Ctrl+V: its text, then the user's text again
+        before = worker.call(backend.get_clipboard_text)
+        worker.call(backend.set_clipboard_text, "pasted by the assistant\n")
+        worker.call(backend.set_clipboard_text, before)
 
+    paste_and_put_back()
+    assert worker.call(backend.get_clipboard_text) == "copied in this process"
+    assert worker.call(backend.clipboard_is_private, ours) is True  # still the protected window's text
+
+    def copy_marked() -> None:  # as a password manager copies
+        marked = QMimeData()
+        marked.setText("hunter2")
+        marked.setData('application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"', QByteArray(b"\0\0\0\0"))
+        app.clipboard().setMimeData(marked)
+        user32 = win32.user32()
+        token = user32.RegisterClipboardFormatW("HayateClipboardContent")  # on whatever the backend put there
+
+        def copied() -> bool:
+            return worker.call(backend.get_clipboard_text) == "hunter2" and not user32.IsClipboardFormatAvailable(token)
+
+        wait_until(copied, "the marked copy on the clipboard")
+
+    copy_marked()
+    assert worker.call(backend.clipboard_is_private) is True
+    paste_and_put_back()
+    assert worker.call(backend.get_clipboard_text) == "hunter2"
+    assert worker.call(backend.clipboard_is_private) is True  # put back as private as it was
+
+    copy_marked()
     saved = worker.call(backend.save_clipboard)
     worker.call(backend.set_clipboard_text, "pasted by the assistant")
     assert worker.call(backend.clipboard_is_private) is False
@@ -921,10 +956,11 @@ def test_the_first_look_at_a_freshly_opened_browser_page_finds_its_button(backen
         took = time.monotonic() - started
         story = "; ".join(record.getMessage() for record in caplog.records if record.name == "hayate.desktop.win_uia")
         found = (element.role, element.name) if element else None
-        hit = worker.call(lambda: backend._class_name(backend._user32.WindowFromPoint(win32.POINT(*spot))))
+        hit = worker.call(lambda: backend._user32.WindowFromPoint(win32.POINT(*spot)))
+        hit_class, hit_rect = worker.call(backend._class_name, hit), worker.call(backend._chromium_rect, hit)
         note(
-            f"{browser}: the first look-up at a page that just opened (window class {hit!r} at the spot) "
-            f"found {found} in {took:.2f} s ({story or 'no second look'})"
+            f"{browser}: the first look-up at a page that just opened (window class {hit_class!r} at the spot, {hit_rect}) "
+            f"found {found} {element.rect if element else ''} in {took:.2f} s ({story or 'no second look'})"
         )
         if found != ("Button", "送信する"):
             later = None
@@ -945,15 +981,20 @@ def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp
     folder.mkdir()
     (folder / "tool.bat").write_text("@echo off\r\n", encoding="ascii")
     (folder / "notes.txt").write_text("notes\r\n", encoding="ascii")
+    existing = top_level_windows()
     launcher = subprocess.Popen(["explorer.exe", str(folder)])  # hands the folder to the running Explorer
 
-    def explorer() -> WindowInfo | None:
+    def showing(found: WindowInfo | None) -> bool:
         # The folder name is unique; Windows 11 adds " - File Explorer" to it, and may open it
-        # as a tab of an Explorer window that was open already.
-        listed = worker.call(backend.list_windows)
-        return next((w for w in listed if w.title == folder.name or w.title.startswith(folder.name + " - ")), None)
+        # as a tab of an Explorer window that was open already: the title is that of the tab in front.
+        return found is not None and (found.title == folder.name or found.title.startswith(folder.name + " - "))
+
+    def explorer() -> WindowInfo | None:
+        return next((w for w in worker.call(backend.list_windows) if showing(w)), None)
 
     window = wait_until(explorer, "the Explorer window", timeout=30)
+    shown_in = "a tab of a window that was open already" if window.handle in existing else "a window of its own"
+    note(f"Explorer showed the folder in {shown_in}")
     try:
         worker.call(backend.focus_window, window.handle)
 
@@ -1010,7 +1051,12 @@ def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp
         focused = wait_until(focused_entry, "the entry to have the keyboard focus", timeout=5)
         assert focused.name in ("tool", "tool.bat") and batch(focused), focused
     finally:
-        close_window(window.handle)
+        if window.handle not in existing:
+            close_window(window.handle)
+        elif worker.call(backend.focus_window, window.handle):  # the user's window: only the folder's tab goes
+            front = worker.call(backend.foreground_window)
+            if front is not None and front.handle == window.handle and showing(front):
+                tap(backend, worker, "ctrl", "w")  # closes the tab in front
         try:
             launcher.wait(timeout=10)
         except subprocess.TimeoutExpired:

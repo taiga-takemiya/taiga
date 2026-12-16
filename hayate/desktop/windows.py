@@ -11,6 +11,7 @@ Importing this module is harmless on any OS. Constructing ``WindowsBackend`` nee
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import os
 import subprocess
@@ -51,6 +52,7 @@ _CLIPBOARD_PRIVACY_FORMATS = (
 #: Registered clipboard format with a random token: content this backend put on the clipboard.
 _CLIPBOARD_OWN_FORMAT = "HayateClipboardContent"
 _TOKEN_BYTES = 16
+_REPLACED_KEEP = 16  # private or owned texts the backend replaced whose privacy it remembers
 
 _MONITOR_CACHE_S = 1.0
 _PROCESS_CACHE_S = 10.0  # elevation and executable name per process id
@@ -153,6 +155,9 @@ class WindowsBackend(DesktopBackend):
         self._ime_off: list[int] = []  # IME windows switched off for the agent's input, to switch on again
         #: (token, private, owner) of what this backend put on the clipboard last
         self._clipboard_mark: tuple[bytes, bool, WindowInfo | None] | None = None
+        #: keyed hash of a text this backend replaced on the clipboard -> (private, owner) it had
+        self._replaced: dict[bytes, tuple[bool, WindowInfo | None]] = {}
+        self._digest_key = os.urandom(16)
         self._out_of_reach: _TimedCache[bool] = _TimedCache(_PROCESS_CACHE_S)
         self._process_names: _TimedCache[str] = _TimedCache(_PROCESS_CACHE_S)
         self._start_apps: list[tuple[str, str]] | None = None
@@ -570,26 +575,34 @@ class WindowsBackend(DesktopBackend):
 
     def get_clipboard_text(self) -> str | None:
         with self._clipboard():
-            if not self._user32.IsClipboardFormatAvailable(win32.CF_UNICODETEXT):
-                return None
-            memory = self._user32.GetClipboardData(win32.CF_UNICODETEXT)
-            source = self._kernel32.GlobalLock(memory) if memory else None
-            if not source:
-                return None
-            try:
-                # bounded by the block size: the text of another program need not be terminated
-                return win32.utf16_until_nul(ctypes.string_at(source, self._kernel32.GlobalSize(memory)))
-            finally:
-                self._kernel32.GlobalUnlock(memory)
+            return self._open_clipboard_text()
+
+    def _open_clipboard_text(self) -> str | None:
+        """The text on the open clipboard; None when there is none."""
+        if not self._user32.IsClipboardFormatAvailable(win32.CF_UNICODETEXT):
+            return None
+        memory = self._user32.GetClipboardData(win32.CF_UNICODETEXT)
+        source = self._kernel32.GlobalLock(memory) if memory else None
+        if not source:
+            return None
+        try:
+            # bounded by the block size: the text of another program need not be terminated
+            return win32.utf16_until_nul(ctypes.string_at(source, self._kernel32.GlobalSize(memory)))
+        finally:
+            self._kernel32.GlobalUnlock(memory)
 
     def set_clipboard_text(self, text: str) -> None:
+        """Put ``text`` on the clipboard, kept out of clipboard history and cloud sync.
+
+        A text this backend replaced earlier comes back exactly as private as it was then:
+        that is how the executor puts the user's text back after a paste.
+        """
         with self._clipboard():
-            if not self._user32.EmptyClipboard():
-                raise BackendError(_CLIPBOARD_FAILED)
+            self._empty_clipboard()
             if not self._put_clipboard(win32.CF_UNICODETEXT, text.encode("utf-16-le", "surrogatepass") + b"\0\0"):
                 raise BackendError(_CLIPBOARD_FAILED)
             self._mark_private()
-            self._mark_own(False, None)
+            self._mark_own(*self._replaced.get(self._digest(text), (False, None)))
 
     def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
         """Whether the clipboard content must not be handed to the model; never raises.
@@ -597,9 +610,10 @@ class WindowsBackend(DesktopBackend):
         Private is content marked as not to be recorded, as password managers do, and content
         whose owner window ``is_protected`` calls protected (the owner is often a hidden window
         of the program that copied: its process is what tells). The assistant's own text
-        carries the same marks for another reason and is not private; what ``restore_clipboard``
-        put back is as private as it was when saved. Content that cannot be examined, because
-        another program keeps the clipboard open, counts as private.
+        carries the same marks for another reason and is not private. Content that this backend
+        puts back is as private as it was before: what ``restore_clipboard`` restores, and a
+        text that ``set_clipboard_text`` writes again after it had replaced it. Content that
+        cannot be examined, because another program keeps the clipboard open, counts as private.
         """
         try:
             with self._clipboard():
@@ -650,10 +664,7 @@ class WindowsBackend(DesktopBackend):
                 total += size
             if not items:
                 return None
-            known = self._own_content()
-            if known is None:
-                known = (self._marked_private(), self._owner_info(self._user32.GetClipboardOwner()))
-            private, owner = known
+            private, owner = self._content_privacy()
         return SavedClipboard(tuple(items), private, owner)
 
     def restore_clipboard(self, saved: SavedClipboard | None) -> None:
@@ -664,14 +675,45 @@ class WindowsBackend(DesktopBackend):
         if saved is None or not saved.items:
             return
         with self._clipboard():
-            if not self._user32.EmptyClipboard():
-                raise BackendError(_CLIPBOARD_FAILED)
+            self._empty_clipboard()
             marks = {self._user32.RegisterClipboardFormatW(name) for name in (*_CLIPBOARD_PRIVACY_FORMATS, _CLIPBOARD_OWN_FORMAT)}
             outcomes = [self._put_clipboard(number, data) for number, data in saved.items if number not in marks]
             if not any(outcomes):
                 raise BackendError(_CLIPBOARD_FAILED)
             self._mark_private()
             self._mark_own(saved.private, saved.owner)
+
+    def _empty_clipboard(self) -> None:
+        """Empty the open clipboard for this backend's content, noting how private the text on it was.
+
+        The executor puts the text that a paste replaced back with ``set_clipboard_text``, and
+        it must come back as private as it was. Kept is a keyed hash of the text, never the
+        text, and only for content that was private or had an owner: the assistant's plain
+        text needs no entry, so a long run of pastes cannot push the user's text out.
+        """
+        text = self._open_clipboard_text()
+        if text is not None:
+            digest = self._digest(text)
+            private, owner = self._content_privacy()
+            self._replaced.pop(digest, None)  # a later copy of the same text decides
+            if private or owner is not None:
+                self._replaced[digest] = (private, owner)
+                while len(self._replaced) > _REPLACED_KEEP:
+                    del self._replaced[next(iter(self._replaced))]
+        if not self._user32.EmptyClipboard():
+            raise BackendError(_CLIPBOARD_FAILED)
+
+    def _digest(self, text: str) -> bytes:
+        """A hash of clipboard text, keyed per process so that it cannot be looked up in a table of common passwords."""
+        readable = text.split("\0", 1)[0]  # what ``get_clipboard_text`` reads of it
+        return hashlib.blake2b(readable.encode("utf-16-le", "surrogatepass"), key=self._digest_key, digest_size=16).digest()
+
+    def _content_privacy(self) -> tuple[bool, WindowInfo | None]:
+        """(private, owner) of the content of the open clipboard, as ``clipboard_is_private`` judges it."""
+        known = self._own_content()
+        if known is None:
+            known = (self._marked_private(), self._owner_info(self._user32.GetClipboardOwner()))
+        return known
 
     def _mark_private(self) -> None:
         """Keep what was just put on the clipboard out of clipboard history and cloud sync; best effort."""
@@ -1001,7 +1043,7 @@ class WindowsBackend(DesktopBackend):
         window = self._user32.WindowFromPoint(win32.POINT(x, y))
         if not window:
             return client.element_at(x, y, 0)
-        return client.element_at(x, y, self._window_pid(window), win_uia.is_chromium_window(self._class_name(window)))
+        return client.element_at(x, y, self._window_pid(window), self._chromium_rect(window))
 
     def focused_element(self) -> ElementInfo | None:
         client = self._uia_client()
@@ -1010,7 +1052,16 @@ class WindowsBackend(DesktopBackend):
         window = self._user32.GetForegroundWindow()
         if not window:
             return client.focused_element(0)
-        return client.focused_element(self._window_pid(window), win_uia.is_chromium_window(self._class_name(window)))
+        return client.focused_element(self._window_pid(window), self._chromium_rect(window))
+
+    def _chromium_rect(self, window: int) -> Rect | None:
+        """Where ``window`` is if a Chromium-based program owns it, for telling its placeholder answer; else None."""
+        if not win_uia.is_chromium_window(self._class_name(window)):
+            return None
+        box = win32.RECT()
+        if not self._user32.GetWindowRect(window, ctypes.byref(box)):
+            return Rect(0, 0, 0, 0)  # gone meanwhile: no element fills it
+        return Rect(box.left, box.top, box.right - box.left, box.bottom - box.top)
 
     def _uia_client(self) -> win_uia.UiaClient | None:
         if self._uia is None and not self._uia_unavailable:
