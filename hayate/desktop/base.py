@@ -93,6 +93,10 @@ class WindowInfo:
     #: Window class: the Win32 class name on Windows ("ConsoleWindowClass"), WM_CLASS on X11
     #: (instance and class, separated by "\0" when a backend reports both); "" if unknown.
     class_name: str = ""
+    #: The window lets what is behind it show through (Windows: a layered window with an alpha
+    #: below 255 or a DWM-transparent one; X11: _NET_WM_WINDOW_OPACITY below full). Such a window
+    #: does not hide a protected window behind it. False when unknown.
+    translucent: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,9 @@ class ElementInfo:
     #: best effort, "" if unknown. The safety policy uses it to tell programs from documents
     #: when Explorer hides file name extensions.
     item_type: str = ""
+    #: The access key (mnemonic) that presses this control, as the accessibility layer reports it
+    #: ("Alt+N", "N"); "" if unknown. A name such as "保存しない(N)" shows it as well.
+    access_key: str = ""
 
 
 class DesktopBackend(ABC):
@@ -219,6 +226,12 @@ class DesktopBackend(ABC):
         """
         return False
 
+    def clipboard_sequence(self) -> int | None:
+        """A number that changes whenever the clipboard content changes (Windows:
+        ``GetClipboardSequenceNumber``), so that the caller can tell whether a copy key really
+        copied something. None when the backend cannot tell (the base implementation)."""
+        return None
+
     # ----------------------------------------------------------------- windows
     @abstractmethod
     def list_windows(self) -> list[WindowInfo]:
@@ -266,6 +279,20 @@ class DesktopBackend(ABC):
     def focused_element(self) -> ElementInfo | None:
         """Accessibility info for the control that has keyboard focus, or None."""
         return None
+
+    def access_key_controls(self) -> list[ElementInfo]:
+        """The controls a letter or Alt+letter can press right now: the buttons, check boxes and
+        menu items of an open menu, or else of the foreground window, each with its name and
+        ``access_key``. For the safety check of access keys; best effort, must return quickly.
+        The base implementation knows none."""
+        return []
+
+    def double_click_limits(self) -> tuple[float, int, int]:
+        """(seconds, width, height): two presses of the left button at most this far apart in
+        time, the second inside a width x height px box around the first, are one double click
+        for the system (Windows: ``GetDoubleClickTime``, ``SM_CXDOUBLECLK``,
+        ``SM_CYDOUBLECLK``). The base implementation gives the Windows defaults."""
+        return (0.5, 4, 4)
 
     # --------------------------------------------------------------- lifecycle
     def close(self) -> None:

@@ -6,10 +6,12 @@ did. Simple "hot spots" make the screen react to clicks, which is enough to test
 detection, the never-click-what-you-have-not-seen rule and the action executor.
 
 For the safety checks it can also play the awkward cases: owned and tool windows that only
-``all_windows`` reports (a password manager's dialog or tray pop-up), window classes, the
-item type of a list entry, a focused control and a Tab order, a clipboard that is marked
-private or owned by another window, things the human does (activating a window, copying),
-and a window that appears, moves or closes right before or right after a capture.
+``all_windows`` reports (a password manager's dialog or tray pop-up), window classes and
+translucent windows, the item type and access key of a control, a focused control and a Tab
+order, the controls an access key can press, a clipboard that is marked private or owned by
+another window (with a sequence number, and an application that copies or not when the agent
+presses a copy key), things the human does (activating a window, copying), and a window that
+appears, moves or closes right before or right after a capture.
 """
 
 from __future__ import annotations
@@ -85,6 +87,16 @@ class FakeBackend(DesktopBackend):
         self.clipboard_private = False
         #: The window that put the current clipboard content there (None: the agent or unknown).
         self.clipboard_owner: WindowInfo | None = None
+        #: What ``clipboard_sequence`` reports: counts every change of the clipboard content.
+        self.clipboard_changes = 0
+        #: What the focused application does when the agent presses Ctrl+C, Ctrl+X or
+        #: Ctrl+Insert (e.g. ``lambda b: b.user_copies("text", owner=window)``); None: it copies
+        #: nothing, as a console does on Ctrl+C or any window without a selection.
+        self.copy_handler: Callable[["FakeBackend"], None] | None = None
+        #: What ``access_key_controls`` reports.
+        self.access_controls: list[ElementInfo] = []
+        #: What ``double_click_limits`` reports.
+        self.double_click: tuple[float, int, int] = (0.5, 4, 4)
         self.list_calls = 0  # list_windows() + all_windows() calls, for tests that count them
 
     # ------------------------------------------------------------- test API
@@ -100,7 +112,7 @@ class FakeBackend(DesktopBackend):
     def add_window(
         self, title: str, rect: Rect, app: str | None = None, *, color: tuple[int, int, int] | None = (255, 255, 255),
         minimized: bool = False, maximized: bool = False, pid: int = 0, class_name: str = "",
-        owned: bool = False, owner: WindowInfo | None = None, activate: bool = True,
+        owned: bool = False, owner: WindowInfo | None = None, activate: bool = True, translucent: bool = False,
     ) -> WindowInfo:
         """Add a window on top of the others.
 
@@ -108,7 +120,8 @@ class FakeBackend(DesktopBackend):
         tooltip that does not take the focus). ``owned`` (implied by ``owner``) makes it a
         dialog, pop-up menu or tool window: ``all_windows`` reports it, ``list_windows`` does
         not. An owned window takes the owner's app name and process unless given others.
-        ``app`` defaults to "app.exe".
+        ``translucent`` marks a window that lets what is behind it show through (the test paints
+        the mixed pixels itself). ``app`` defaults to "app.exe".
         """
         with self._lock:
             self._next_handle += 1
@@ -117,7 +130,7 @@ class FakeBackend(DesktopBackend):
                 app = owner.app if owner is not None else "app.exe"
             if not pid:
                 pid = owner.pid if owner is not None and owner.pid else handle
-            win = WindowInfo(handle, title, app, rect, minimized, maximized, activate, pid, class_name)
+            win = WindowInfo(handle, title, app, rect, minimized, maximized, activate, pid, class_name, translucent)
             rest = [replace(w, foreground=False) for w in self._windows] if activate else list(self._windows)
             self._windows = [win] + rest
             if owned or owner is not None:
@@ -177,6 +190,7 @@ class FakeBackend(DesktopBackend):
             self._clipboard = text
             self.clipboard_private = private
             self.clipboard_owner = owner
+            self.clipboard_changes += 1
 
     def on_capture(self, change: Callable[["FakeBackend"], None], *, after: bool = False, region: Rect | None = None) -> None:
         """Run ``change(self)`` once, at the next capture (of exactly ``region``, when given):
@@ -188,9 +202,11 @@ class FakeBackend(DesktopBackend):
     def add_button(
         self, rect: Rect, name: str, on_click: Callable[["FakeBackend"], None] | None = None, *,
         role: str = "Button", color: tuple[int, int, int] = (0, 103, 192), is_password: bool = False,
-        item_type: str = "", value: str | None = None,
+        item_type: str = "", value: str | None = None, access_key: str = "",
     ) -> ElementInfo:
-        element = ElementInfo(name=name, role=role, rect=rect, value=value, is_password=is_password, item_type=item_type)
+        element = ElementInfo(
+            name=name, role=role, rect=rect, value=value, is_password=is_password, item_type=item_type, access_key=access_key
+        )
         self.fill(rect, color)
         with self._lock:
             self.elements.append(element)
@@ -301,6 +317,10 @@ class FakeBackend(DesktopBackend):
             self.held_keys.append(key)
             if key == "tab":
                 self._move_focus(backwards="shift" in self.held_keys)
+            copies = key in ("c", "x", "insert") and "ctrl" in self.held_keys and "alt" not in self.held_keys
+            handler = self.copy_handler if copies else None
+        if handler is not None:
+            handler(self)
 
     def key_up(self, key: str) -> None:
         with self._lock:
@@ -333,6 +353,7 @@ class FakeBackend(DesktopBackend):
             self._clipboard = text
             self.clipboard_private = False  # the agent's own text now
             self.clipboard_owner = None
+            self.clipboard_changes += 1
             self.events.append(("clipboard", text))
 
     def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
@@ -341,6 +362,10 @@ class FakeBackend(DesktopBackend):
             if self.clipboard_private:
                 return True
         return owner is not None and is_protected is not None and bool(is_protected(owner))
+
+    def clipboard_sequence(self) -> int | None:
+        with self._lock:
+            return self.clipboard_changes
 
     # -------------------------------------------------------------- windows
     def list_windows(self) -> list[WindowInfo]:
@@ -391,6 +416,13 @@ class FakeBackend(DesktopBackend):
     def focused_element(self) -> ElementInfo | None:
         with self._lock:
             return self.focused
+
+    def access_key_controls(self) -> list[ElementInfo]:
+        with self._lock:
+            return list(self.access_controls)
+
+    def double_click_limits(self) -> tuple[float, int, int]:
+        return self.double_click
 
     def close(self) -> None:
         self.closed = True

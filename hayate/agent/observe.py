@@ -34,8 +34,17 @@ _SIGNATURE_DELTA = 24  # grey-level difference that counts as "this pixel change
 SMALL_CHANGE = 0.02
 MAX_WINDOWS_LISTED = 12
 MAX_TITLE = 60
-# Characters that reorder the text around them when it is displayed.
-_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+#: Shell windows that draw live thumbnails of other windows (Windows 11 Task View, Alt+Tab and
+#: Snap Assist; Windows 10 Task View and Alt+Tab; the taskbar's previews; the classic Alt+Tab).
+#: A protected window's content shows inside them, so while a protected window exists they are
+#: blanked out as a whole. Window class names, lower case.
+_SWITCHER_CLASSES = frozenset({"xamlexplorerhostislandwindow", "multitaskingviewframe", "tasklistthumbnailwnd", "taskswitcherwnd"})
+
+
+def _hidden_character(ch: str) -> bool:
+    """Control, format (zero-width, text-direction, Unicode tag ...) and line-separator
+    characters: invisible or misleading when shown, so they are replaced by U+FFFD."""
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
 
 
 def subtract_rect(a: Rect, b: Rect) -> list[Rect]:
@@ -129,10 +138,11 @@ def encode_jpeg(image: Image.Image, quality: int = JPEG_QUALITY) -> bytes:
 
 def short_title(text: str | None, limit: int = MAX_TITLE) -> str:
     """A window title, app name or other text from the screen, made fit for one line of a
-    message: line breaks and runs of white space become one space, control and text-direction
-    characters are shown as U+FFFD, and the text is cut to ``limit`` characters with "…"."""
+    message: line breaks and runs of white space become one space, control characters and
+    invisible format characters (zero-width characters, text-direction marks, Unicode tag
+    characters) are shown as U+FFFD, and the text is cut to ``limit`` characters with "…"."""
     flat = " ".join((text or "").split())
-    flat = "".join("\ufffd" if ch in _BIDI_CONTROLS or unicodedata.category(ch) == "Cc" else ch for ch in flat)
+    flat = "".join("\ufffd" if _hidden_character(ch) else ch for ch in flat)
     limit = max(int(limit), 1)
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
@@ -143,6 +153,10 @@ _short = short_title  # the earlier, private name
 def _unique(rects: list[Rect]) -> list[Rect]:
     """``rects`` without exact repeats, in their order."""
     return list(dict.fromkeys(rects))
+
+
+def _is_switcher(window: WindowInfo) -> bool:
+    return any(part.strip() in _SWITCHER_CLASSES for part in window.class_name.casefold().split("\0"))
 
 
 @dataclass
@@ -280,7 +294,8 @@ class ScreenObserver:
 
     # ------------------------------------------------------------- masking
     def hidden_rects(self, windows: list[WindowInfo], clip: Rect) -> list[Rect]:
-        """Visible parts of protected windows inside ``clip``."""
+        """Visible parts of protected windows inside ``clip``. A translucent window in front
+        does not hide them: they show through it."""
         out: list[Rect] = []
         in_front: list[Rect] = []
         for w in windows:  # front-most first
@@ -288,7 +303,7 @@ class ScreenObserver:
                 continue
             if self.policy.is_blocked_window(w):
                 out.extend(visible_parts(w.rect, in_front, clip))
-            else:
+            elif not w.translucent:
                 in_front.append(w.rect)
         return out
 
@@ -297,9 +312,11 @@ class ScreenObserver:
 
         ``everything`` (``all_windows``) is searched for protected windows, so a dialog or
         pop-up of a protected app is found even when its main window is minimised. Only the
-        application windows of ``listed`` count as covering one: a tool window can be a
+        opaque application windows of ``listed`` count as covering one: a tool window can be a
         transparent overlay across the whole screen. The rule over ``listed`` alone
         (``hidden_rects``) is applied as well, so this never blanks out less than it did.
+        While any protected window exists (minimised or covered included), the shell's task
+        switchers and previews are blanked out as a whole: they draw its live thumbnail.
         """
         out = self.hidden_rects(listed, clip)
         if everything is not listed:
@@ -310,8 +327,14 @@ class ScreenObserver:
                     continue
                 if self.policy.is_blocked_window(w):
                     out.extend(visible_parts(w.rect, in_front, clip))
-                elif w.handle in covering:
+                elif w.handle in covering and not w.translucent:
                     in_front.append(w.rect)
+        if any(self.policy.is_blocked_window(w) for w in everything):
+            for w in everything:
+                if not w.minimized and _is_switcher(w):
+                    shown = w.rect.intersection(clip)
+                    if shown is not None:
+                        out.append(shown)
         return _unique(out)
 
     def protected_rects(self, region: Rect) -> list[Rect]:
@@ -330,10 +353,12 @@ class ScreenObserver:
         """Whether a screenshot taken now would blank out this physical point as protected.
 
         That is: the point is in a window of a protected app (its dialogs and pop-ups
-        included) and no application window in front of it covers the point; our own windows
-        are ignored. A tool window or another app's dialog in front does not count as
-        covering, the same as in the screenshot. For the executor's checks of where a click,
-        scroll or drag lands.
+        included) and no opaque application window in front of it covers the point, or the
+        point is in a task switcher or preview of the shell while a protected window exists
+        (it shows that window's thumbnail); our own windows are ignored. A tool window, a
+        translucent window or another app's dialog in front does not count as covering, the
+        same as in the screenshot. For the executor's checks of where a click, scroll or drag
+        lands.
         """
         return bool(self.protected_rects(Rect(int(x), int(y), 1, 1)))
 

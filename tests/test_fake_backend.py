@@ -110,3 +110,57 @@ def test_window_list_calls_are_counted():
     fb.list_windows()
     fb.all_windows()
     assert fb.list_calls == 2
+
+
+def test_setting_the_clipboard_ends_a_private_copy():
+    fb = FakeBackend(800, 600)
+    fb.user_copies("pw", private=True)
+    assert fb.clipboard_is_private()
+    fb.set_clipboard_text("the agent's own text")
+    assert not fb.clipboard_is_private()
+
+
+def test_the_clipboard_sequence_counts_every_change():
+    fb = FakeBackend(800, 600)
+    start = fb.clipboard_sequence()
+    fb.user_copies("口座番号 1234567")
+    fb.set_clipboard_text("x")
+    assert fb.clipboard_sequence() == start + 2
+    assert DesktopBackend.clipboard_sequence(fb) is None  # base: unknown
+
+
+def test_a_copy_key_copies_only_when_the_application_does():
+    fb = FakeBackend(800, 600)
+    console = fb.add_window("cmd", Rect(0, 0, 400, 300), "cmd.exe", class_name="ConsoleWindowClass")
+    fb.user_copies("the user's text")
+    before = fb.clipboard_sequence()
+    for key in ("ctrl", "c"):
+        fb.key_down(key)
+    for key in ("c", "ctrl"):
+        fb.key_up(key)
+    assert fb.clipboard_sequence() == before and fb.get_clipboard_text() == "the user's text"  # Ctrl+C in a console: interrupt
+    fb.copy_handler = lambda b: b.user_copies("selected text", owner=console)
+    for key in ("ctrl", "insert"):
+        fb.key_down(key)
+    for key in ("insert", "ctrl"):
+        fb.key_up(key)
+    assert fb.clipboard_sequence() == before + 1 and fb.get_clipboard_text() == "selected text"
+    for key in ("ctrl", "alt", "c"):  # Ctrl+Alt+C is not a copy key
+        fb.key_down(key)
+    for key in ("c", "alt", "ctrl"):
+        fb.key_up(key)
+    assert fb.clipboard_sequence() == before + 1
+
+
+def test_access_key_controls_double_click_limits_and_translucent_windows():
+    fb = FakeBackend(800, 600)
+    assert DesktopBackend.access_key_controls(fb) == [] and fb.access_key_controls() == []
+    dont = fb.add_button(Rect(10, 10, 80, 20), "保存しない(N)", access_key="Alt+N")
+    fb.access_controls = [dont]
+    assert fb.access_key_controls() == [dont] and dont.access_key == "Alt+N"
+    assert DesktopBackend.double_click_limits(fb) == (0.5, 4, 4) == fb.double_click_limits()
+    fb.double_click = (0.4, 8, 8)
+    assert fb.double_click_limits() == (0.4, 8, 8)
+    terminal = fb.add_window("PowerShell", Rect(0, 0, 400, 300), "WindowsTerminal.exe", translucent=True)
+    assert terminal.translucent and fb.list_windows()[0].translucent
+    assert not fb.add_window("メモ帳", Rect(0, 0, 10, 10), "notepad.exe").translucent
