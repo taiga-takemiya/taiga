@@ -98,7 +98,7 @@ class Timing:
     #: a reaction that was already on the screen at the first look of that wait (a menu or a
     #: dialog that closed at the click) may be only the start: the wait goes on this long after
     #: that look, for what the click opens next
-    react_quiet: float = 0.3
+    react_quiet: float = 0.25
     #: a black screen is looked at once more after this long before the batch stops: a locked
     #: screen stays black, a fade through black does not
     blank_recheck: float = 0.6

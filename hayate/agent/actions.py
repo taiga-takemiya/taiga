@@ -581,6 +581,11 @@ def parse_action(item: Any, index: int) -> Action:
         if not isinstance(direction, str) or direction.strip().lower() not in _DIRECTIONS:
             raise ActionError(f"action {index}: `scroll_direction` must be up, down, left or right")
         direction = direction.strip().lower()
+        for name in _CLICK_COUNT_NAMES:
+            if name != "clicks" and _given(item, name):  # pyautogui's `clicks` is read below
+                raise ActionError(
+                    f"action {index}: scroll takes the number of wheel clicks as `scroll_amount`, not `{name}`"
+                )
         amount_name = next((name for name in ("scroll_amount", "amount") if _given(item, name)), None)
         amount = _number(item, ("scroll_amount", "amount"), None, index)
         if amount is not None and (amount != int(amount) or amount < 1):
@@ -627,6 +632,12 @@ def parse_action(item: Any, index: int) -> Action:
             if len(keys) > 1:
                 return Action(kind, text=text, keys=tuple(keys), repeat=int(repeat), limited_from=limited_from)
             return Action(kind, text=text, combo=combo, repeat=int(repeat), limited_from=limited_from)
+        for name in ("repeat", "presses"):
+            if _given(item, name) and _finite(item[name]) != 1:
+                raise ActionError(
+                    f"action {index}: hold_key holds the key down once, for `duration` seconds, so it takes no "
+                    f"`{name}`; to press a key several times, send key with `repeat`"
+                )
         duration = _number(item, ("duration",), None, index)
         if duration is None:
             raise ActionError(f"action {index}: `hold_key` needs `duration` in seconds (at most {MAX_HOLD:g})")
@@ -733,8 +744,10 @@ def _split_key_sequences(actions: list[Action]) -> list[Action]:
             f"the key sequence in action {sequences[0]}" if len(sequences) == 1
             else f"the key sequences in actions {', '.join(sequences[:-1])} and {sequences[-1]}"
         )
+        # counted with the repeat as asked, not as limited to MAX_REPEAT
+        asked = sum(len(a.keys) * int(a.limited_from or a.repeat) if a.keys else 1 for a in actions)
         raise ActionError(
-            f"too many actions in one call ({total} after {where} became one key action per key); "
+            f"too many actions in one call ({asked} after {where} became one key action per key); "
             f"send at most {MAX_ACTIONS}. To press one key several times, use `repeat`."
         )
     out: list[Action] = []
