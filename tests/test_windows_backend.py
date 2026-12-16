@@ -24,9 +24,9 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterator
 
 import pytest
-from PySide6.QtCore import QMimeData, QPoint, Qt
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from hayate.desktop import win32
 from hayate.desktop.base import BackendError, Rect, UserInput, WindowInfo
@@ -699,6 +699,38 @@ def test_a_picture_on_the_clipboard_survives_a_paste_of_the_assistants_text(back
         assert user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(name)), name
 
 
+def test_the_clipboard_tells_protected_content_from_the_assistants_own(backend, worker, app, keep_clipboard):
+    worker.call(backend.set_clipboard_text, "the assistant's text")
+    assert worker.call(backend.clipboard_is_private) is False  # although it carries the markers of private content
+    assert worker.call(backend.clipboard_is_private, lambda window: True) is False
+
+    app.clipboard().setText("copied in this process")
+    wait_until(lambda: worker.call(backend.get_clipboard_text) == "copied in this process", "Qt's copy on the clipboard")
+    owners: list[WindowInfo] = []
+
+    def ours(window: WindowInfo) -> bool:
+        owners.append(window)
+        return window.pid == os.getpid()
+
+    assert worker.call(backend.clipboard_is_private) is False
+    assert worker.call(backend.clipboard_is_private, ours) is True
+    note(f"Clipboard owner after a copy in Qt: class {owners[0].class_name!r} of {owners[0].app!r}")
+
+    marked = QMimeData()
+    marked.setText("hunter2")
+    marked.setData('application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"', QByteArray(b"\0\0\0\0"))
+    app.clipboard().setMimeData(marked)
+    wait_until(lambda: worker.call(backend.get_clipboard_text) == "hunter2", "the marked copy on the clipboard")
+    assert worker.call(backend.clipboard_is_private) is True
+
+    saved = worker.call(backend.save_clipboard)
+    worker.call(backend.set_clipboard_text, "pasted by the assistant")
+    assert worker.call(backend.clipboard_is_private) is False
+    worker.call(backend.restore_clipboard, saved)
+    assert worker.call(backend.get_clipboard_text) == "hunter2"
+    assert worker.call(backend.clipboard_is_private) is True  # put back exactly as private as it was
+
+
 # ----------------------------------------------------------------------------- windows
 def test_windows_are_listed_described_and_brought_to_the_front(backend, worker, make_window):
     tag = uuid.uuid4().hex[:8]
@@ -714,7 +746,7 @@ def test_windows_are_listed_described_and_brought_to_the_front(backend, worker, 
     assert [window.handle for window in listed] == [second_handle, first_handle]  # front-most first
     assert [window.foreground for window in listed] == [True, False]
     for info, window in zip(listed, (second, first)):
-        assert info.title == window.windowTitle()
+        assert info.title == window.windowTitle() and "QWindow" in info.class_name
         assert info.pid == os.getpid() and info.app.lower() in own_names
         assert not info.minimized and not info.maximized
         client, ratio = screen_rect(window), window.screen().devicePixelRatio()
@@ -741,6 +773,33 @@ def test_windows_are_listed_described_and_brought_to_the_front(backend, worker, 
 
     assert worker.call(backend.focus_window, 0) is False
     assert worker.call(backend.focus_window, 0x7FFFFFF0) is False  # no such window
+
+
+def test_all_windows_also_lists_dialogs_and_tool_windows(backend, worker, make_window):
+    main = make_window(Recorder())
+    dialog = QDialog(main)  # owned by the main window
+    dialog.setWindowTitle(f"hayate-check dialog {uuid.uuid4().hex[:8]}")
+    tool = QWidget(None, Qt.WindowType.Tool)
+    tool.setWindowTitle(f"hayate-check tool {uuid.uuid4().hex[:8]}")
+    try:
+        for window, position in ((dialog, (80, 80)), (tool, (520, 80))):
+            window.resize(240, 120)
+            window.move(*position)
+            window.show()
+            wait_until(lambda: window.windowHandle() is not None and window.windowHandle().isExposed(), "a window to appear")
+        handles = {int(main.winId()), int(dialog.winId()), int(tool.winId())}
+        assert [w.handle for w in worker.call(backend.list_windows) if w.handle in handles] == [int(main.winId())]
+        everything = [w for w in worker.call(backend.all_windows) if w.handle in handles]
+        assert {w.handle for w in everything} == handles
+        listed = worker.call(backend.list_windows)
+        for info in everything:
+            assert info.pid == os.getpid() and info.app and "QWindow" in info.class_name and info.rect.area, info
+        assert [w for w in everything if w.handle == int(main.winId())] == [w for w in listed if w.handle == int(main.winId())]
+        note("all_windows: " + ", ".join(f"{w.title!r} ({w.class_name})" for w in everything))
+    finally:
+        dialog.close()
+        tool.close()
+        tool.deleteLater()
 
 
 # ------------------------------------------------------------------------------- shell
@@ -879,6 +938,56 @@ def test_the_first_look_at_a_freshly_opened_browser_page_finds_its_button(backen
 
 
 # -------------------------------------------------------------------------- privileges
+def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp_path):
+    folder = tmp_path / f"hayate-check-{uuid.uuid4().hex[:8]}"
+    folder.mkdir()
+    (folder / "tool.bat").write_text("@echo off\r\n", encoding="ascii")
+    (folder / "notes.txt").write_text("notes\r\n", encoding="ascii")
+    before = {window.handle for window in worker.call(backend.list_windows)}
+    subprocess.Popen(["explorer.exe", str(folder)])
+
+    def explorer() -> WindowInfo | None:
+        listed = worker.call(backend.list_windows)
+        return next((w for w in listed if w.handle not in before and w.title == folder.name), None)
+
+    window = wait_until(explorer, "the Explorer window", timeout=30)
+    try:
+        worker.call(backend.focus_window, window.handle)
+
+        def find(name: str) -> tuple[int, int, int, int] | None:
+            """The box of the list entry called ``name``, found with the backend's own UI Automation client."""
+            automation = backend._uia_client()._automation
+            try:
+                condition = automation.CreateAndCondition(
+                    automation.CreatePropertyCondition(30003, 50007),  # UIA_ControlTypePropertyId: ListItem
+                    automation.CreatePropertyCondition(30005, name),  # UIA_NamePropertyId
+                )
+                element = automation.ElementFromHandle(window.handle).FindFirst(4, condition)  # TreeScope_Descendants
+                if not element:
+                    return None
+                box = element.CurrentBoundingRectangle
+                return (box.left, box.top, box.right, box.bottom) if box.right > box.left else None
+            except Exception:  # Explorer is still filling the folder
+                return None
+
+        def entry() -> tuple[int, int, int, int] | None:
+            return worker.call(find, "tool") or worker.call(find, "tool.bat")  # extensions hidden or shown
+
+        left, top, right, bottom = wait_until(entry, "the entry of tool.bat", timeout=20)
+        middle = (top + bottom) // 2
+        spots = {"icon": left + 8, "name": left + 40, "middle": (left + right) // 2}
+        answers = {spot: worker.call(backend.element_at, x, middle) for spot, x in spots.items()}
+        note("Explorer, entry of tool.bat: " + "; ".join(
+            f"{spot}: {found.role if found else None} {found.name if found else ''!r} type {found.item_type if found else ''!r}"
+            for spot, found in answers.items()
+        ))  # fmt: skip
+        for spot, found in answers.items():
+            assert found is not None and found.role == "ListItem" and found.item_type, (spot, found)
+            assert found.name in ("tool", "tool.bat"), (spot, found)
+    finally:
+        close_window(window.handle)
+
+
 def test_the_backend_knows_its_privileges_and_its_desktop(backend, worker):
     is_admin = bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
     assert backend._elevated is is_admin
