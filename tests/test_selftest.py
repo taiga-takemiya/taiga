@@ -165,6 +165,15 @@ def test_full_run_on_the_demo_desktop(store, backend, no_cli):
     assert all(check.hint for check in checks.values() if check.status == "fail")
 
 
+def test_a_missing_claude_code_on_an_arm_pc_is_not_sent_to_the_installer(store, backend, no_cli, monkeypatch):
+    from hayate import strings as S
+
+    assert by_name(run_selftest(store=store))[T.CHECK_CLI].hint == T.HINT_CLI
+    monkeypatch.setattr(auth, "no_cli_for_this_cpu", lambda: True)  # an Arm Python on Windows
+    check = by_name(run_selftest(store=store))[T.CHECK_CLI]
+    assert check.status == "fail" and check.hint == S.CLI_NOT_FOR_THIS_PC
+
+
 def test_the_self_test_never_touches_the_desktop(store, backend, no_cli):
     run_selftest(store=store)
     assert backend.events == []  # no pointer move, click, key or scroll

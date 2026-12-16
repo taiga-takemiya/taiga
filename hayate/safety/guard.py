@@ -23,12 +23,17 @@ While the user holds the talk key (``hold_for_user()`` .. ``release_user_hold()`
 agent's input waits: ``check()``, which the worker calls before every key and button press
 and every pointer move, blocks until the key comes up, so no agent click arrives together
 with the held Ctrl+Alt. A stop or the end of the request still ends the wait at once, and
-Esc and the pointer stay watched. A press already under way finishes (``sleep()`` does not
-wait), and a release that was never reported ends the hold after ``USER_HOLD_LONGEST``.
+Esc and the pointer stay watched; a release that was never reported ends the hold after
+``USER_HOLD_LONGEST``. What the agent is in the middle of is finished first: whoever injects
+the input sets ``pressing``, true while it holds a key or a button or is between the presses
+of a double click, and ``check()`` does not wait then (a drag ends where it was meant to,
+not with the button held for the whole hold). ``sleep()`` never waits for the hold. Without
+``pressing`` the guard cannot tell, and every ``check()`` waits, inside a gesture too.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from contextlib import contextmanager
@@ -66,6 +71,10 @@ class RunGuard:
         self._interval = interval
         self._escape_grace = escape_grace
         self.on_stop = on_stop
+        #: Set by whoever injects the input (called on its thread, from ``check()``): true while
+        #: the agent holds a key or a button, or is between the presses of a double click.
+        #: The talk-key hold lets it finish that before it waits.
+        self.pressing: Callable[[], bool] | None = None
 
         self._lock = threading.Lock()
         self._wake = threading.Event()  # set when a stop was requested (wakes sleepers)
@@ -131,10 +140,17 @@ class RunGuard:
         """The user pressed the talk key: the agent's next input waits until it comes up.
 
         Belongs to the key, not to a request: it lasts across the start and end of
-        requests, until ``release_user_hold()`` or, if that never comes, ``longest`` seconds.
+        requests, until ``release_user_hold()`` or, if that never comes, ``longest`` seconds
+        (never more than ``USER_HOLD_LONGEST``; a length that is no number means that).
         """
+        try:
+            seconds = float(longest)
+        except (TypeError, ValueError, OverflowError):  # OverflowError: an int beyond the float range
+            seconds = USER_HOLD_LONGEST
+        if not math.isfinite(seconds):
+            seconds = USER_HOLD_LONGEST
         with self._lock:
-            self._held_until = time.monotonic() + max(longest, 0.0)
+            self._held_until = time.monotonic() + min(max(seconds, 0.0), USER_HOLD_LONGEST)
 
     def release_user_hold(self) -> None:
         """The talk key came up: the agent's input goes on."""
@@ -221,11 +237,16 @@ class RunGuard:
     def check(self) -> None:
         """Raise ``RunStopped`` if the run was stopped, or is over.
 
-        While the user holds the talk key, wait for it to come up first (see the module notes).
+        While the user holds the talk key, wait for it to come up first, unless the agent is
+        in the middle of a press (``pressing``); see the module notes.
         """
         self._raise_if_over()
-        if self._held_until is not None:
+        if self._held_until is not None and not self._mid_press():
             self._wait_for_user()
+
+    def _mid_press(self) -> bool:
+        pressing = self.pressing
+        return pressing is not None and bool(pressing())
 
     def sleep(self, seconds: float) -> None:
         """Sleep that ends at once (raising) when the run is stopped.

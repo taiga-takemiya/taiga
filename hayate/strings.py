@@ -230,6 +230,10 @@ CONFIRM_SEND_MAIL_DETAIL = "「{window}」で、作成中のメールを送信�
 BLANK_IDEOGRAPHIC_SPACE = "全角スペース"
 BLANK_OTHER = "特殊な空白"
 INPUT_BLANKS_NOTE = "【全角スペース】【特殊な空白】は、行の始めや終わりにある、画面では見えない空白の文字です。"
+# F5: a key that may press a button or choose a menu entry by its access key, while what it presses could not be read.
+CONFIRM_KEY_UNKNOWN = "{key} キーを押します"
+CONFIRM_KEY_UNKNOWN_BUTTON_DETAIL = "「{window}」で {key} キーを押します。このキーでどのボタンが押されるかを読み取れませんでした。"
+CONFIRM_KEY_UNKNOWN_ENTRY_DETAIL = "「{window}」で {key} キーを押します。このキーでメニューのどの項目が選ばれるかを読み取れませんでした。"
 # ---- round 2B (executor) ----
 # Shown under a step in the panel when it did not run; the model gets its own English text.
 STEP_DECLINED = "「やめる」が選ばれたため、実行しませんでした"
@@ -240,6 +244,7 @@ STEP_DRAG_CANCELLED = "ドラッグの行き先が変わったため、Esc キ�
 STEP_PROTECTED_OPENED = "保護されたアプリが前面に出たため、ここで止めました"
 STEP_SCREEN_CHANGED = "画面が変わっていたため、押しませんでした"
 STEP_LOOK_AGAIN = "画面が変わったため、続きは新しい画面を確かめてから行います"
+STEP_NO_NEW_WINDOW = "新しいウィンドウがまだ出ていないため、続きは画面を確かめてから行います"
 # A line of the batch card: what a step types or presses, and the control it goes to.
 CARD_ON = "{what} → {name}"
 # ---- round 2B (session) ----

@@ -191,7 +191,8 @@ async def test_declined_confirmation_runs_nothing():
         result = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}], "confirm": "削除します"})
         assert "Nothing was run" in texts(result)[0]
         assert h.fb.clicks() == []
-        # It comes with a screenshot, which an error result would lose on its way to the model.
+        # It comes with a screenshot: a plain result (Claude Code would pass an error result with
+        # an image on as a plain one anyway, with "This tool call failed." before it).
         assert images(result) and "is_error" not in result
     finally:
         h.close()
@@ -279,7 +280,10 @@ async def test_calls_refused_before_the_handler_count_towards_the_step_limit():
     h = Harness(max_steps=4)
     try:
         h.rt.note_tool_use("q1", T.ASK_USER_TOOL)
-        h.rt.note_tool_result("q1")  # a question is not a step
+        await h.rt.ask_user({"question": "どちらですか？"})
+        h.rt.note_tool_result("q1")  # a question put to the user is not a step
+        assert h.rt.rejected == 0
+        h.clock.now += 1.0
         for n in range(2):  # refused by the SDK: the handler never ran
             h.rt.note_tool_use(f"bad{n}", T.COMPUTER_TOOL)
             h.rt.note_tool_result(f"bad{n}")
@@ -308,16 +312,56 @@ async def test_calls_refused_before_the_handler_count_towards_the_step_limit():
         h.close()
 
 
-async def test_a_model_that_only_sends_calls_the_sdk_refuses_is_stopped():
+@pytest.mark.parametrize("name", [T.COMPUTER_TOOL, T.ASK_USER_TOOL, "mcp__pc__nope"])
+async def test_a_model_that_only_sends_calls_the_sdk_refuses_is_stopped(name):
     h = Harness(max_steps=5)
     try:
         for n in range(1, 20):
-            h.rt.note_tool_use(f"bad{n}", T.COMPUTER_TOOL)
+            h.rt.note_tool_use(f"bad{n}", name)
             h.rt.note_tool_result(f"bad{n}")
             if h.stuck:
                 break
         assert n == 5 + 4  # the limit, then the same three refused calls the handler allows
-        assert h.rt.limit_hit
+        assert h.rt.limit_hit and h.stuck == 1
+        h.rt.note_tool_result(f"bad{n}")  # the same answer seen again: not one more refused call
+        assert h.stuck == 1 and h.rt.rejected == n
+    finally:
+        h.close()
+
+
+async def test_questions_that_never_reach_the_user_count_as_steps():
+    """A question Claude Code refuses (five options: 'Input validation error ... is too long'),
+    an empty one and one that could not be shown take a step; one put to the user does not."""
+    h = Harness(max_steps=5)
+
+    async def broken(question, options):
+        raise RuntimeError("the panel is gone")
+
+    try:
+        h.rt.note_tool_use("asked", T.ASK_USER_TOOL)
+        assert "<user_answer>" in texts(await h.rt.ask_user({"question": "どちらですか？", "options": ["A", "B"]}))[0]
+        h.rt.note_tool_result("asked")
+        assert h.rt.rejected == 0
+        h.rt.note_tool_use("five", T.ASK_USER_TOOL)
+        h.rt.note_tool_result("five")  # refused by the SDK: the handler never ran
+        assert h.rt.rejected == 1
+        h.rt.note_tool_use("empty", T.ASK_USER_TOOL)
+        assert (await h.rt.ask_user({"question": "  "})).get("is_error") is True
+        h.rt.note_tool_result("empty")
+        assert h.rt.rejected == 2
+        h.rt._ask = broken
+        h.rt.note_tool_use("lost", T.ASK_USER_TOOL)
+        assert (await h.rt.ask_user({"question": "続けますか？"})).get("is_error") is True
+        h.rt.note_tool_result("lost")
+        assert h.rt.rejected == 3 and h.questions == [("どちらですか？", ("A", "B"))]
+        h.rt.note_tool_result("asked")  # an answer seen twice counts once
+        assert h.rt.rejected == 3
+        h.clock.now += 1.0
+        for n in range(2):  # two steps are left of the five
+            assert images(await h.rt.computer({"actions": [{"action": "screenshot"}]}))
+            h.clock.now += 1.0
+        refused = await h.rt.computer({"actions": [{"action": "screenshot"}]})
+        assert texts(refused) == [T.MSG_STEP_LIMIT] and h.rt.limit_hit
     finally:
         h.close()
 
@@ -334,8 +378,9 @@ async def test_ask_user_without_an_answer_or_question(h):
     h.answer = None
     result = await h.rt.ask_user({"question": "続けますか？"})
     assert texts(result) == [T.MSG_NO_ANSWER] and not images(result)
-    result = await h.rt.ask_user({"question": "   "})
-    assert "Not asked" in texts(result)[0]
+    for empty in ({"question": "   "}, {"question": ""}, {}, {"question": 7}):
+        result = await h.rt.ask_user(empty)
+        assert texts(result) == ["Not asked: `question` is empty."] and result.get("is_error") is True
     assert len(h.questions) == 1
 
 

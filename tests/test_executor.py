@@ -188,7 +188,7 @@ def test_model_supplied_confirmation_covers_the_risky_click():
     fb.add_button(Rect(400, 300, 120, 40), "送信")
     fb, ex, log, asker, guard = make(fb, answer=True)
     result = ex.run([{"action": "left_click", "coordinate": [450, 320]}], confirm="このメールを送信します")
-    assert fb.clicks() == [(450, 320, "left")]
+    assert fb.clicks() == [(450, 320, "left")] and not result.failed
     assert len(asker.calls) == 1
     title, detail, source = asker.calls[0]
     assert title == "このメールを送信します" and source == "model" and "クリック" in detail
@@ -453,6 +453,8 @@ def test_open_without_a_new_window_stops_the_batch_for_a_look():
     # nothing failed: the rest waits for a look at the new screenshot (C9's wording)
     assert "no new window has appeared yet" in result.lines[0] and result.lines[1].endswith(NOT_EXECUTED_LOOK)
     assert not result.failed
+    finished = log.of(StepFinished)
+    assert finished[0].ok and finished[0].note == S.STEP_NO_NEW_WINDOW
 
 
 def test_open_failure_and_program_confirmation(tmp_path):
@@ -956,6 +958,37 @@ def test_enter_space_and_esc_are_pressed_at_most_three_times():
     assert "at most 3" in result.lines[0] and "at most 3" in result.lines[2] and "at most" not in result.lines[3]
 
 
+def test_a_press_the_user_was_asked_about_is_made_once():
+    """D1: what is done after 「実行する」 is what was shown: one press of Enter on 送信, not three."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("メール", Rect(0, 0, 1000, 800), "mailer.exe")
+    fb.focused = ElementInfo(name="送信", role="Button")
+    fb, ex, log, asker, guard = make(fb)
+    result = ex.run([{"action": "key", "text": "Return", "repeat": 3}])
+    assert len(asker.calls) == 1 and fb.events_of("key_down") == [("key_down", "enter")]
+    assert not result.failed and "pressed once" in result.lines[0]
+
+
+def test_a_run_checks_its_field_again_before_each_chunk_it_types():
+    """W§2 step 5: the focus leaves the password field while it is typed: nothing more goes in."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("ログイン - Google Chrome", Rect(0, 0, 1000, 800), "chrome.exe")
+    fb.focused = ElementInfo(name="パスワード", role="Edit", is_password=True)
+    fb, ex, log, asker, guard = make(fb)
+    typing = fb.type_text
+
+    def typed_then_moved(text):
+        typing(text)
+        fb.focused = ElementInfo(name="検索", role="Edit")  # a pop-up takes the focus meanwhile
+
+    fb.type_text = typed_then_moved
+    secret = "k" * 60
+    result = ex.run([{"action": "type", "text": secret}])
+    assert len(asker.calls) == 1 and fb.typed == [secret[:24]]
+    assert result.failed and "nothing more was typed" in result.lines[0]
+    assert log.of(StepFinished)[-1].note == S.STEP_INPUT_TARGET_CHANGED
+
+
 class TypingBox(FakeBackend):
     """A text box whose value grows as the agent types into it (what UI Automation reads)."""
 
@@ -1045,6 +1078,43 @@ def test_the_console_menu_without_its_entries_asks_at_every_letter_and_shows_the
     assert all(call[0] == S.CONFIRM_TERMINAL_PASTE and "rd /s /q C:\\data⏎" in call[1] for call in asker.calls)
 
 
+MAIN_MENU = [ElementInfo(n, "MenuItem") for n in ("元に戻す(U)", "その他(D)", "プロパティ(P)")]
+MORE_MENU = [ElementInfo(n, "MenuItem") for n in ("名前の変更(M)", "完全に削除(P)")]
+
+
+class Submenu(FakeBackend):
+    """A context menu whose D opens a submenu, where P deletes for good."""
+
+    def type_text(self, text):
+        super().type_text(text)
+        if text == "d" and self.access_controls == MAIN_MENU:
+            self.access_controls = list(MORE_MENU)
+
+
+def test_typing_into_the_field_a_menu_was_opened_on_shows_what_a_paste_would_put_in():
+    """W§3: the focus is still reported in the password field after the right click, so its menu may be
+    open and a letter may choose 貼り付け(P): the question shows the clipboard too."""
+    fb, field, paste = password_form()
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.set_clipboard_text("Xk9!vault")
+    fb.focused = field
+    result = ex.run([{"action": "right_click", "coordinate": at(ex, field.rect)}, {"action": "type", "text": "p"}])
+    assert len(asker.calls) == 1 and "Xk9!vault" in asker.calls[0][1]
+    assert fb.typed == [] and "declined" in result.lines[1]
+
+
+def test_letters_typed_into_a_menu_are_checked_one_by_one_against_the_menu_as_it_is_then():
+    """W§3: P is checked after D opened the submenu, where it is 完全に削除, not プロパティ."""
+    fb = Submenu(1000, 800)
+    fb.add_window("メモ - メモ帳", Rect(0, 0, 1000, 800), "notepad.exe")
+    area = fb.add_button(Rect(100, 100, 600, 400), "テキスト エディター", role="Pane", color=(255, 255, 255))
+    fb.access_controls = list(MAIN_MENU)
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    result = ex.run([{"action": "right_click", "coordinate": at(ex, area.rect)}, {"action": "type", "text": "dp"}])
+    assert len(asker.calls) == 1 and "完全に削除" in asker.calls[0][0] + asker.calls[0][1]
+    assert fb.typed == ["d"] and "declined" in result.lines[1]
+
+
 def password_form():
     fb = FakeBackend(1000, 800)
     fb.add_window("ログイン - Google Chrome", Rect(0, 0, 1000, 800), "chrome.exe")
@@ -1085,6 +1155,17 @@ def test_the_menu_target_lasts_while_the_batch_goes_on_in_the_menu_and_no_longer
     ex.run([{"action": "right_click", "coordinate": at(ex, field.rect)}])
     ex.run([{"action": "key", "text": "p"}])
     assert asker.calls == []
+
+
+def test_a_menu_opened_by_holding_its_key_keeps_its_target_for_the_next_key():
+    """W§3: Shift+F10 held in the password field opens the field's menu, so the P after it may paste there."""
+    fb, field, paste = password_form()
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.set_clipboard_text("Xk9!vault")
+    fb.focused = field
+    result = ex.run([{"action": "hold_key", "text": "shift+f10", "duration": 0.01}, {"action": "key", "text": "p"}])
+    assert len(asker.calls) == 1 and asker.calls[0][0] == S.CONFIRM_PASSWORD_PASTE and "Xk9!vault" in asker.calls[0][1]
+    assert [e[1] for e in fb.events_of("key_down")] == ["shift", "f10"] and "declined" in result.lines[1]
 
 
 def explorer_with_program():
@@ -1144,6 +1225,25 @@ def test_the_models_card_names_the_control_an_access_key_presses():
     fb, ex, log, asker, guard = make(fb, answer=True)
     ex.run([{"action": "key", "text": "alt+n"}], confirm="保存せずに閉じます")
     assert [call[2] for call in asker.calls] == ["model"] and "保存しない(N)" in asker.calls[0][1]
+
+
+def test_an_access_key_asks_when_its_controls_cannot_be_read():
+    """W§4 with the backend's "not known" (None, or a search that fails): the key may press anything."""
+    fb = FakeBackend(1000, 800)
+    fb.add_window("メモ帳", Rect(0, 0, 600, 400), "notepad.exe")
+    fb.access_controls = None
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    result = ex.run([{"action": "key", "text": "alt+n"}])
+    assert len(asker.calls) == 1 and fb.events_of("key_down") == [] and "declined" in result.lines[0]
+
+    def failing():
+        raise RuntimeError("UI Automation did not answer")
+
+    fb.access_controls = []
+    fb.access_key_controls = failing
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "alt+n"}])
+    assert len(asker.calls) == 1 and fb.events_of("key_down") == []
 
 
 # ---- W§5: two clicks that make a double click (S8, BYP-13) ----
@@ -1520,6 +1620,24 @@ def test_open_that_only_changes_the_title_of_the_active_window_ends_the_batch():
     assert result.lines[1].endswith(NOT_EXECUTED_LOOK) and fb.typed == [] and not result.failed
 
 
+def test_open_while_our_panel_has_the_focus_compares_with_the_app_the_user_was_in():
+    """S18 with our panel in front: the browser the user was in shows a new tab, which is no new
+    window: the batch ends for a look instead of typing into a page that may not be there yet."""
+    fb = FakeBackend(1000, 800)
+    browser = fb.add_window("ホーム - Google Chrome", Rect(0, 0, 1000, 800), "chrome.exe")
+    fb.add_window("Hayate", Rect(700, 500, 300, 300), "hayate.exe", pid=4242)  # our panel, in front
+
+    def new_tab(b, target):
+        b.user_activates_window(browser.handle)
+        b.set_title(browser.handle, "Example Domain - Google Chrome")
+
+    fb.open_handler = new_tab
+    fb, ex, log, asker, guard = make(fb)
+    result = ex.run([{"action": "open", "text": "https://example.com"}, {"action": "type", "text": "query"}])
+    assert "is now shown in the active window" in result.lines[0] and result.lines[1].endswith(NOT_EXECUTED_LOOK)
+    assert fb.typed == [] and not result.failed
+
+
 def test_open_shown_in_the_active_window_is_seen_without_the_long_wait():
     """C9: Settings is in front and shows the page asked for; its title stays."""
     timing = Timing(**{**vars(Timing.instant()), "open_wait": 4.0, "open_poll": 0.02})
@@ -1642,3 +1760,50 @@ def test_a_left_mouse_down_without_its_release_is_refused_before_anything_runs()
     fb, ex, log, asker, guard = make()
     result = ex.run([{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"}])
     assert result.failed and result.lines[0].startswith("Nothing was run:") and fb.events == []
+
+
+class Timed(FakeBackend):
+    """Notes when each button went down and up and each key went down."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.times = []
+        self.on_up = None
+
+    def mouse_down(self, button="left"):
+        super().mouse_down(button)
+        self.times.append(("down", time.monotonic()))
+
+    def mouse_up(self, button="left"):
+        super().mouse_up(button)
+        self.times.append(("up", time.monotonic()))
+        if self.on_up is not None:
+            self.on_up()
+
+    def key_down(self, key):
+        super().key_down(key)
+        self.times.append((key, time.monotonic()))
+
+
+def test_the_talk_key_hold_lets_a_double_click_under_way_finish_first():
+    """The guard's talk-key hold (round 2B, Y) waits before the agent's next input, but a press under
+    way is finished first: the executor tells the guard (guard.pressing)."""
+    fb, ex, log, asker, guard = make(Timed(1000, 800))
+    if not hasattr(guard, "hold_for_user"):
+        pytest.skip("this guard has no talk-key hold")
+    released = []
+
+    def talk_key_pressed():
+        fb.on_up = None
+        guard.hold_for_user(5.0)  # right after the first press of the double click
+        timer = threading.Timer(0.3, lambda: (released.append(time.monotonic()), guard.release_user_hold()))
+        timer.daemon = True
+        timer.start()
+
+    fb.on_up = talk_key_pressed
+    result = ex.run([{"action": "double_click", "coordinate": [100, 100]}, {"action": "key", "text": "a"}])
+    assert not result.failed and released
+    (_, down1), (_, up1), (_, down2), (_, up2) = [t for t in fb.times if t[0] in ("down", "up")]
+    a_down = next(t for kind, t in fb.times if kind == "a")
+    assert down2 - up1 < 0.2  # the second press of the double click did not wait for the talk key
+    assert a_down >= released[0]  # the next action did

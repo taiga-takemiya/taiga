@@ -134,7 +134,10 @@ SESSION_ENV = {
     "CLAUDE_CODE_DISABLE_FAST_MODE": "1",  # fast mode is billed outside the plan
     "DISABLE_TELEMETRY": "1",  # no usage statistics (this also turns feature-flag evaluation off)
     "DISABLE_ERROR_REPORTING": "1",  # no crash reports, which can carry parts of the conversation
-    "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",  # the user's requests stay out of ~/.claude/history.jsonl
+    # Belt and braces: it keeps the transcript out of ~/.claude/projects, which
+    # --no-session-persistence already does; in SDK mode Claude Code (2.1.348) writes no
+    # ~/.claude/history.jsonl with or without it.
+    "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
 }
 
 
@@ -261,6 +264,22 @@ def _awake_clock() -> Callable[[], float]:
 _awake = _awake_clock()
 
 
+def _boot_id() -> str:
+    """This boot's identifier, which moving the PC's clock does not change; "" where there is none.
+
+    Linux has one. Windows has no documented equivalent (its boot time moves with the clock, so
+    a moved clock and a restart look alike there): a hold kept over a restart then goes by the
+    PC's clock alone.
+    """
+    if not sys.platform.startswith("linux"):
+        return ""
+    try:
+        text = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return ""
+    return text if 0 < len(text) <= 64 else ""
+
+
 async def _user_message(text: str, jpeg: bytes) -> AsyncIterator[dict[str, Any]]:
     yield {
         "type": "user",
@@ -368,15 +387,29 @@ class _Hold:
     model: str = ""
     usage: dict[str, Any] = field(default_factory=dict)  # the UsageChanged the panel shows meanwhile
 
-    def kept(self) -> dict[str, Any]:
-        return {"until": self.until, "reset_known": self.reset_known, "model": self.model, "usage": self.usage}
+    def kept(self, boot: str = "") -> dict[str, Any]:
+        entry = {"until": self.until, "reset_known": self.reset_known, "model": self.model, "usage": self.usage}
+        if boot:  # the end on _awake() means something only within the same boot (see restored)
+            entry.update(boot=boot, deadline=self.deadline)
+        return entry
 
     @classmethod
-    def restored(cls, entry: Any, now: float, clock: float) -> _Hold | None:
-        """A hold as kept in the work folder; None when it is over, not believable or broken."""
+    def restored(cls, entry: Any, now: float, clock: float, boot: str = "") -> _Hold | None:
+        """A hold as kept in the work folder; None when it is over, not believable or broken.
+
+        Kept in the same boot (``boot``), its end on ``_awake()`` still holds: the PC's clock
+        moved while Hayate was closed does not end it early. It ends at the later of the two
+        ends, as ``_note_clock_jump`` has it while Hayate runs.
+        """
         if not isinstance(entry, dict):
             return None
         until, model, usage = _number(entry.get("until")), entry.get("model"), entry.get("usage")
+        known, moved = bool(entry.get("reset_known")), False
+        deadline = _number(entry.get("deadline"))
+        if until is not None and boot and entry.get("boot") == boot and deadline is not None and clock < deadline <= clock + CREDITS_HOLD_LONGEST:
+            later = now + deadline - clock
+            if later > until + 1.0 or until > now + CREDITS_HOLD_LONGEST:
+                until, known, moved = later, False, True  # no longer the reset time Claude Code gave
         if until is None or not now < until <= now + CREDITS_HOLD_LONGEST or not isinstance(model, str) or not isinstance(usage, dict):
             return None
         if usage.get("status") not in ("allowed", "allowed_warning", "rejected"):
@@ -387,9 +420,9 @@ class _Hold:
         if utilization is not None:
             shown["utilization"] = utilization
         reset = _reset_time(usage.get("resets_at"), CREDITS_HOLD_LONGEST)
-        if reset is not None:
+        if reset is not None and not (moved and usage["status"] == "rejected"):  # the hold's own reset moved; the plan's stays
             shown["resets_at"] = reset
-        return cls(until, clock + until - now, bool(entry.get("reset_known")), model, shown)
+        return cls(until, clock + until - now, known, model, shown)
 
 
 class _GaveUp(Exception):
@@ -1443,12 +1476,21 @@ class AgentController:
 
         Gives up (``_GaveUp``) as soon as the turn is stopped, or when the worker has not
         answered within DESKTOP_TIMEOUT; the call itself may still run, or never return.
+        Time the user holds the talk key does not count: the worker waits for that on purpose.
         """
         future = self._worker.submit(fn, *args, **kwargs)
         waiter = asyncio.wrap_future(future)
         stopped = asyncio.ensure_future(turn.stop_event.wait())
+        guard = self._guard
+        deadline = time.monotonic() + DESKTOP_TIMEOUT
         try:
-            await asyncio.wait({waiter, stopped}, timeout=DESKTOP_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+            while not waiter.done() and not stopped.done():
+                if guard is not None and guard.user_hold:
+                    deadline = max(deadline, time.monotonic() + DESKTOP_TIMEOUT)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                await asyncio.wait({waiter, stopped}, timeout=min(left, WATCHDOG_TICK), return_when=asyncio.FIRST_COMPLETED)
         except BaseException:  # the turn itself was cancelled
             waiter.cancel()
             turn.abandoned = future
@@ -1794,7 +1836,8 @@ class AgentController:
                 return
             self._work_dir.mkdir(parents=True, exist_ok=True)
             part = path.with_name(path.name + ".part")
-            part.write_text(json.dumps([hold.kept() for hold in self._holds.values()]), encoding="utf-8")
+            boot = _boot_id()
+            part.write_text(json.dumps([hold.kept(boot) for hold in self._holds.values()]), encoding="utf-8")
             os.replace(part, path)  # never half a file: a broken one would lose the hold
         except OSError as e:
             log.warning("could not keep the usage credits hold in %s: %s", path, e)
@@ -1811,10 +1854,10 @@ class AgentController:
             entries = []
         if not isinstance(entries, list):
             entries = []
-        now, clock = time.time(), _awake()
+        now, clock, boot = time.time(), _awake(), _boot_id()
         for entry in entries:
             try:
-                hold = _Hold.restored(entry, now, clock)
+                hold = _Hold.restored(entry, now, clock, boot)
             except Exception as e:  # a value nobody foresaw: the entry is broken, and goes from the file
                 _log_failure("a kept usage credits hold could not be read", e, logging.WARNING)
                 hold = None

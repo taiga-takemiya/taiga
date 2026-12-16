@@ -336,9 +336,58 @@ def test_a_hold_whose_release_was_missed_ends_by_itself(setup):
     guard.begin_task()
     guard.hold_for_user(longest=0.15)
     started = time.monotonic()
-    guard.check()
+    waiting = Checker(guard)  # on a thread of its own: a hold that never lapsed must not hang the suite
+    assert waiting.finished(1.0) and waiting.passed.is_set()
     assert 0.1 <= time.monotonic() - started < 1.0
     assert not guard.user_hold
+
+
+@pytest.mark.parametrize("longest", [float("nan"), float("inf"), 1e9, 2**80, 10**400, "soon", None])
+def test_a_hold_length_that_is_no_number_or_too_long_means_the_longest(setup, monkeypatch, longest):
+    from hayate.safety import guard as guard_module
+
+    fb, guard, reasons = setup
+    monkeypatch.setattr(guard_module, "USER_HOLD_LONGEST", 0.2)
+    guard.begin_task()
+    guard.hold_for_user(longest)
+    assert guard.user_hold  # it is on, and says so
+    started = time.monotonic()
+    waiting = Checker(guard)
+    assert waiting.finished(2.0) and waiting.passed.is_set() and waiting.raised is None
+    assert 0.15 <= time.monotonic() - started < 1.5  # and it ends after the longest hold, at the latest
+    assert not guard.user_hold
+
+
+def test_a_hold_with_no_length_left_does_not_wait(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.hold_for_user(-5)
+    started = time.monotonic()
+    guard.check()
+    assert time.monotonic() - started < 0.5 and not guard.user_hold
+
+
+def test_what_the_agent_is_in_the_middle_of_is_finished_before_the_hold_pauses_it(setup):
+    fb, guard, reasons = setup
+    held = []  # what the agent holds, as the executor would report it
+    guard.pressing = lambda: bool(held)
+    guard.begin_task()
+    guard.hold_for_user(longest=2.0)  # a check() that waited would wait this long and fail below (not a minute)
+    held.append("left")  # the button of a drag is down
+    started = time.monotonic()
+    guard.check()  # the next move of the drag does not wait
+    assert time.monotonic() - started < 0.5
+    held.clear()  # the drag is over: the next input waits for the key to come up
+    waiting = Checker(guard)
+    time.sleep(0.05)
+    assert waiting.thread.is_alive() and not waiting.passed.is_set()
+    guard.release_user_hold()
+    assert waiting.finished() and waiting.passed.is_set()
+    guard.hold_for_user()
+    held.append("ctrl")
+    guard.cancel()  # a stop still ends what it was in the middle of
+    with pytest.raises(RunStopped):
+        guard.check()
 
 
 def test_a_press_under_way_is_not_lengthened_by_the_hold(setup):
@@ -377,3 +426,49 @@ def test_a_click_waits_for_the_talk_key_to_come_up():
     assert not worker.is_alive()
     assert fb.clicks() == [(300, 200, "left")]
     assert results[0].stopped is None and not results[0].failed
+
+
+def test_a_drag_under_way_ends_where_it_was_meant_to_and_the_next_action_waits():
+    """The talk key goes down while the button of a drag is held: the drag is finished at its
+    drop point (not held down for the whole hold, to be let go wherever the user's pointer
+    is), and the action after it waits for the key to come up."""
+    from hayate.agent.executor import ActionExecutor, Timing
+    from hayate.agent.observe import ScreenObserver
+    from hayate.events import EventLog
+    from hayate.safety.policy import Policy
+
+    fb = FakeBackend(1000, 800)
+    policy = Policy([])
+    guard = RunGuard(fb, interval=0.005, escape_grace=0.05)
+    ex = ActionExecutor(fb, ScreenObserver(fb, policy, quality="max", own_pid=4242), policy, guard, EventLog(), timing=Timing.instant())
+    if getattr(guard, "pressing", None) is None:  # until the executor tells the guard itself
+        guard.pressing = lambda: bool(ex._held_keys or ex._held_buttons)
+    guard.begin_task()
+    ex.begin_task(1)
+    ex.look()
+    mouse_down = fb.mouse_down
+    talked = []
+
+    def press_then_talk(button="left"):
+        mouse_down(button)
+        if not talked:
+            talked.append(True)
+            guard.hold_for_user()  # the user presses the talk key right after the button went down
+
+    fb.mouse_down = press_then_talk
+    results = []
+    actions = [
+        {"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [400, 300]},
+        {"action": "left_click", "coordinate": [600, 500]},
+    ]
+    worker = threading.Thread(target=lambda: results.append(ex.run(actions)), daemon=True)
+    worker.start()
+    assert wait_until(lambda: fb.events_of("up"), 2.0)
+    time.sleep(0.15)
+    assert fb.events_of("up") == [("up", "left", 400, 300)]  # let go at the drop point, at once
+    assert fb.events_of("down") == [("down", "left", 100, 100)] and fb.held_buttons == []  # the click waits
+    guard.release_user_hold()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert fb.events_of("down")[-1] == ("down", "left", 600, 500)
+    assert results[0].stopped is None and not results[0].failed and results[0].executed == 2

@@ -6,7 +6,8 @@ server (the SDK routes the CLI's ``mcp_message`` requests through the same bridg
 Hayate's handler runs, the SDK checks the arguments against COMPUTER_TOOL_SCHEMA
 (``jsonschema.validate`` in ``create_sdk_mcp_server``) and answers a refusal itself as
 "Input validation error: <message>", naming neither the action nor the parameter; such a
-call never reaches ToolRuntime, so it is not counted as a step either. These tests pin
+call never reaches ToolRuntime's handler (the session still counts it as a step, from the
+tool use and its result in the transcript). These tests pin
 which mistakes still end there and which ones reach Hayate's parser, whose answers say
 which action is wrong and what to send instead.
 """

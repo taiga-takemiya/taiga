@@ -429,6 +429,41 @@ def test_focus_returns_to_the_users_app_before_the_first_look(rig):
     assert "メモ帳" in rig.hub.sent_texts[0] and browser.handle != editor.handle
 
 
+def test_a_talk_key_held_as_the_request_starts_is_not_taken_for_a_frozen_desktop(rig, monkeypatch):
+    """The user holds the talk key while the request starts (to add something by voice): giving
+    the focus back waits for the key to come up, and that wait is not the desktop failing."""
+    monkeypatch.setattr(session_module, "DESKTOP_TIMEOUT", 0.3)
+    editor = rig.fb.list_windows()[0]
+    rig.fb.add_window("Hayate", Rect(700, 700, 280, 60), "python.exe", pid=os.getpid(), color=None)
+    assert rig.fb.foreground_window().title == "Hayate"  # the request was typed into the panel
+    guard = rig.controller._guard
+    guard.hold_for_user()
+    rig.script(hello)
+    rig.controller.submit("メモ帳を開いて")
+    time.sleep(1.0)  # three times DESKTOP_TIMEOUT: nothing may have failed meanwhile
+    assert rig.log.of(TaskFinished) == [] and rig.hub.sent_texts == []
+    assert rig.fb.foreground_window().title == "Hayate"  # and nothing was done while the key is down
+    guard.release_user_hold()
+    done = rig.finished()
+    assert done.outcome == "done" and done.summary == "こんにちは"
+    assert rig.fb.foreground_window().handle == editor.handle and len(rig.hub.sent_texts) == 1
+
+
+def test_a_desktop_that_does_not_answer_still_fails_the_request_after_a_hold(rig, monkeypatch):
+    monkeypatch.setattr(session_module, "DESKTOP_TIMEOUT", 0.3)
+    guard = rig.controller._guard
+    started = time.monotonic()
+    guard.hold_for_user(0.8)  # a hold whose release was never reported lapses
+    release = hold_the_desktop(rig)  # and the desktop is stuck as well
+    rig.controller.submit("メモ帳を開いて")
+    done = rig.finished()
+    took = time.monotonic() - started
+    release.set()
+    assert done.outcome == "error" and done.summary == S.DESKTOP_NOT_RESPONDING
+    # Not after DESKTOP_TIMEOUT alone: the hold did not count (looked at every WATCHDOG_TICK).
+    assert 0.8 - session_module.WATCHDOG_TICK <= took < 3.0
+
+
 def test_follow_up_requests_reuse_the_conversation(rig):
     rig.script(hello)
     rig.script(hello)
@@ -1100,6 +1135,30 @@ def test_escape_just_before_the_retry_is_queued_is_reported_as_escape(rig, monke
     assert rig.hub.sent_texts == [] and rig.pressed == [] and len(rig.log.of(TaskFinished)) == 1
 
 
+def test_escape_that_reaches_the_loop_while_the_retry_waits_is_reported_as_escape(rig, monkeypatch):
+    # Esc's own callback runs while the failed request waits to be run again: that callback
+    # drops the retry, and says it was Esc.
+    rig.hub.query_errors.append(ConnectionError("pipe closed"))
+    rig.script(click_ok)
+    after_turn = rig.controller._after_turn
+    left = []
+
+    async def escape_then_take_up(task):
+        if rig.controller._retry is not None:
+            rig.controller._guard.cancel("escape")  # what the guard's thread does on Esc
+            await asyncio.sleep(0)  # its callback runs before the loop takes up the failed request
+            left.append(rig.controller._retry)
+        await after_turn(task)
+
+    monkeypatch.setattr(rig.controller, "_after_turn", escape_then_take_up)
+    rig.controller.submit("OKを押して")
+    done = rig.finished()
+    assert left == [None]  # dropped by the callback, not where it would have been queued
+    assert (done.task_id, done.outcome, done.summary) == (1, "stopped", S.OUTCOME_ESCAPE)
+    rig.idle()
+    assert rig.hub.sent_texts == [] and rig.pressed == [] and len(rig.log.of(TaskFinished)) == 1
+
+
 def test_a_stop_numbered_while_the_request_is_handed_over_winds_the_turn_down_at_once(rig, monkeypatch):
     # Stop is pressed while Claude Code takes the request; its callbacks run only once the loop
     # is free. The turn is wound down before anything from Claude Code is read.
@@ -1694,7 +1753,8 @@ def test_a_call_the_sdk_refused_takes_one_step_of_the_limit(make_rig, monkeypatc
         yield tool_call("bad", actions=[{"action": "click"}])
         yield tool_answer("bad", "Input validation error: 'click' is not one of [...]", is_error=True)
         yield tool_call("question", name="mcp__pc__ask_user", question="?")
-        yield tool_answer("question", "The user answered: はい")  # questions are not steps
+        answer = await rig.hub.runtime.ask_user({"question": "?"})
+        yield tool_answer("question", answer["content"][0]["text"])  # a question put to the user is not a step
         for n in range(5):
             yield tool_call(f"ok{n}", actions=[{"action": "screenshot"}])
             out = await rig.hub.runtime.computer({"actions": [{"action": "screenshot"}]})
@@ -1703,9 +1763,34 @@ def test_a_call_the_sdk_refused_takes_one_step_of_the_limit(make_rig, monkeypatc
         yield assistant("途中までやりました")
 
     rig.controller.submit("やって")
+    question = rig.wait(lambda: rig.log.of(QuestionAsked), what="question")[0]
+    rig.controller.answer_question(question.request_id, "はい")
     done = rig.finished()
     assert [text == tools_module.MSG_STEP_LIMIT for text in seen] == [False, False, False, False, True]
     assert done.outcome == "limit" and done.summary.startswith("途中までやりました") and "5回" in done.summary
+
+
+def test_questions_claude_code_refuses_count_towards_the_step_limit(make_rig):
+    """Five options break the schema: Claude Code answers without asking, every time."""
+    rig = make_rig(max_steps=5).start()
+    sent = []
+
+    @rig.script
+    async def five_options(client):
+        for n in range(1, 30):
+            yield tool_call(f"q{n}", name="mcp__pc__ask_user", question="どれですか？", options=["a", "b", "c", "d", "e"])
+            yield tool_answer(f"q{n}", "Input validation error: ['a', 'b', 'c', 'd', 'e'] is too long", is_error=True)
+            sent.append(n)
+            await asyncio.sleep(0.01)
+            if client._interrupted.is_set():
+                break
+        await client.wait_interrupt()
+
+    rig.controller.submit("やって")
+    done = rig.finished()
+    assert (done.outcome, done.summary) == ("limit", S.OUTCOME_MAX_STEPS.format(n=5))
+    assert sent[-1] == 5 + 4 and rig.log.of(QuestionAsked) == []
+    assert rig.hub.clients[0].interrupts == 1
 
 
 # ---- round 2B: what the panel is told when something fails ------------------------------
@@ -1841,6 +1926,14 @@ def test_the_sdks_own_log_keeps_its_wording_but_not_what_it_quotes(rig):
         ("hayate.sdk", "hayate.sdk Fatal error in message reader"),
         ("hayate.sdk", "hayate.sdk SDK MCP server 'pc' failed (ValueError)"),
     ]
+
+
+def test_what_claude_code_writes_to_stderr_stays_out_of_the_log_file(rig, caplog):
+    # It can quote the conversation; the log file takes INFO and up (debug only with HAYATE_DEBUG=1).
+    caplog.set_level(logging.DEBUG, logger="hayate")
+    rig.hub.clients[0].options.stderr("Error: could not send 'the user's secret request'\n")
+    lines = [r for r in caplog.records if "secret" in r.getMessage()]
+    assert lines and all(r.levelno < logging.INFO for r in lines)
 
 
 @pytest.mark.parametrize("error, expected", [

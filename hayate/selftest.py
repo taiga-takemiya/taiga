@@ -206,12 +206,15 @@ def _cli_version(cli: str) -> str:
 
 
 def _check_cli(ctx: _Context) -> list[Check]:
-    from .agent.auth import auth_status, find_cli
+    from . import strings as S
+    from .agent.auth import auth_status, find_cli, no_cli_for_this_cpu
 
     cli = find_cli()
     if cli is None:
+        # On an Arm Python on Windows the SDK brings no Claude Code: installing again would not help.
+        hint = S.CLI_NOT_FOR_THIS_PC if no_cli_for_this_cpu() else T.HINT_CLI
         return [
-            Check(T.CHECK_CLI, "fail", T.DETAIL_CLI_MISSING, T.HINT_CLI),
+            Check(T.CHECK_CLI, "fail", T.DETAIL_CLI_MISSING, hint),
             Check(T.CHECK_LOGIN, "skip", T.DETAIL_NEEDS_CLI),
         ]
     version = _cli_version(cli)

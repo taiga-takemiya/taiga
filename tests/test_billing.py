@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sys
 import threading
 import time
 
@@ -369,6 +370,92 @@ def test_the_hold_outlasts_a_restart(make_rig):
     assert again.hub.sent_texts == []
 
 
+def test_a_clock_moved_forward_while_hayate_was_closed_does_not_end_the_kept_hold(make_rig, tmp_path, monkeypatch):
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "boot-1")
+    rig = make_rig().start()
+    reset = int(time.time()) + 3 * 3600
+
+    @rig.script
+    async def billed(client):
+        yield credits_report(reset)
+        await client.wait_interrupt()
+
+    rig.controller.submit("一つ目")
+    assert rig.finished(1).outcome == "limit"
+    rig.idle()
+    rig.close()
+    (entry,) = json.loads((tmp_path / "work" / session_module.CREDITS_HOLD_FILE).read_text(encoding="utf-8"))
+    assert entry["boot"] == "boot-1" and 3 * 3600 - 60 < entry["deadline"] - session_module._awake() <= 3 * 3600
+
+    real = time.time
+    monkeypatch.setattr(session_module.time, "time", lambda: real() + 5 * 3600)  # set five hours on meanwhile
+    again = make_rig().start()  # the same work folder, the same boot
+    hold = again.controller._holds[""]
+    assert not hold.reset_known and abs(hold.until - (time.time() + 3 * 3600)) < 60  # the reset, by the awake clock
+    assert again.log.of(UsageChanged)[-1].resets_at is None  # the old reset time is not shown
+    again.controller.submit("二つ目")
+    done = again.finished(1)
+    assert done.outcome == "limit" and again.hub.sent_texts == []
+    assert done.summary == S.CREDITS_HOLD.format(until=S.CREDITS_UNTIL_GUESS.format(time=session_module.clock_text(hold.until)))
+
+
+@pytest.mark.parametrize("wall_left, awake_left, kept_left, known", [
+    (-3600, 3 * 3600, 3 * 3600, False),  # the PC's clock was set on past the reset: the end on the awake clock
+    (10 * 3600, 3 * 3600, 10 * 3600, True),  # set back: the later end, the PC's clock's (as while Hayate runs)
+    (9 * 86400, 3 * 3600, 3 * 3600, False),  # set back further than a hold can last: the end on the awake clock
+    (3 * 3600, 9 * 86400, 3 * 3600, True),  # an end on the awake clock no hold can have is not believed: the PC's clock's
+])
+def test_a_hold_kept_in_the_same_boot_ends_at_the_later_of_its_two_ends(make_rig, tmp_path, monkeypatch, wall_left, awake_left, kept_left, known):
+    monkeypatch.setattr(session_module, "_boot_id", lambda: "boot-1")
+    kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE
+    kept.parent.mkdir(parents=True)
+    reset = int(time.time() + wall_left)
+    kept.write_text(json.dumps([{
+        "until": reset, "reset_known": True, "model": "", "boot": "boot-1", "deadline": session_module._awake() + awake_left,
+        "usage": {"status": "rejected", "limit_type": "five_hour", "resets_at": reset},
+    }]), encoding="utf-8")
+    rig = make_rig().start()
+    hold = rig.controller._holds[""]
+    assert abs(hold.until - (time.time() + kept_left)) < 60 and hold.reset_known is known
+    assert abs(hold.deadline - (session_module._awake() + kept_left)) < 60
+    assert rig.log.of(UsageChanged)[-1].resets_at == (reset if known else None)
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "limit" and rig.hub.sent_texts == []
+
+
+@pytest.mark.parametrize("boot_now, extra", [
+    ("boot-2", {"boot": "boot-1", "deadline": "AWAKE+3h"}),  # another boot: its awake clock means nothing here
+    ("", {"boot": "boot-1", "deadline": "AWAKE+3h"}),  # no boot identifier here (Windows): the PC's clock alone
+    ("boot-1", {}),  # kept by a Hayate that did not keep the awake end
+    ("boot-1", {"boot": "boot-1", "deadline": "NaN"}),
+    ("boot-1", {"boot": "boot-1", "deadline": "AWAKE+9d"}),  # not believable
+    ("boot-1", {"boot": "boot-1", "deadline": "AWAKE-60"}),  # over by the awake clock as well
+    ("boot-1", {"boot": "boot-1", "deadline": "soon"}),
+])
+def test_a_kept_hold_over_by_the_pcs_clock_ends_unless_its_boot_says_otherwise(make_rig, tmp_path, monkeypatch, boot_now, extra):
+    monkeypatch.setattr(session_module, "_boot_id", lambda: boot_now)
+    awake = session_module._awake()
+    values = {"AWAKE+3h": awake + 3 * 3600, "AWAKE+9d": awake + 9 * 86400, "AWAKE-60": awake - 60, "NaN": float("nan")}
+    entry = {"until": time.time() - 60, "reset_known": True, "model": "", "usage": {"status": "rejected", "limit_type": "five_hour"}}
+    entry.update({key: values.get(value, value) for key, value in extra.items()})
+    kept = tmp_path / "work" / session_module.CREDITS_HOLD_FILE
+    kept.parent.mkdir(parents=True)
+    kept.write_text(json.dumps([entry]), encoding="utf-8")
+    rig = make_rig().start()
+    assert rig.controller._holds == {} and not kept.exists()
+    rig.script(hello)
+    rig.controller.submit("やって")
+    assert rig.finished().outcome == "done"
+
+
+def test_there_is_a_boot_identifier_on_linux_only():
+    boot = session_module._boot_id()
+    if sys.platform.startswith("linux"):
+        assert boot and boot == session_module._boot_id()
+    else:
+        assert boot == ""
+
+
 @pytest.mark.parametrize("content", [
     "{not json",
     "[]",
@@ -450,10 +537,10 @@ def test_a_kept_entry_that_cannot_be_read_is_dropped_and_the_others_kept(make_ri
     ]), encoding="utf-8")
     restored = session_module._Hold.restored.__func__
 
-    def fragile(cls, entry, now, clock):
+    def fragile(cls, entry, now, clock, *rest):
         if entry.get("model") == "opus":
             raise OverflowError("a value nobody foresaw")
-        return restored(cls, entry, now, clock)
+        return restored(cls, entry, now, clock, *rest)
 
     monkeypatch.setattr(session_module._Hold, "restored", classmethod(fragile))
     rig = make_rig().start()

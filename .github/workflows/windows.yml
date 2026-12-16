@@ -55,11 +55,13 @@ jobs:
         shell: cmd
         run: .venv\Scripts\python.exe .github\scripts\set_display.py ${{ matrix.display }} > display.txt 2>&1
 
+      # --continue-on-collection-errors: a test file that cannot be imported is reported as an error,
+      # and the other files still run (their failures are listed too).
       - name: Tests
         continue-on-error: true
         timeout-minutes: 20 # a hung test must still leave time for the report
         shell: cmd
-        run: .venv\Scripts\python.exe -m pytest -q -ra --durations=25 --junitxml=report.xml > pytest.txt 2>&1
+        run: .venv\Scripts\python.exe -m pytest -q -ra --continue-on-collection-errors --durations=25 --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Self-test
         continue-on-error: true
@@ -296,7 +298,10 @@ jobs:
       - name: Install Hayate (locked versions)
         run: python -m uv sync --locked --extra dev --extra voice
 
-      # The key names ARCHIVE_URL and the expected files in hayate/voice/models.py.
+      # The key names ARCHIVE_URL and the expected files in hayate/voice/models.py. A downloaded copy
+      # is saved under that key plus this run's number, and the newest saved copy is restored (by the
+      # key's prefix). A restored copy that fails the check is downloaded again and saved as the
+      # newest, so later runs no longer restore the bad one (a cache entry cannot be overwritten).
       - name: Cache key of the speech model
         id: model
         shell: cmd
@@ -307,22 +312,27 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: voice-model
-          key: ${{ steps.model.outputs.key }}
+          key: ${{ steps.model.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.model.outputs.key }}-
 
       - name: Check the restored speech model
         id: check
-        if: steps.cache.outputs.cache-hit == 'true'
+        if: steps.cache.outputs.cache-matched-key != ''
         continue-on-error: true
         shell: cmd
+        env:
+          RESTORED: ${{ steps.cache.outputs.cache-matched-key }}
         run: |
           .venv\Scripts\python.exe .github\scripts\voice_model.py check voice-model > voice-model.txt 2>&1
           set "RESULT=%ERRORLEVEL%"
           type voice-model.txt
+          if not "%RESULT%"=="0" echo ::warning title=Speech model cache::The restored copy %RESTORED% failed the check. It is downloaded again and saved as the newest copy.
           exit /b %RESULT%
 
       - name: Download the speech model (713 MB archive, 160 MB kept)
-        if: steps.cache.outputs.cache-hit != 'true' || steps.check.outcome == 'failure'
-        timeout-minutes: 15
+        id: fetch
+        if: steps.cache.outputs.cache-matched-key == '' || steps.check.outcome == 'failure'
+        timeout-minutes: 10
         shell: cmd
         run: |
           .venv\Scripts\python.exe .github\scripts\voice_model.py fetch voice-model > voice-model.txt 2>&1
@@ -331,20 +341,20 @@ jobs:
           exit /b %RESULT%
 
       - name: Save the speech model
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.fetch.outcome == 'success'
         uses: actions/cache/save@v5
         with:
           path: voice-model
-          key: ${{ steps.model.outputs.key }}
+          key: ${{ steps.model.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Real-model tests (and the real download)
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 12
         shell: cmd
         env:
           HAYATE_VOICE_TEST_MODEL: ${{ github.workspace }}\voice-model
           HAYATE_VOICE_TEST_DOWNLOAD: "1"
-        run: .venv\Scripts\python.exe -m pytest -q -ra tests/test_voice_models.py tests/test_voice_controller.py tests/test_voice_endpoint.py --junitxml=report.xml > pytest.txt 2>&1
+        run: .venv\Scripts\python.exe -m pytest -q -ra --continue-on-collection-errors tests/test_voice_models.py tests/test_voice_controller.py tests/test_voice_endpoint.py --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Report
         if: always()
@@ -376,7 +386,7 @@ jobs:
           set "PYTHONUTF8="
           set "PYTHONIOENCODING="
           .venv\Scripts\python.exe -c "import locale, sys; print('UTF-8 mode:', sys.flags.utf8_mode); print('locale encoding:', locale.getencoding()); print('standard output:', sys.stdout.encoding)" > encoding.txt 2>&1
-          .venv\Scripts\python.exe -m pytest -q -ra --junitxml=report.xml > pytest.txt 2>&1
+          .venv\Scripts\python.exe -m pytest -q -ra --continue-on-collection-errors --junitxml=report.xml > pytest.txt 2>&1
 
       - name: Report
         if: always()

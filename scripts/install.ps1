@@ -15,7 +15,7 @@
     uv の出力は、同じフォルダーの install-log.txt に残します。
 
 .PARAMETER NoVoice
-    音声入力用の部品を入れません（あとから「uv sync --extra voice」で追加できます）。
+    音声入力用の部品を入れません（あとから入れる場合は、-NoVoice を付けずに install.bat をもう一度実行します）。
 
 .PARAMETER NoShortcuts
     ショートカットを作りません。
@@ -758,15 +758,20 @@ function Get-FolderSizeKB {
 
 function Get-UninstallCommand {
     # The entry's command: this folder's uninstall.bat. When the folder is gone (deleted without uninstalling,
-    # or moved), it removes just the entry instead, so that the Uninstall button still clears the list.
+    # or moved), it removes just the entry instead, so that the Uninstall button still clears the list, and
+    # says how to remove the rest: the uninstall.bat of any copy (the moved folder, or a new download) also
+    # removes the shortcuts and the autostart entry of a copy whose folder is gone, and asks about the data.
     # cmd /c drops the first and the last quote and runs the rest as typed:
-    #   if exist "<bat>" ("<bat>") else (echo <message>& "<reg.exe>" delete "<this key>" /f >nul& pause)
+    #   if exist "<bat>" ("<bat>") else (echo <message>& echo <the rest>& "<reg.exe>" delete "<this key>" /f >nul& pause)
+    # The two texts must hold none of the ASCII characters ( ) & | < > ^ % ! " : cmd would read them as its own
+    # syntax. (Full-width （ ） are plain text to cmd.)
     param([string]$UninstallBat)
     $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
     $reg = Join-Path $env:SystemRoot 'System32\reg.exe'
     $key = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hayate'
     $gone = 'ハヤテのフォルダーが見つからないため、「設定」→「アプリ」の登録だけを削除しました。'
-    return ('"{0}" /d /c "if exist "{1}" ("{1}") else (echo {2}& "{3}" delete "{4}" /f >nul& pause)"' -f $cmd, $UninstallBat, $gone, $reg, $key)
+    $rest = 'デスクトップのショートカットなども削除するには、ハヤテのフォルダー（もう一度ダウンロードして展開したものでもかまいません）にある scripts\uninstall.bat を実行してください。'
+    return ('"{0}" /d /c "if exist "{1}" ("{1}") else (echo {2}& echo {3}& "{4}" delete "{5}" /f >nul& pause)"' -f $cmd, $UninstallBat, $gone, $rest, $reg, $key)
 }
 
 function Register-UninstallEntry {
@@ -841,8 +846,11 @@ try {
     if (Test-OpenedFromArchive $RepoRoot) {
         Stop-Install -Title 'ZIP ファイルの中から直接開かれたため、インストールできません。' -Text $ExtractFirst
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'pyproject.toml'))) {
-        Stop-Install "ハヤテのファイルが見つかりません: $RepoRoot`n$ExtractFirst"
+    # uv sync --frozen (step 4) installs exactly what uv.lock lists, so it needs that file as well.
+    foreach ($requiredFile in @('pyproject.toml', 'uv.lock')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $requiredFile))) {
+            Stop-Install "ハヤテのファイルが見つかりません: $(Join-Path $RepoRoot $requiredFile)`n$ExtractFirst"
+        }
     }
     $temp = Find-TempFolder $RepoRoot (Get-TempFolder)
     if ($temp) {
@@ -880,8 +888,10 @@ try {
     $synced = $false
     Push-Location -LiteralPath $RepoRoot
     try {
+        # --frozen: exactly the versions in uv.lock, never resolved again on the user's PC. (The CI runs
+        # uv sync --locked, which fails when uv.lock no longer matches pyproject.toml.)
         if ($voice) {
-            $arguments = @('sync', '--python', $python, '--extra', 'voice')
+            $arguments = @('sync', '--frozen', '--python', $python, '--extra', 'voice')
             Write-Note ('実行: uv ' + ($arguments -join ' '))
             $synced = Invoke-Logged $script:Uv $arguments
             if (-not $synced) {
@@ -892,7 +902,7 @@ try {
             }
         }
         if (-not $synced) {
-            $arguments = @('sync', '--python', $python)
+            $arguments = @('sync', '--frozen', '--python', $python)
             Write-Note ('実行: uv ' + ($arguments -join ' '))
             $synced = Invoke-Logged $script:Uv $arguments
             if (-not $synced) { Stop-UvFailure (Get-FailureKind $script:ToolLines) }

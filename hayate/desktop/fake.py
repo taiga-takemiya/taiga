@@ -98,8 +98,8 @@ class FakeBackend(DesktopBackend):
         #: Ctrl+Insert (e.g. ``lambda b: b.user_copies("text", owner=window)``); None: it copies
         #: nothing, as a console does on Ctrl+C or any window without a selection.
         self.copy_handler: Callable[["FakeBackend"], None] | None = None
-        #: What ``access_key_controls`` reports.
-        self.access_controls: list[ElementInfo] = []
+        #: What ``access_key_controls`` reports; None: "not known" (a search that ran out of time).
+        self.access_controls: list[ElementInfo] | None = []
         #: What ``double_click_limits`` reports.
         self.double_click: tuple[float, int, int] = (0.5, 4, 4)
         self.list_calls = 0  # list_windows() + all_windows() calls, for tests that count them
@@ -470,9 +470,9 @@ class FakeBackend(DesktopBackend):
         with self._lock:
             return self.focused
 
-    def access_key_controls(self) -> list[ElementInfo]:
+    def access_key_controls(self) -> list[ElementInfo] | None:
         with self._lock:
-            return list(self.access_controls)
+            return None if self.access_controls is None else list(self.access_controls)
 
     def double_click_limits(self) -> tuple[float, int, int]:
         return self.double_click

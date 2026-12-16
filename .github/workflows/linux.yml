@@ -22,7 +22,9 @@ jobs:
   tests:
     name: Tests (ubuntu-latest, Xvfb + openbox)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The step timeouts (6 + 12 + 5 + 10 = 33 min) fit in the job's, with time left for the other
+    # steps (about 3 min) and the reports: a hung step is ended by its own timeout and still reported.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
 
@@ -30,6 +32,7 @@ jobs:
       # xrandr, xdpyinfo, xprop), the libraries Qt's xcb platform needs, PortAudio for the voice
       # extra, and Japanese fonts so that screenshots of failures can be read.
       - name: Virtual display, window manager and X tools
+        timeout-minutes: 6
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends xvfb openbox xterm x11-utils x11-xkb-utils x11-xserver-utils libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libegl1 libgl1 libportaudio2 fonts-noto-cjk
@@ -45,28 +48,30 @@ jobs:
         run: python -m uv sync --locked --extra dev --extra voice
 
       # No display yet: Qt draws offscreen (tests/conftest.py), the X11 and desktop checks skip.
+      # --continue-on-collection-errors: a test file that cannot be imported is reported as an error,
+      # and the other files still run (their failures are listed too).
       - name: Tests (headless)
         continue-on-error: true
-        timeout-minutes: 15
-        run: .venv/bin/python -m pytest -q -ra --junitxml=report-headless.xml > pytest-headless.txt 2>&1
+        timeout-minutes: 12
+        run: .venv/bin/python -m pytest -q -ra --continue-on-collection-errors --junitxml=report-headless.xml > pytest-headless.txt 2>&1
 
       - name: Start the virtual display
         run: bash .github/scripts/virtual_display.sh :99 1920x1080 >> "$GITHUB_ENV"
 
       - name: X11 tests on the virtual display
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 5
         env:
           HAYATE_DESKTOP_TESTS: "1"
         run: .venv/bin/python -m pytest -q -ra tests/test_x11.py --junitxml=report-x11.xml > pytest-x11.txt 2>&1
 
       - name: Desktop suites on the virtual display
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 10
         env:
           HAYATE_DESKTOP_TESTS: "1"
           QT_QPA_PLATFORM: xcb
-        run: .venv/bin/python -m pytest -q -ra tests/test_desktop_*.py --junitxml=report-desktop.xml > pytest-desktop.txt 2>&1
+        run: .venv/bin/python -m pytest -q -ra --continue-on-collection-errors tests/test_desktop_*.py --junitxml=report-desktop.xml > pytest-desktop.txt 2>&1
 
       - name: Report (headless)
         if: always()

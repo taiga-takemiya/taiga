@@ -104,9 +104,13 @@ class ToolRuntime:
         # What the session sees of the calls in the transcript, to count the ones that never
         # reached the handler (see note_tool_use).
         self._tool_uses: set[str] = set()  # calls of the current task, other than questions
-        self._answered: set[str] = set()  # those of them Claude Code has answered
+        self._questions: set[str] = set()  # questions of the current task
+        self._answered: set[str] = set()  # calls and questions Claude Code has answered
+        self._calls_answered = 0
+        self._questions_answered = 0
         self._invocations = 0  # times the `computer` handler ran in the current task
-        self.rejected = 0  # calls answered without the handler: they count as steps
+        self._questions_put = 0  # questions of the current task that reached the user
+        self.rejected = 0  # calls and questions answered without reaching us: they count as steps
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -120,8 +124,10 @@ class ToolRuntime:
         self._refused = 0
         self._last_done = float("-inf")
         self._tool_uses.clear()
+        self._questions.clear()
         self._answered.clear()
-        self._invocations = 0
+        self._calls_answered = self._questions_answered = 0
+        self._invocations = self._questions_put = 0
         self.rejected = 0
 
     def new_conversation(self) -> None:
@@ -133,23 +139,32 @@ class ToolRuntime:
 
     # ------------------------------------------------ calls Hayate never sees
     def note_tool_use(self, tool_use_id: str, name: str) -> None:
-        """The model called a tool (from the transcript). Questions to the user are not steps.
+        """The model called a tool (from the transcript).
 
         Claude Code answers some calls without running the handler: the SDK refuses arguments
-        that break the schema, and a tool that does not exist gets an error. Without counting
-        those, a model that keeps sending them would never reach the step limit.
+        that break the schema (a question with five options, say), and a tool that does not
+        exist gets an error. Without counting those, a model that keeps sending them would
+        never reach the step limit. A question that reaches the user is not a step; one that
+        does not (refused like that, or empty) is.
         """
-        if name != ASK_USER_TOOL and tool_use_id:
-            self._tool_uses.add(tool_use_id)
+        if tool_use_id:
+            (self._questions if name == ASK_USER_TOOL else self._tool_uses).add(tool_use_id)
 
     def note_tool_result(self, tool_use_id: str) -> None:
-        """Claude Code answered a call (from the transcript): one the handler did not run is a step."""
-        if tool_use_id not in self._tool_uses or tool_use_id in self._answered:
+        """Claude Code answered a call (from the transcript): one that did not reach us is a step."""
+        if tool_use_id in self._answered:
+            return
+        if tool_use_id in self._tool_uses:
+            self._calls_answered += 1
+        elif tool_use_id in self._questions:
+            self._questions_answered += 1
+        else:
             return
         self._answered.add(tool_use_id)
         # Every handler run is answered before its result shows in the transcript, so what is
-        # answered beyond the handler's runs never reached it.
-        self.rejected = max(0, len(self._answered) - self._invocations)
+        # answered beyond the handler's runs (beyond the questions put to the user) never
+        # reached it.
+        self.rejected = max(0, self._calls_answered - self._invocations) + max(0, self._questions_answered - self._questions_put)
         if self.calls + self.rejected > self._max_steps() + STUCK_AFTER:
             self.limit_hit = True
             self._on_stuck()  # the model keeps sending calls that cannot run: end the request
@@ -208,8 +223,9 @@ class ToolRuntime:
             self.images_sent += 1
         if _refused_unseen(result, content):
             # A refusal with nothing to show (bad arguments): an error result, so the model reads
-            # it as a failed call. One with a screenshot stays a plain result: Claude Code passes
-            # only the text of an error result on.
+            # it as a failed call. One with a screenshot stays a plain result: Claude Code
+            # (2.1.348) hands an error result with an image to the model as a plain result
+            # anyway, picture kept, only with "This tool call failed." put before its text.
             return {"content": content, "is_error": True}
         return {"content": content}
 
@@ -219,6 +235,7 @@ class ToolRuntime:
         self._last_done = self._clock()
 
     async def ask_user(self, args: dict[str, Any]) -> dict[str, Any]:
+        # A question that does not reach the user is a step (see note_tool_result).
         question = args.get("question")
         if not isinstance(question, str) or not question.strip():
             return _text("Not asked: `question` is empty.", error=True)
@@ -232,6 +249,7 @@ class ToolRuntime:
             return _text(f"The question could not be shown ({type(e).__name__}). Tell the user and stop.", error=True)
         finally:
             self._asking -= 1
+        self._questions_put += 1  # it reached the user (and its answer comes after this)
         if answer is None:
             return _text(MSG_NO_ANSWER)
 

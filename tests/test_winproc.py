@@ -46,6 +46,7 @@ def test_the_processes_of_the_job_end_when_it_closes():
     api = FakeKernel32()
     job = winproc.KillOnCloseJob.create(api)
     assert job is not None
+    assert len(api.calls) == 2  # created and limited, and kept open: closing it would end what it holds
     assert api.calls[0] == ("CreateJobObjectW", None, None)  # unnamed, and its handle is not inherited
     assert api.calls[1] == ("SetInformationJobObject", 0x50, 9, ctypes.sizeof(winproc.JOBOBJECT_EXTENDED_LIMIT_INFORMATION))
     assert api.limit_flags == winproc.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x2000

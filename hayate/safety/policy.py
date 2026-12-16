@@ -17,6 +17,7 @@ to click without reading, so ordinary navigation is never asked about.
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import os
 import re
 import threading
@@ -139,24 +140,62 @@ _CHECKED_ROLES = frozenset({"button", "splitbutton", "hyperlink", "link", "menui
 _LONG_TEXT_ROLES = frozenset({"text", "hyperlink", "link"})
 _LONG_TEXT = 40
 #: A link named like a news headline (at least this long, with a 、 in it: 「日銀、追加利上げを確定」) is
-#: content, unless the part before the 、 answers a question (「はい、削除します」).
+#: content, unless the part before the first 、 answers a question (「はい、削除します」「了解しました、…」
+#: 「OK!、…」) or gives a command (「削除する、…」「保存しない、…」): ``_is_headline``.
 _LINK_ROLES = frozenset({"hyperlink", "link"})
 _HEADLINE = 10
-_ANSWER_WORDS = frozenset({"はい", "いいえ", "ok", "yes", "no", "了解", "同意", "承認"})
+_ANSWER_WORDS = frozenset({"はい", "いいえ", "ええ", "うん", "ok", "okay", "yes", "no", "了解", "同意", "承認"})
+#: Marks that may end an answer (「はい！」「OK!」「はい。」).
+_ANSWER_MARKS = "!！?？。.・…~～"
+_ANSWER_HEAD = re.compile(
+    r"(?:はい|いいえ|ええ|うん)[!！?？。.・…~～]"  # 「はい。削除します」
+    r"|(?:了解|同意|承認)(?:です|します|しました|する|して|しない|しません|いたします|いたしました|致します|致しました)?"
+    r"[!！?？。.・…~～]*$"  # 「了解しました」「同意する」, not 「同意書」「承認制度」
+    r"|(?:okay|ok|yes|no)(?:$|[\s!！?？~～])"  # "OK!", "No problem", not "Nokia", "OKIPPA", "No.1"
+)
+#: A head that ends like a verb that does something (「削除する」「今すぐ購入する」「保存しない」).
+_COMMAND_HEAD = re.compile(r"(?:する|します|しない|しません|して|しよう|しましょう|ください|下さい|ます|ません)$")
 #: Roles of a control that types what is pressed (a letter pressed there is not an access key).
 _TEXT_ROLES = frozenset({"edit", "document", "combobox"})
+#: Roles of a control whose access key a bare letter presses when it has the focus (in a program, not a web page).
+_BUTTON_ROLES = frozenset({"button", "splitbutton", "checkbox", "radiobutton"})
 #: Roles of a menu entry or button that can be a "Paste" command.
 _PASTE_ROLES = frozenset({"menuitem", "button", "splitbutton", "custom", ""})
 _PASTE_WORDS = ("貼り付け", "貼付", "ペースト")
+#: Tera Term's 「貼り付け<CR>」 / "Paste<CR>": it pastes and presses Enter (on the folded name).
+_PASTE_CR = re.compile(r"<\s*c&?r\s*>")
 #: Roles of the focused control while a menu is open (keys then choose its entries).
 _MENU_ROLES = frozenset({"menuitem", "menu", "menubar"})
-#: Menu entries that open the item the menu belongs to (compared folded, without white space,
-#: access key and trailing dots): for a program item they start it, like a double click.
-#: 「プログラムから開く」 / "Open with…" only show a list of programs and are not among them.
+#: Menu entries that open the item the menu belongs to (compared by ``_entry_text`` without white space):
+#: for a program item they start it, like a double click. 「プログラムから開く」 / "Open with…" only
+#: show a list of programs and are not among them (the entries of that list are: ``_HARMLESS_ENTRY_WORDS``).
 _OPEN_ENTRIES = frozenset({
-    "開く", "open", "実行", "run", "powershellで実行", "runwithpowershell", "結合", "merge",
-    "コマンドプロンプトで開く", "openwithcommandprompt", "修復", "repair",
+    "開く", "open", "実行", "run", "powershellで実行", "runwithpowershell", "powershell7で実行", "runwithpowershell7",
+    "結合", "merge", "コマンドプロンプトで開く", "openwithcommandprompt", "修復", "repair", "作成者モードで開く", "author",
+    "別のユーザーとして実行", "runasdifferentuser",
 })  # fmt: skip
+#: Entries of the menu of a program item that do not start it (on ``_entry_text``): Japanese words found
+#: anywhere in the entry (without white space), English entries and the words they start with. Any other
+#: entry of that menu may start the program: the entries of 「プログラムから開く」 open it with the program
+#: they name (「Python」, "Windows Based Script Host"), and programs add entries of their own.
+_HARMLESS_ENTRY_WORDS = (
+    "コピー", "切り取り", "貼り付け", "名前の変更", "プロパティ", "ショートカットの作成", "ショートカットを作成", "送る", "印刷",
+    "編集", "以前のバージョン", "その他のオプション", "プログラムから開く", "別のプログラム", "既定のプログラム", "ファイルの場所を開く",
+    "新しいウィンドウで開く", "新しいタブで開く", "ピン留め", "圧縮", "スキャン", "元に戻す", "やり直し", "選択", "お気に入り",
+    "名前を変更", "オンラインで表示", "バージョン履歴", "このデバイス上に常に保持する", "空き領域を増やす",
+)
+_HARMLESS_ENTRY_EN = re.compile(
+    r"(?:copy|cut|paste|rename|properties|print|edit|undo|redo|select all|invert selection|create shortcut|copy as path"
+    r"|copy path|paste shortcut|show more options|open with|choose another app|choose default program|open file location"
+    r"|open in new (?:window|tab)|restore previous versions|7-zip|crc sha|powerrename|view online|version history"
+    r"|always keep on this device|free up space|(?:edit|scan|rename) with .+|(?:pin|compress|add) to .+|unpin from .+"
+    r"|compress and e-?mail.*)"
+)
+#: The shortcut a menu shows after an entry's name when it is part of the name: 「開く Enter」, "Copy Ctrl+C".
+_SHORTCUT_IN_NAME = re.compile(
+    r"\s+(?:(?:(?:ctrl|alt|shift|win)\s*\+\s*)*(?:enter|del|delete|ins|insert|backspace|esc|f\d{1,2})"
+    r"|(?:(?:ctrl|alt|shift|win)\s*\+\s*)+[0-9a-z])$"
+)
 
 # Windows whose keyboard input runs as commands. Program names (lower case) ...
 _TERMINAL_APPS = frozenset({
@@ -191,6 +230,27 @@ _TERMINAL_CLASSES = frozenset({
 })  # fmt: skip
 _RUN_DIALOG_TITLES = ("ファイル名を指定して実行", "run")
 _NEW_TASK_TITLES = ("新しいタスクの作成", "create new task")  # Task Manager's twin of the Run dialog
+#: Terminals with a menu bar whose menus Alt and a letter open (編集(E), then 貼り付け(P)): program names and
+#: window classes. The others hand Alt and a letter to the shell (Alt+F, Alt+B move by words).
+_MENU_BAR_TERMINAL_APPS = frozenset({
+    "powershell_ise.exe", "ttermpro.exe", "mobaxterm.exe", "xfce4-terminal", "mate-terminal", "konsole", "lxterminal",
+    "qterminal",
+})  # fmt: skip
+_MENU_BAR_TERMINAL_CLASSES = frozenset({
+    "vtwin32", "tmobaxtermform", "xfce4-terminal", "mate-terminal", "konsole", "lxterminal", "qterminal",
+})  # fmt: skip
+#: Terminals whose Ctrl+Shift+P opens a command palette with a "Paste" command (Windows Terminal, WezTerm).
+_PALETTE_TERMINAL_APPS = frozenset({"windowsterminal.exe", "wt.exe", "wezterm.exe", "wezterm-gui.exe", "wezterm", "wezterm-gui"})
+_PALETTE_TERMINAL_CLASSES = frozenset({"cascadia_hosting_window_class", "org.wezfurlong.wezterm", "wezterm"})
+#: Tera Term: its own shortcuts Alt+V (貼り付け) and Alt+R (貼り付け<CR>: paste, then Enter) paste the clipboard.
+_TERA_TERM_APPS = frozenset({"ttermpro.exe"})
+_TERA_TERM_CLASSES = frozenset({"vtwin32"})
+#: Konsole and Yakuake (built on it): Shift+Insert pastes the clipboard and Ctrl+Shift+Insert the selection,
+#: the other way round from VTE and the xterm family.
+_KDE_TERMINAL_APPS = frozenset({"konsole", "yakuake"})
+_KDE_TERMINAL_CLASSES = frozenset({"konsole", "yakuake"})
+#: A dialog box (also the file dialogs, whose list shows the shell's menu of a file).
+_DIALOG_CLASS = "#32770"
 
 # Boxes that run what is typed although their window is not a terminal: the Start menu's search,
 # the address bar of Explorer and of the file dialogs, and the integrated terminal of VS Code
@@ -217,28 +277,59 @@ _FILE_VIEW_CLASSES = frozenset({
 })  # fmt: skip
 
 # Apps whose message box sends what is in it at a key press (program names, lower case, without
-# ".exe"): chat apps send with Enter and Ctrl+Enter, mail apps with Ctrl+Enter and Alt+S (Enter
-# is a line break in a mail). In a browser the service is told by the window title.
+# ".exe"): chat apps send with Enter and Ctrl+Enter (some with one more key: ``_MORE_SEND_KEYS``),
+# mail apps with Ctrl+Enter and Alt+S (Enter is a line break in a mail). In a browser the service is
+# told by the window title.
 _CHAT_APPS = frozenset({
-    "ms-teams", "teams", "slack", "line", "discord", "chatwork", "whatsapp", "telegram", "signal", "skype", "zoom",
-    "lineworks", "messenger", "webex",
-    "telegram-desktop", "signal-desktop", "teams-for-linux", "skypeforlinux",
+    "ms-teams", "teams", "msteams", "slack", "line", "discord", "discordptb", "discordcanary", "chatwork", "whatsapp",
+    "whatsapp.root", "telegram", "signal", "skype", "zoom", "lineworks", "messenger", "webex", "ciscocollabhost",
+    "element", "mattermost", "rocket.chat", "viber", "weixin", "wechat", "kakaotalk",
+    "telegram-desktop", "signal-desktop", "teams-for-linux", "skypeforlinux", "element-desktop", "mattermost-desktop",
+    "rocketchat-desktop",
 })  # fmt: skip
-_MAIL_APPS = frozenset({"outlook", "olk", "thunderbird", "hxoutlook", "thunderbird-bin"})
+_MAIL_APPS = frozenset({"outlook", "olk", "thunderbird", "hxoutlook", "b2", "thunderbird-bin", "thunderbird-daily"})
+#: Chat services that send with one more key than Enter and Ctrl+Enter (its modifiers): Chatwork with Shift+Enter
+#: (its default; Enter once 「Enterで送信」 is on), LINE with Alt+Enter (one of its settings).
+_MORE_SEND_KEYS = {"chatwork": frozenset({"shift"}), "line": frozenset({"alt"})}
 _BROWSER_APPS = frozenset({
     "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "iexplore",
     "chromium", "chromium-browser", "google-chrome", "firefox-esr", "firefox-bin", "brave-browser", "vivaldi-bin",
     "microsoft-edge",
 })  # fmt: skip
-#: Services named in a browser's window title (folded; "LINE" only in capitals, so that "online" is none).
-_CHAT_TITLES = re.compile(
-    r"(?<![a-z0-9])(?:slack|teams|discord|chatwork|whatsapp|messenger|google chat|telegram)(?![a-z0-9])"
+#: A browser's window title is the page's title, the site's name and the browser's, joined by these; the
+#: service is told by a part that is its name, not by a word of a page's own title (「Slack 運用ルール」).
+_TITLE_SEPARATORS = re.compile(r"\s+[-|—–·•]\s+")
+#: Around a part: an unread count or a mark ("(2) Discord", "[3] Chatwork", "* general"), Edge's tab count
+#: ("Slack と他 2 個のページ", "Slack and 3 more pages") and the words a service adds ("WhatsApp Web",
+#: "Microsoft Teams (free)").
+_TITLE_PART_START = re.compile(r"^(?:[*●•]\s*|\(\d+\+?\)\s*|\[\d+\+?\]\s*)+")
+_TITLE_PART_END = re.compile(
+    r"(?:\s*(?:と他\s*\d+\s*個のページ|and \d+ more pages?))?(?:\s+web|\s*\((?:free|無料|work or school|職場または学校)\))?$",
+    re.IGNORECASE,
 )
-_LINE_TITLE = re.compile(r"(?<![A-Za-z0-9])LINE(?![A-Za-z0-9])")
-_MAIL_TITLES = re.compile(r"(?<![a-z0-9])(?:gmail|outlook|yahoo!? ?mail)(?![a-z0-9])|yahoo!?\s*メール")
+#: Services by the name a title part has (folded; "LINE" only in capitals: ``_service``).
+_CHAT_SERVICES = {
+    "slack": "slack", "teams": "teams", "microsoft teams": "teams", "discord": "discord", "chatwork": "chatwork",
+    "whatsapp": "whatsapp", "messenger": "messenger", "google chat": "google chat", "telegram": "telegram",
+    "line works": "lineworks", "line": "line",
+}  # fmt: skip
+_MAIL_SERVICES = frozenset({
+    "gmail", "outlook", "yahoo mail", "yahoo! mail", "yahoo!mail", "yahooメール", "yahoo!メール", "yahoo メール", "yahoo! メール",
+})  # fmt: skip
 #: A text box with one of these in its name searches or navigates; Enter there sends no message.
 _SEARCH_BOX_WORDS = ("検索", "探す", "フィルタ", "絞り込み", "絞込", "アドレス", "移動")
 _SEARCH_BOX_NAME = re.compile(r"(?<![a-z])(?:search|find|filter|address|url|jump to)(?![a-z])")
+#: The sign-in fields of a chat service's page (by their whole name, folded, without white space): Enter
+#: there signs in, it sends no message.
+_ACCOUNT_FIELDS = frozenset({
+    "email", "e-mail", "emailaddress", "e-mailaddress", "youremail", "workemail", "emailorphonenumber", "emailorphone",
+    "phone", "phonenumber", "username", "userid", "loginid", "メールアドレス", "メールアドレスまたは電話番号", "電話番号",
+    "ユーザー名", "ユーザーid", "ログインid", "アカウント名",
+})  # fmt: skip
+_EMAIL_ADDRESS = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+#: A mail's body: its text is what is sent (in its other fields the send key sends the whole mail).
+_MAIL_BODY_WORDS = ("本文", "メッセージ")
+_MAIL_BODY_NAME = re.compile(r"(?<![a-z])(?:body|message)(?![a-z])")
 
 #: Files that start a program (or a shortcut or script that does) when they are opened.
 _PROGRAM_EXTENSIONS = frozenset({
@@ -497,6 +588,22 @@ def _is_file_view(window: WindowInfo | None) -> bool:
     return bool(_classes(window) & _FILE_VIEW_CLASSES)
 
 
+def _is_file_dialog(window: WindowInfo | None) -> bool:
+    """A dialog box: the file dialogs (開く, 名前を付けて保存) are, and their list shows the shell's menu of a file."""
+    return window is not None and _DIALOG_CLASS in _classes(window)
+
+
+def _menu_program(window: WindowInfo | None, target: ElementInfo | None) -> str | None:
+    """What to call the item a menu was opened on (``paste_into``) when its menu can start it: a program
+    item (``_program_item``) in a file view or in a file dialog's list. A text box is no item, whatever it
+    holds (the address bar)."""
+    if target is None or target.role.casefold() in _TEXT_ROLES:
+        return None
+    if not (_is_file_view(window) or _is_file_dialog(window)):
+        return None
+    return _program_item(target)
+
+
 def _is_paste_item(element: ElementInfo | None) -> bool:
     """A "Paste" entry of a menu (貼り付け(P), Paste, ペースト) or a Paste button."""
     if element is None or element.role.casefold() not in _PASTE_ROLES:
@@ -504,6 +611,11 @@ def _is_paste_item(element: ElementInfo | None) -> bool:
     name = _ACCESS_KEY_IN_NAME.sub("", _fold(element.name)).replace("&", "")
     compact = "".join(name.split())
     return any(word in compact for word in _PASTE_WORDS) or re.search(r"(?<![a-z])paste(?![a-z])", name) is not None
+
+
+def _pastes_and_enters(element: ElementInfo) -> bool:
+    """Tera Term's 「貼り付け<CR>」 / "Paste<CR>": it pastes, then presses Enter."""
+    return _PASTE_CR.search(_fold(element.name)) is not None
 
 
 def _access_key(element: ElementInfo) -> str:
@@ -520,28 +632,55 @@ def _access_key(element: ElementInfo) -> str:
     return ""
 
 
+def _first_letter(element: ElementInfo) -> str:
+    """The letter or digit an entry without an access key answers to in a menu: its first character."""
+    text = _entry_text(element)
+    first = text[:1]
+    return first if first.isascii() and first.isalnum() else ""
+
+
+def _entry_text(element: ElementInfo) -> str:
+    """A menu entry's name as it is compared: folded, without the shortcut shown with it (after a tab or two
+    spaces, or a key name at its end: 「開く Enter」, "Copy  Ctrl+C"), its access key ("(O)", "&") and the
+    dots at its end."""
+    name = re.split(r"\t|\s{2,}", element.name.strip(), maxsplit=1)[0]
+    text = " ".join(_ACCESS_KEY_IN_NAME.sub("", _fold(name)).replace("&", "").split())
+    return _SHORTCUT_IN_NAME.sub("", text).rstrip(".…").strip()  # a name of keys alone ("Ctrl+C") is kept
+
+
 def _is_open_entry(element: ElementInfo) -> bool:
-    """A menu entry that opens the item its menu belongs to: 開く(O), "Open", "&Open", "Open..."
-    (``_OPEN_ENTRIES``), not 「プログラムから開く」 or "Open with…". Whatever its role: under the
-    pointer the text inside an entry may stand for it (menus drawn with XAML)."""
-    name = _ACCESS_KEY_IN_NAME.sub("", _fold(element.name)).replace("&", "")
-    return "".join(name.split()).rstrip(".…") in _OPEN_ENTRIES
+    """A menu entry that opens the item its menu belongs to: 開く(O), "Open", "&Open", "Open...",
+    「開く Enter」 (``_OPEN_ENTRIES``), not 「プログラムから開く」 or "Open with…". Whatever its role: under
+    the pointer the text inside an entry may stand for it (menus drawn with XAML)."""
+    return "".join(_entry_text(element).split()) in _OPEN_ENTRIES
+
+
+def _is_harmless_entry(element: ElementInfo) -> bool:
+    """An everyday entry of a program item's menu, which does not start it (``_HARMLESS_ENTRY_WORDS``)."""
+    text = _entry_text(element)
+    compact = "".join(text.split())
+    return any(word in compact for word in _HARMLESS_ENTRY_WORDS) or _HARMLESS_ENTRY_EN.fullmatch(text) is not None
 
 
 def _is_headline(name: str) -> bool:
-    """A name with a 、 whose first part is no answer to a question: 「日銀、追加利上げを確定」 is a
-    headline, 「はい、削除します」 is not."""
+    """A name with a 、 whose part before the first 、 neither answers a question nor gives a command:
+    「日銀、追加利上げを確定」 is a headline; 「はい、削除します」「了解しました、送信します」「OK!、購入を確定する」
+    「削除する、元に戻せません」 are not."""
     folded = _fold(name)  # the half-width ､ becomes 、
     if "、" not in folded:
         return False
-    head = "".join(folded.split("、", 1)[0].split())
-    return head not in _ANSWER_WORDS
+    spaced = folded.split("、", 1)[0].strip()
+    head = "".join(spaced.split())
+    bare = head.rstrip(_ANSWER_MARKS)
+    if bare in _ANSWER_WORDS or _ANSWER_HEAD.match(head) or _ANSWER_HEAD.match(spaced):
+        return False
+    return _COMMAND_HEAD.search(bare) is None
 
 
 def _in_menu(element: ElementInfo | None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None) -> bool:
     """Whether keys now go to an open menu: the focus is on a menu entry, or the executor passes the
     menu's target (``paste_into``: it opened a menu and nothing else happened since) and the focus
-    is not back in a text field."""
+    is not in a text field (for that case see ``_menu_may_still_be_open``)."""
     if element is not None:
         role = element.role.casefold()
         if role in _MENU_ROLES:
@@ -549,6 +688,26 @@ def _in_menu(element: ElementInfo | None, paste_into: tuple[WindowInfo | None, E
         if role in _TEXT_ROLES or element.is_password:
             return False
     return paste_into is not None
+
+
+def _same_control(a: ElementInfo, b: ElementInfo) -> bool:
+    return a.role.casefold() == b.role.casefold() and a.name == b.name and a.is_password == b.is_password
+
+
+def _menu_may_still_be_open(
+    window: WindowInfo | None, element: ElementInfo | None,
+    paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
+) -> bool:
+    """The focus is reported in the text field a menu was opened on, while the executor passes that menu's
+    target: the menu may still be open (UI Automation keeps reporting the console's text area while its
+    window menu is open), so a key may choose one of its entries or be typed. True when ``paste_into`` names
+    this window and this field, or this window and no control."""
+    if paste_into is None or window is None or element is None:
+        return False
+    target_window, target = paste_into
+    if target_window is None or target_window.handle != window.handle:
+        return False
+    return target is None or _same_control(target, element)
 
 
 def _is_menu_letter(combo: KeyCombo) -> bool:
@@ -566,17 +725,40 @@ def _chooses_entry(combo: KeyCombo) -> bool:
     return _is_menu_letter(combo)
 
 
-def _opens_menu(combo: KeyCombo) -> bool:
-    """A key that may open a menu: Alt+Space (the window menu), Shift+F10 and the menu key (the
-    context menu), Alt or F10 alone (the menu bar)."""
+def _program_in(window: WindowInfo | None, apps: frozenset[str], classes: frozenset[str]) -> bool:
+    """``window`` belongs to one of these programs (lower case) or window classes."""
+    if window is None:
+        return False
+    return window.app.casefold() in apps or bool(_classes(window) & classes)
+
+
+def _is_tera_term(window: WindowInfo | None) -> bool:
+    return _program_in(window, _TERA_TERM_APPS, _TERA_TERM_CLASSES)
+
+
+def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: ElementInfo | None = None) -> bool:
+    """Whether this key may open a menu in ``window`` (``element``: its focused control), after which a
+    key may choose 「貼り付け」 or 「開く」 there: the menu key and Shift+F10 (the context menu), Alt+Space
+    (the window menu; Shift does not matter), Alt or F10 alone (the menu bar), Alt and a letter in a
+    terminal with a menu bar (``_MENU_BAR_TERMINAL_APPS``: 編集(E); Tera Term's paste keys excepted),
+    Ctrl+Shift+P in Windows Terminal and WezTerm (the command palette), and Ctrl+Shift+P or F1 in the
+    integrated terminal of VS Code (its command palette). The executor remembers the menu's target after
+    such a key (wiring note section 3) and ends a run of keys before it."""
     mods = set(combo.modifiers)
-    if combo.key == "menu":
+    key = combo.key
+    if key == "menu":
         return True
-    if combo.key == "space":
-        return mods == {"alt"}
-    if combo.key == "f10":
+    if key == "space":
+        return "alt" in mods and mods <= {"alt", "shift"}
+    if key == "f10":
         return mods <= {"shift"}
-    return combo.key == "alt" and not mods
+    if key == "alt":
+        return not mods
+    if len(key) == 1 and key.isascii() and key.isalpha() and "alt" in mods and mods <= {"alt", "shift"}:
+        return _program_in(window, _MENU_BAR_TERMINAL_APPS, _MENU_BAR_TERMINAL_CLASSES) and not is_paste_combo(combo, window)
+    if key == "p" and mods == {"ctrl", "shift"}:
+        return _program_in(window, _PALETTE_TERMINAL_APPS, _PALETTE_TERMINAL_CLASSES) or _is_integrated_terminal(window, element)
+    return key == "f1" and not mods and _is_integrated_terminal(window, element)
 
 
 def _is_x11(window: WindowInfo | None) -> bool:
@@ -587,41 +769,96 @@ def _is_x11(window: WindowInfo | None) -> bool:
     return "\0" in window.class_name or (bool(app) and not app.endswith(".exe"))
 
 
-def _message_app(window: WindowInfo | None) -> str | None:
-    """"chat" or "mail" when ``window`` belongs to an app (or a browser page of a service) that sends
-    what is in its message box at a key press, else None."""
+def _service(title: str) -> tuple[str, str] | None:
+    """("chat" | "mail", the service) named by a part of a browser's window title (``_TITLE_SEPARATORS``),
+    else None: "general - Acme - Slack - Google Chrome" is Slack, 「Slack 運用ルール - Google ドキュメント」 is
+    none. "LINE" counts only in capitals, as the whole part (not 「LINEヤフー」)."""
+    for part in _TITLE_SEPARATORS.split(unicodedata.normalize("NFKC", title).strip()):
+        part = _TITLE_PART_START.sub("", part.strip())
+        folded = _TITLE_PART_END.sub("", _fold(part)).strip()
+        if folded == "line":
+            if _TITLE_PART_END.sub("", part).strip() == "LINE":
+                return ("chat", "line")
+            continue
+        if folded in _CHAT_SERVICES:
+            return ("chat", _CHAT_SERVICES[folded])
+        if folded in _MAIL_SERVICES:
+            return ("mail", folded)
+    return None
+
+
+def _message_app(window: WindowInfo | None) -> tuple[str, str] | None:
+    """("chat" | "mail", the program or service) when ``window`` belongs to an app (or a browser page of
+    a service) that sends what is in its message box at a key press, else None."""
     if window is None:
         return None
     program = window.app.casefold().removesuffix(".exe")
     if program in _CHAT_APPS:
-        return "chat"
+        return ("chat", program)
     if program in _MAIL_APPS:
-        return "mail"
-    if program not in _BROWSER_APPS:
-        return None
-    folded = _fold(window.title)
-    if _CHAT_TITLES.search(folded) or _LINE_TITLE.search(unicodedata.normalize("NFKC", window.title)):
-        return "chat"
-    return "mail" if _MAIL_TITLES.search(folded) else None
+        return ("mail", program)
+    return _service(window.title) if program in _BROWSER_APPS else None
 
 
-def _is_message_box(element: ElementInfo | None) -> bool:
-    """An editable text control that is not a search or address box (a password field never gets
-    here: the password rules come first)."""
+def _is_account_field(element: ElementInfo) -> bool:
+    """A sign-in field of a chat service's page: an e-mail address, a user name or a phone number
+    (``_ACCOUNT_FIELDS``), or a name that is an e-mail address ("name@work-email.com")."""
+    folded = _fold(element.name).rstrip(" *:：")
+    return _EMAIL_ADDRESS.match(folded) is not None or "".join(folded.split()) in _ACCOUNT_FIELDS
+
+
+def _is_message_box(element: ElementInfo | None, kind: str = "chat") -> bool:
+    """An editable text control that is not a search or address box, nor (in a chat app) a sign-in
+    field (a password field never gets here: the password rules come first)."""
     if element is None or element.role.casefold() not in _TEXT_ROLES:
         return False
     name = _fold(element.name)
     compact = "".join(name.split())
-    return not any(word in compact for word in _SEARCH_BOX_WORDS) and _SEARCH_BOX_NAME.search(name) is None
+    if any(word in compact for word in _SEARCH_BOX_WORDS) or _SEARCH_BOX_NAME.search(name) is not None:
+        return False
+    return kind != "chat" or not _is_account_field(element)
 
 
-def is_paste_combo(combo: KeyCombo) -> bool:
+def _is_mail_body(element: ElementInfo | None) -> bool:
+    """The body of a mail being written (a document, or a box named 本文 / "Message body")."""
+    if element is None:
+        return False
+    name = _fold(element.name)
+    compact = "".join(name.split())
+    return (
+        element.role.casefold() == "document" or any(word in compact for word in _MAIL_BODY_WORDS)
+        or _MAIL_BODY_NAME.search(name) is not None
+    )
+
+
+def is_paste_combo(combo: KeyCombo, window: WindowInfo | None = None) -> bool:
     """Ctrl+V, Ctrl+Shift+V (terminals), Shift+Insert, and Ctrl+Shift+Insert (the terminals built
-    on VTE and PuTTY). In an X11 terminal Shift+Insert pastes the selection, not the clipboard."""
+    on VTE, Konsole and PuTTY); in Tera Term (``window``) also Alt+V and Alt+R, its own keys for
+    貼り付け and 貼り付け<CR> (paste, then Enter). In an X11 terminal one of the two Insert keys pastes
+    the selection, not the clipboard (``_paste_kind``); the executor reads the clipboard for the
+    question when this is True."""
     mods = set(combo.modifiers)
+    if mods == {"alt"} and combo.key in ("v", "r") and _is_tera_term(window):
+        return True
     if combo.key == "v":
         return mods in ({"ctrl"}, {"ctrl", "shift"})
     return combo.key == "insert" and mods in ({"shift"}, {"ctrl", "shift"})
+
+
+def _paste_kind(combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None) -> str | None:
+    """What a key pastes in ``window`` (``element``: its focused control): "clipboard", "clipboard+enter"
+    (Tera Term's Alt+R), "selection" (the X11 primary selection, which is not known), or None. In an X11
+    terminal Shift+Insert pastes the selection and Ctrl+Shift+Insert the clipboard (VTE, the xterm family),
+    in Konsole and Yakuake the other way round."""
+    if not is_paste_combo(combo, window):
+        return None
+    mods = set(combo.modifiers)
+    if mods == {"alt"}:  # Tera Term
+        return "clipboard+enter" if combo.key == "r" else "clipboard"
+    if combo.key == "insert" and _is_x11(window) and (is_terminal(window) or _is_integrated_terminal(window, element)):
+        selection_mods = {"ctrl", "shift"} if _program_in(window, _KDE_TERMINAL_APPS, _KDE_TERMINAL_CLASSES) else {"shift"}
+        return "selection" if mods == selection_mods else "clipboard"
+    return "clipboard"
 
 
 _PASTE = KeyCombo(("ctrl",), "v")
@@ -643,6 +880,17 @@ def _typed_character(combo: KeyCombo) -> str:
     if not combo.modifiers:
         return combo.key
     return combo.key.upper() if combo.key.isalpha() else ""
+
+
+def _key_for(ch: str) -> KeyCombo | None:
+    """The key a typed character is entered with, for the rules of an open menu: a letter or digit,
+    Space or Enter; None for other characters."""
+    if ch in "\r\n":
+        return _ENTER
+    if ch == " ":
+        return KeyCombo((), "space")
+    letter = ch.casefold()
+    return KeyCombo((), letter) if len(letter) == 1 and letter.isascii() and letter.isalnum() else None
 
 
 def _runs_line(combo: KeyCombo, *, commands: bool) -> bool:
@@ -725,6 +973,17 @@ def is_access_key_press(combo: KeyCombo, element: ElementInfo | None = None) -> 
     return "alt" in mods or element is None or element.role.casefold() not in _TEXT_ROLES
 
 
+def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None) -> bool:
+    """Whether a letter pressed alone may press a button through its access key: in a dialog box, or
+    with the focus on a button, check box or radio button of a program (a web page takes no access key
+    without Alt). A letter typed into a text field never gets here (``is_access_key_press``), nor one
+    typed into a password field (the password rule asks first)."""
+    if _is_file_dialog(window):
+        return True
+    browser = window is not None and window.app.casefold().removesuffix(".exe") in _BROWSER_APPS
+    return element is not None and element.role.casefold() in _BUTTON_ROLES and not browser
+
+
 def is_double_click(previous: tuple[float, int, int] | None, now: float, x: int, y: int, limits: tuple[float, int, int]) -> bool:
     """Whether a left press at (``x``, ``y``) at time ``now`` (seconds) makes a double click with
     the previous left press ``previous`` = (time, x, y): it comes within the double-click time
@@ -751,31 +1010,75 @@ def risky_word_in(name: str) -> str | None:
 # ------------------------------------------------------------- input rendering
 #: What the questions use for keys (【Ctrl+U】) and for Enter (⏎), and marks that look like them:
 #: typed or pasted text shows them as U+FFFD, so that text can never pass for a key.
-_NOTATION_MARKS = frozenset("【】〖〗⏎↵↲↩⮐⮑⤶⤷⤦")
+_NOTATION_MARKS = frozenset("【】〖〗⏎↵↲↩⮐⮑⤶⤷⤦" "⦗⦘〔〕〘〙⟦⟧〚〛⟬⟭❲❳" "⎆⌤⤵↳↰↱↴↪")
+#: What the questions put where unknown text goes in (［クリップボードの内容］, ［選択中の文字列］): typed or
+#: pasted text that reads the same between square brackets has its brackets shown as U+FFFD.
+_PLACEHOLDER_WORDS = frozenset({S.CLIPBOARD_PLACEHOLDER[1:-1], S.SELECTION_PLACEHOLDER[1:-1]})
+#: Characters that show nothing although they are no white space (Hangul fillers, the blank Braille pattern).
+_BLANK_LETTERS = frozenset("ᅟᅠㅤﾠ⠀")
 
 
 def _imitates_notation(ch: str) -> bool:
     return ch in _NOTATION_MARKS or any(c in _NOTATION_MARKS for c in unicodedata.normalize("NFKC", ch))
 
 
-def _spaces(count: int) -> str:
-    return "" if count == 0 else "【Space】" if count == 1 else f"【Space×{count}】"
+def _placeholder_brackets(text: str) -> set[int]:
+    """The positions of the square brackets around text that reads like a placeholder of the questions
+    (「［クリップボードの内容］」, "[ 選択中の文字列 ]", in half-width forms too)."""
+    found: set[int] = set()
+    for start, ch in enumerate(text):
+        if unicodedata.normalize("NFKC", ch) != "[":
+            continue
+        for end in range(start + 1, min(len(text), start + 40)):
+            if unicodedata.normalize("NFKC", text[end]) == "]":
+                if "".join(unicodedata.normalize("NFKC", text[start + 1:end]).split()) in _PLACEHOLDER_WORDS:
+                    found.update((start, end))
+                break
+    return found
 
 
-def _show_edge_spaces(text: str) -> str:
-    """``text`` (the lines of a question) with the spaces at the start and the end of each line
-    shown as 【Space】: there they could not be seen (a lone Space that pages through ``more``)."""
-    lines = []
+def _blank_name(ch: str) -> str:
+    """How a question names a blank at the start or end of a line, where it could not be seen ("" for
+    other characters): "Space", 全角スペース (U+3000), 特殊な空白 (the other spaces and blank letters)."""
+    if ch == " ":
+        return "Space"
+    if ch == "　":
+        return S.BLANK_IDEOGRAPHIC_SPACE
+    if unicodedata.category(ch) == "Zs" or ch in _BLANK_LETTERS:
+        return S.BLANK_OTHER
+    return ""
+
+
+def _blank_run(run: str) -> str:
+    """Blanks shown by name in the key notation: 【Space×2】【全角スペース】."""
+    shown = []
+    for name, group in itertools.groupby(run, key=_blank_name):
+        count = len(list(group))
+        shown.append(f"【{name}】" if count == 1 else f"【{name}×{count}】")
+    return "".join(shown)
+
+
+def _show_edge_spaces(text: str) -> tuple[str, bool, bool]:
+    """``text`` (the lines of a question) with the blanks at the start and the end of each line shown by
+    name (【Space】, 【全角スペース】, 【特殊な空白】): there they could not be seen (a lone Space that pages
+    through ``more``). Also whether a space, and whether another blank, was shown so."""
+    lines, spaces, others = [], False, False
     for line in text.split("\n"):
         end = "⏎" if line.endswith("⏎") else ""
         body = line[: len(line) - len(end)]
-        core = body.strip(" ")
-        if core != body:
-            lead = len(body) - len(body.lstrip(" "))
-            trail = len(body) - len(body.rstrip(" ")) if core else 0
-            body = _spaces(lead) + core + _spaces(trail)
+        lead = 0
+        while lead < len(body) and _blank_name(body[lead]):
+            lead += 1
+        trail = len(body)
+        while trail > lead and _blank_name(body[trail - 1]):
+            trail -= 1
+        edges = body[:lead] + body[trail:]
+        if edges:
+            spaces = spaces or " " in edges
+            others = others or any(ch != " " for ch in edges)
+            body = _blank_run(body[:lead]) + body[lead:trail] + _blank_run(body[trail:])
         lines.append(body + end)
-    return "\n".join(lines)
+    return "\n".join(lines), spaces, others
 
 
 @dataclass
@@ -790,7 +1093,8 @@ class _Input:
     keys: bool = False  # other keys, shown in 【 】
     clipboard_unknown: bool = False
     masked: bool = False  # characters typed into a password field, shown as ●
-    marks: bool = False  # typed or pasted marks that look like the key notation, shown as U+FFFD
+    marks: bool = False  # typed or pasted marks that look like the key notation or a placeholder, shown as U+FFFD
+    blanks: bool = False  # blanks other than spaces at the edge of a line, shown by name (【全角スペース】)
     selection: bool = False  # Shift+Insert in an X11 terminal: the selection goes in
     menu_paste: bool = False  # a key that may choose 「貼り付け」 in an open menu
 
@@ -801,12 +1105,13 @@ class _Input:
 
 def _render_input(
     steps: Sequence[str | KeyCombo], *, password: bool, commands: bool, clipboard: str | None,
-    selection_paste: bool = False, in_menu: bool = False,
+    window: WindowInfo | None = None, element: ElementInfo | None = None, in_menu: bool = False,
 ) -> _Input:
-    """What ``steps`` put in, as one question shows it. ``selection_paste``: Shift+Insert pastes the
-    selection (X11 terminals), which is not known. ``in_menu``: a menu is open at the start; a key
-    that may choose one of its entries there or after a key that may open one sets ``menu_paste``
-    (the menu is taken to stay open: a run that closes it is rare and costs one line too many)."""
+    """What ``steps`` put in ``window`` (``element``: its focused control), as one question shows it.
+    What a key pastes depends on the window (``_paste_kind``: the X11 selection, which is not known, or
+    Tera Term's Alt+V and Alt+R). ``in_menu``: a menu is open at the start; a key that may choose one of
+    its entries there or after a key that may open one (``opens_menu``) sets ``menu_paste`` (the menu
+    is taken to stay open: a run that closes it is rare and costs one line too many)."""
     out = _Input()
     pieces: list[str] = []
     pending: list = [None, 0]  # a key in 【 】 and how often it came in a row
@@ -831,7 +1136,9 @@ def _render_input(
             pending[0], pending[1] = label, 1
 
     def put_text(text: str, *, typed: bool) -> None:
-        for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        brackets = _placeholder_brackets(text)
+        for index, ch in enumerate(text):
             if ch == "\n":
                 put("⏎\n")
                 if typed:
@@ -847,7 +1154,7 @@ def _render_input(
                 elif typed and password:
                     out.masked = True
                     put("●")
-                elif _imitates_notation(ch):
+                elif index in brackets or _imitates_notation(ch):
                     out.marks = True
                     put("\ufffd")
                 else:
@@ -860,17 +1167,21 @@ def _render_input(
             continue
         combo = step
         out.menu_paste = out.menu_paste or (menu and _chooses_entry(combo))
-        menu = menu or _opens_menu(combo)
-        if selection_paste and combo.key == "insert" and set(combo.modifiers) == {"shift"}:
+        menu = menu or opens_menu(combo, window, element)
+        kind = _paste_kind(combo, window, element)
+        if kind == "selection":
             out.pasted = out.selection = True
             put(S.SELECTION_PLACEHOLDER)
-        elif is_paste_combo(combo):
+        elif kind is not None:
             out.pasted = True
             if clipboard is None:
                 out.clipboard_unknown = True
                 put(S.CLIPBOARD_PLACEHOLDER)
             else:
                 put_text(clipboard, typed=False)
+            if kind == "clipboard+enter":  # Tera Term's Alt+R: Enter after the paste
+                out.runs = True
+                put("⏎\n")
         elif _runs_line(combo, commands=commands):
             out.runs = True
             if combo.key == "enter" and not combo.modifiers:
@@ -894,9 +1205,8 @@ def _render_input(
         else:
             put_key(combo.display())
     flush()
-    text = "".join(pieces).rstrip("\n")
-    out.text = _show_edge_spaces(text)
-    out.keys = out.keys or out.text != text
+    out.text, spaces, out.blanks = _show_edge_spaces("".join(pieces).rstrip("\n"))
+    out.keys = out.keys or spaces
     return out
 
 
@@ -941,22 +1251,31 @@ class Policy:
     # -- keyboard -------------------------------------------------------------
     def check_key(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None = None, *,
-        clipboard: str | None = None, controls: Sequence[ElementInfo] = (),
+        clipboard: str | None = None, controls: Sequence[ElementInfo] | None = (),
         paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
     ) -> Verdict:
         """A key press in ``window`` (the window that gets the keys), with ``element`` the
         control that has the focus there (None if unknown), ``clipboard`` its text if known
         (shown when the key pastes), ``controls`` what an access key can press there
-        (``backend.access_key_controls()``, passed when ``is_access_key_press``) and
-        ``paste_into`` the target of the menu now being used (see ``check_click``).
+        (``backend.access_key_controls()``, passed when ``is_access_key_press``: a list is
+        complete, ``[]`` = nothing to press; None = not known) and ``paste_into`` the target of
+        the menu now being used (see ``check_click``).
 
         While a menu is open (the focus is on a menu entry, or ``paste_into`` is passed and the
         focus is not in a text field), Enter, Space and a letter choose one of its entries: they
         get the test of a click on that entry, before the terminal rules, so that 「貼り付け」 chosen
         with keys gets the question of Ctrl+V and 「開く」 on a program the question of a double
-        click. When the entry cannot be told (no ``controls``, or no access key reported for a
-        Paste or Open entry) it is asked about as if it were that entry. Keys that open or walk a
-        menu need no question by themselves.
+        click. A letter chooses the entry whose access key it is, else an entry whose name starts
+        with it (Windows and the shell's menus do that; every such entry is tested). When the entry cannot
+        be told (no ``controls``, or no access key reported for a Paste or Open entry) it is asked
+        about as if it were that entry. When the focus is reported in the very text field the menu
+        was opened on (``_menu_may_still_be_open``), a key into a terminal, a command box or a
+        password field also shows what 「貼り付け」 would put in. Keys that open or walk a menu need no
+        question by themselves.
+
+        ``controls`` None (the backend could not tell what an access key presses): a key that may
+        press one (Alt and a letter outside a terminal, a letter in an open menu or where a dialog's
+        buttons take it) asks 「… キーを押します」, saying what could not be read.
 
         In a terminal, a command box or a password field this is ``check_keyboard`` for the one
         key; the executor asks once for a whole run of keys with ``check_keyboard`` instead.
@@ -966,8 +1285,8 @@ class Policy:
 
     def _check_key(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, *, clipboard: str | None,
-        controls: Sequence[ElementInfo] = (), paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
-        typed: str = "",
+        controls: Sequence[ElementInfo] | None = (),
+        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None, typed: str = "",
     ) -> Verdict:
         """``check_key``; ``typed``: what ``check_keyboard`` typed into ``element`` before this key."""
         blocked = self.check_window(window)
@@ -984,7 +1303,8 @@ class Policy:
             if verdict is not None:
                 return verdict
         if (element is not None and element.is_password) or takes_commands(window, element):
-            verdict = self._input_verdict([combo], window, element, clipboard)
+            in_menu = _menu_may_still_be_open(window, element, paste_into)
+            verdict = self._input_verdict([combo], window, element, clipboard, in_menu=in_menu)
             if not verdict.allowed:
                 return verdict
         else:
@@ -993,33 +1313,42 @@ class Policy:
                 return send
             if combo.key in ("enter", "space"):
                 return self.check_activate(element, window, key=combo.key, clipboard=clipboard, paste_into=paste_into)
-        if controls and is_access_key_press(combo, element):
+        if not is_access_key_press(combo, element):
+            return ALLOW
+        if controls is None:
+            return self._unknown_key_verdict(combo, window, element) or ALLOW
+        if controls:
             return self._access_key_verdict(combo, window, controls, clipboard=clipboard, paste_into=paste_into)
         return ALLOW
 
     def check_keyboard(
         self, steps: Sequence[str | KeyCombo], window: WindowInfo | None, element: ElementInfo | None = None, *,
-        clipboard: str | None = None,
+        clipboard: str | None = None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
     ) -> Verdict:
         """One question for a run of keyboard input into one window: ``steps`` are typed texts
         (str) and key presses (KeyCombo, repeats written out), in order; ``element`` is the
         focused control at the start, ``clipboard`` the clipboard text if known (None when
-        unknown or protected).
+        unknown or protected), ``paste_into`` the target of a menu open at the start (see
+        ``check_click``).
 
         Meant for a terminal, a command box or a password field (S4: one question per batch and
         window). The question shows everything the run puts in, in full: typed and pasted text,
-        ⏎ where a line runs (Enter, Ctrl+M, Ctrl+J, Ctrl+O, a typed line break), other keys in
-        【 】 (【Ctrl+U】, 【↑×2】), spaces at the start or end of a line as 【Space】; typed or
-        pasted marks that look like this notation (【, ⏎ ...) are shown as U+FFFD, so typed text
+        ⏎ where a line runs (Enter, Ctrl+M, Ctrl+J, Ctrl+O, a typed line break, Tera Term's Alt+R),
+        other keys in 【 】 (【Ctrl+U】, 【↑×2】), blanks at the start or end of a line by name
+        (【Space】, 【全角スペース】, 【特殊な空白】); typed or pasted marks that look like this notation
+        (【, ⏎, ⦗ ...) or like a placeholder (［クリップボードの内容］) are shown as U+FFFD, so typed text
         can never pass for a key; in a password field typed characters are shown as ●. In an X11
-        terminal Shift+Insert pastes the selection, shown as ［選択中の文字列］. When the run opens a
-        menu (Alt+Space, Shift+F10, the menu key, Alt, F10) or starts in one, a later key may
-        choose 「貼り付け」 there: the question then also shows what that would paste. A run of
-        navigation keys alone is allowed. More than ``PREVIEW_LIMIT`` characters are refused
-        (``FOR_MODEL_INPUT_TOO_LONG``) instead of being cut. Win+L and Ctrl+Alt+Delete are
+        terminal one of Shift+Insert and Ctrl+Shift+Insert pastes the selection, shown as
+        ［選択中の文字列］. When the run opens a menu (``opens_menu``: Alt+Space, Shift+F10, the menu
+        key, Alt, F10, Alt and a letter in a terminal with a menu bar, a command palette) or starts
+        in one, a later key may choose 「貼り付け」 there: the question then also shows what that would
+        paste. A run of navigation keys alone is allowed. More than ``PREVIEW_LIMIT`` characters are
+        refused (``FOR_MODEL_INPUT_TOO_LONG``) instead of being cut. Win+L and Ctrl+Alt+Delete are
         refused anywhere in the run. Elsewhere the first non-allow verdict of ``check_type`` and
         ``check_key`` for the steps is returned, a typed line break counting as Enter on
-        ``element`` (there the focus moves, so the executor checks each action as it comes).
+        ``element`` (there the focus moves, so the executor checks each action as it comes); a key
+        that opens a menu makes the next keys choose its entries (the menu's target: ``element``)
+        until one of them chooses one.
         """
         blocked = self.check_window(window)
         if not blocked.allowed:
@@ -1029,19 +1358,28 @@ class Policy:
             if special is not None:
                 return special
         if (element is not None and element.is_password) or takes_commands(window, element):
-            return self._input_verdict(steps, window, element, clipboard)
+            in_menu = _in_menu(element, paste_into) or _menu_may_still_be_open(window, element, paste_into)
+            return self._input_verdict(steps, window, element, clipboard, in_menu=in_menu)
         typed = ""  # what the steps typed so far (a message box sends it with what was in it)
+        menu = paste_into  # the target of the menu that is open, if one is
         for step in steps:
+            chooses = menu is not None and _in_menu(element, menu)
             if isinstance(step, str):
-                verdict = self._check_type(step, window, element, before=typed)
+                verdict = self._check_type(step, window, element, before=typed, paste_into=menu)
                 typed += step
+                chooses = chooses and bool(step)
                 if verdict.allowed and ("\n" in step or "\r" in step):
                     verdict = self._check_key(_ENTER, window, element, clipboard=clipboard)
             else:
-                verdict = self._check_key(step, window, element, clipboard=clipboard, typed=typed)
+                verdict = self._check_key(step, window, element, clipboard=clipboard, paste_into=menu, typed=typed)
                 typed += _typed_character(step)
+                chooses = chooses and _chooses_entry(step)
             if not verdict.allowed:
                 return verdict
+            if isinstance(step, KeyCombo) and opens_menu(step, window, element):
+                menu = (window, element)
+            elif chooses:
+                menu = None  # the entry is chosen: the menu has closed (or a submenu opened)
         return ALLOW
 
     def check_activate(
@@ -1058,20 +1396,36 @@ class Policy:
             return ALLOW
         return self._press_verdict(element, window, enter=key == "enter", clipboard=clipboard, paste_into=paste_into)
 
-    def check_type(self, text: str, window: WindowInfo | None, element: ElementInfo | None = None) -> Verdict:
+    def check_type(
+        self, text: str, window: WindowInfo | None, element: ElementInfo | None = None, *,
+        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+    ) -> Verdict:
         """Typing ``text`` (a final line break is Enter). In a terminal, a command box or a
         password field it is asked about with everything shown (``check_keyboard``). In the
-        message box of a chat app a line break sends the message (「メッセージを送信します」)."""
-        return self._check_type(text, window, element)
+        message box of a chat app a line break sends the message (「メッセージを送信します」).
+        ``paste_into``: the target of the menu now open (see ``check_click``); there the first
+        character chooses an entry, as the key it is typed with (``check_key``)."""
+        return self._check_type(text, window, element, paste_into=paste_into)
 
-    def _check_type(self, text: str, window: WindowInfo | None, element: ElementInfo | None, *, before: str = "") -> Verdict:
+    def _check_type(
+        self, text: str, window: WindowInfo | None, element: ElementInfo | None, *, before: str = "",
+        paste_into: tuple[WindowInfo | None, ElementInfo | None] | None = None,
+    ) -> Verdict:
         """``check_type``; ``before``: what ``check_keyboard`` typed into ``element`` before ``text``."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
         if (element is not None and element.is_password) or takes_commands(window, element):
-            return self._input_verdict([text], window, element, None)
-        if ("\n" in text or "\r" in text) and _message_app(window) == "chat" and _is_message_box(element):
+            in_menu = _in_menu(element, paste_into) or _menu_may_still_be_open(window, element, paste_into)
+            return self._input_verdict([text], window, element, None, in_menu=in_menu)
+        if text and _in_menu(element, paste_into):
+            first = _key_for(text[0])
+            if first is not None:
+                verdict = self._menu_key_verdict(first, window, element, (), clipboard=None, paste_into=paste_into)
+                if verdict is not None:
+                    return verdict
+        found = _message_app(window)
+        if ("\n" in text or "\r" in text) and found is not None and found[0] == "chat" and _is_message_box(element):
             sent = (before + text).replace("\r\n", "\n").replace("\r", "\n")
             return self._message_verdict(window, element, sent[: sent.rindex("\n")].rstrip("\n"))  # up to the last line break
         return ALLOW
@@ -1086,12 +1440,16 @@ class Policy:
         right or middle click in a terminal pastes (``clipboard`` is shown if known).
 
         ``paste_into``: the target of the menu now being used, (window, control): the control that
-        was right-clicked, or that had the keyboard focus when the menu was opened with Shift+F10,
-        the menu key or Alt+Space, and its window. It serves two rules. Choosing "Paste" in the
+        was right-clicked, or that had the keyboard focus when the menu was opened with a key that
+        opens one (``opens_menu``), and its window. It serves two rules. Choosing "Paste" in the
         menu pastes there, so that is asked about like Ctrl+V when it is a terminal, a command box
-        or a password field. Choosing 「開く」 / "Open" in the menu of a program item in a file view
-        starts the program, so that is asked about like a double click on it. Without it, the
-        window under the pointer is assumed for Paste, and Open asks nothing."""
+        or a password field (Tera Term's 「貼り付け<CR>」 also presses Enter). In the menu of a program
+        item in a file view or in a file dialog's list, 「開く」 / "Open" (and the like: 「作成者モードで
+        開く」, "Run with PowerShell 7") starts the program, so it is asked about like a double click
+        on it; another entry of that menu that is not an everyday one (``_HARMLESS_ENTRY_WORDS``:
+        コピー, 名前の変更, プロパティ ...) may start it too (the entries of 「プログラムから開く」 open it
+        with the program they name) and asks 「「…」を選びます」. Without it, the window under the
+        pointer is assumed for Paste, and Open asks nothing."""
         blocked = self.check_window(window)
         if not blocked.allowed:
             return blocked
@@ -1177,7 +1535,7 @@ class Policy:
     ) -> Verdict:
         """Pressing ``element`` in ``window`` (a click, Enter or Space, an access key).
         ``paste_into``: the target of the menu ``element`` belongs to (see ``check_click``), for
-        its Paste and Open entries."""
+        its Paste entry and for the entries of a program item's menu."""
         if element is None:
             return ALLOW
         if _is_paste_item(element):
@@ -1186,13 +1544,26 @@ class Policy:
             if not blocked.allowed:
                 return blocked
             if (target is not None and target.is_password) or takes_commands(target_window, target):
-                return self._input_verdict([_PASTE], target_window, target, clipboard)
-        if paste_into is not None and paste_into[1] is not None and _is_open_entry(element):
+                steps = [_PASTE, _ENTER] if _pastes_and_enters(element) else [_PASTE]
+                return self._input_verdict(steps, target_window, target, clipboard)
+        if paste_into is not None:
             target_window, target = paste_into
-            item = _program_item(target) if _is_file_view(target_window) else None
-            if item is not None:  # 開く in the menu of a program starts it, like a double click
+            program = _menu_program(target_window, target)
+            if program is not None:  # the menu of a program item: an entry may start it
+                assert target is not None
                 blocked = self.check_window(target_window)
-                return blocked if not blocked.allowed else self._program_verdict(target, item)
+                if not blocked.allowed:
+                    return blocked
+                if _is_open_entry(element):  # 開く starts it, like a double click
+                    return self._program_verdict(target, program)
+                if (
+                    element.role.casefold() in ("menuitem", "text") and _entry_text(element)
+                    and not _is_harmless_entry(element) and risky_word_in(element.name) is None
+                ):
+                    return Verdict(
+                        "confirm", S.CONFIRM_PROGRAM_MENU_ENTRY.format(name=_flat(element.name, middle=True)),
+                        S.CONFIRM_PROGRAM_MENU_ENTRY_DETAIL.format(target=self._program_shown(target, program)),
+                    )
         if (clicks >= 2 or enter) and _is_file_view(window):
             item = _program_item(element)
             if item is not None:
@@ -1200,13 +1571,15 @@ class Policy:
         return self._control_verdict(element)
 
     def _menu_key_verdict(
-        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, controls: Sequence[ElementInfo], *,
+        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None,
+        controls: Sequence[ElementInfo] | None, *,
         clipboard: str | None, paste_into: tuple[WindowInfo | None, ElementInfo | None] | None,
     ) -> Verdict | None:
         """A key while a menu is open: Enter, Space and a letter choose an entry (the test of a
         click on it, ``paste_into or (window, None)`` being the menu's target); None for the
         keys that choose nothing (and for an entry that cannot be told and would do nothing
-        special): the ordinary rules decide those."""
+        special): the ordinary rules decide those. A letter chooses the entries whose access key
+        it is, else those whose name starts with it."""
         target = paste_into or (window, None)
         if combo.key in ("enter", "space") and _chooses_entry(combo):
             if element is not None and element.role.casefold() == "menuitem":
@@ -1214,11 +1587,17 @@ class Policy:
             return self._unknown_entry_verdict(target, clipboard)
         if not _is_menu_letter(combo):
             return None
+        if controls is None:  # what the menu holds could not be read
+            return self._unknown_entry_verdict(target, clipboard) or self._unknown_key_verdict(
+                combo, window, element, entry=True
+            )
         entries = [c for c in controls if c.enabled and c.role.casefold() == "menuitem"]
         if not entries:
             return self._unknown_entry_verdict(target, clipboard)
         letter = combo.key.casefold()
         chosen = [entry for entry in entries if _access_key(entry) == letter]
+        if not chosen:  # no access key is the letter: Windows (and the shell's menus) choose by the first letter
+            chosen = [entry for entry in entries if _first_letter(entry) == letter]
         for entry in chosen:
             verdict = self._press_verdict(entry, window, clipboard=clipboard, paste_into=target)
             if not verdict.allowed:
@@ -1231,45 +1610,74 @@ class Policy:
         self, target: tuple[WindowInfo | None, ElementInfo | None], clipboard: str | None,
     ) -> Verdict | None:
         """A key that chooses an entry of an open menu without knowing which: asked about as
-        「貼り付け」 when the menu's target takes commands or is a password field, as 「開く」 when it
-        is a program in a file view; else None."""
+        「貼り付け」 when the menu's target takes commands or is a password field (in Tera Term also as
+        「貼り付け<CR>」), as 「開く」 when it is a program in a file view or a file dialog; else None."""
         target_window, item = target
         blocked = self.check_window(target_window)
         if not blocked.allowed:
             return blocked
         if (item is not None and item.is_password) or takes_commands(target_window, item):
             paste = self._input_verdict([_PASTE], target_window, item, clipboard)
-            return replace(paste, detail=paste.detail + "\n" + S.MENU_KEY_PASTE_NOTE) if paste.kind == "confirm" else paste
-        program = _program_item(item) if item is not None and _is_file_view(target_window) else None
+            if paste.kind != "confirm":
+                return paste
+            notes = [S.MENU_KEY_PASTE_NOTE] + ([S.MENU_PASTE_CR_NOTE] if _is_tera_term(target_window) else [])
+            return replace(paste, detail="\n".join([paste.detail, *notes]))
+        program = _menu_program(target_window, item)
         if program is not None:
+            assert item is not None
             opening = self._program_verdict(item, program)
             return replace(opening, detail=opening.detail + "\n" + S.MENU_KEY_OPEN_NOTE)
         return None
 
+    def _unknown_key_verdict(
+        self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, *, entry: bool = False,
+    ) -> Verdict | None:
+        """F5: a key that may press a control through its access key while the backend could not tell
+        which controls it can press (``controls`` None): Alt and a letter (not in a terminal, where it
+        goes to the shell), a letter where a dialog's buttons take it (``_buttons_take_letters``), a
+        letter in an open menu (``entry``). A plain question naming the key and the window; None when
+        the key presses no control."""
+        if not entry:
+            if "alt" in combo.modifiers:
+                if is_terminal(window) or _is_integrated_terminal(window, element):
+                    return None  # the shell's own keys (Alt+F, Alt+B), or a terminal's menu bar (``opens_menu``)
+            elif not _buttons_take_letters(window, element):
+                return None
+        key = combo.display()
+        detail = S.CONFIRM_KEY_UNKNOWN_ENTRY_DETAIL if entry else S.CONFIRM_KEY_UNKNOWN_BUTTON_DETAIL
+        return Verdict("confirm", S.CONFIRM_KEY_UNKNOWN.format(key=key), detail.format(window=_window_name(window), key=key))
+
     def _send_verdict(
         self, combo: KeyCombo, window: WindowInfo | None, element: ElementInfo | None, typed: str,
     ) -> Verdict | None:
-        """A key that sends the message in the message box of a chat app (Enter, Ctrl+Enter) or a
-        mail app (Ctrl+Enter, Alt+S, also with Shift: an access key ignores it); None for other
-        keys and boxes."""
-        app = _message_app(window)
-        if app is None or not _is_message_box(element):
+        """A key that sends the message in the message box of a chat app (Enter, Ctrl+Enter, and
+        the app's own: ``_MORE_SEND_KEYS``) or a mail app (Ctrl+Enter, Alt+S, also with Shift: an
+        access key ignores it); None for other keys and boxes."""
+        found = _message_app(window)
+        if found is None or not _is_message_box(element, found[0]):
             return None
+        kind, service = found
         mods = set(combo.modifiers)
         if combo.key == "enter":
-            sends = mods <= {"ctrl"} if app == "chat" else mods == {"ctrl"}
+            sends = (mods <= {"ctrl"} or mods == _MORE_SEND_KEYS.get(service)) if kind == "chat" else mods == {"ctrl"}
         else:
-            sends = app == "mail" and combo.key == "s" and mods in ({"alt"}, {"alt", "shift"})
-        return self._message_verdict(window, element, typed) if sends else None
+            sends = kind == "mail" and combo.key == "s" and mods in ({"alt"}, {"alt", "shift"})
+        return self._message_verdict(window, element, typed, kind=kind) if sends else None
 
-    def _message_verdict(self, window: WindowInfo | None, element: ElementInfo | None, typed: str) -> Verdict:
+    def _message_verdict(
+        self, window: WindowInfo | None, element: ElementInfo | None, typed: str, *, kind: str = "chat",
+    ) -> Verdict:
         """「メッセージを送信します」 with what is sent: the box's text (if it could be read) and
-        ``typed``, what is typed into it before it is sent."""
+        ``typed``, what is typed into it before it is sent. In a mail's other fields (its subject,
+        its recipients) the whole mail is sent: the question says so instead of showing the field."""
         name = _window_name(window)
+        if kind == "mail" and not _is_mail_body(element):
+            return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, S.CONFIRM_SEND_MAIL_DETAIL.format(window=name))
         value = element.value if element is not None else None
         known = value if value is not None and value.strip() else ""
-        if not known and not typed:
-            return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, S.CONFIRM_SEND_MESSAGE_UNREAD.format(window=name))
+        if not known and not typed:  # an empty box may still send an attachment: asked, saying so
+            empty = S.CONFIRM_SEND_MESSAGE_UNREAD if value is None else S.CONFIRM_SEND_MESSAGE_EMPTY
+            return Verdict("confirm", S.CONFIRM_SEND_MESSAGE, empty.format(window=name))
         detail = S.CONFIRM_SEND_MESSAGE_DETAIL.format(window=name, text=_preview(known + typed))
         if value is None:  # something was typed (else the question above), the box could not be read
             detail += "\n" + S.SEND_MESSAGE_MORE_NOTE
@@ -1289,22 +1697,28 @@ class Policy:
                     return verdict
         return ALLOW
 
-    def _program_verdict(self, element: ElementInfo, item: str) -> Verdict:
+    def _program_shown(self, element: ElementInfo, item: str) -> str:
         shown = _flat(item, 120, middle=True)
         if element.item_type.strip():
             shown = S.ITEM_WITH_TYPE.format(name=shown, type=_flat(element.item_type, 40))
+        return shown
+
+    def _program_verdict(self, element: ElementInfo, item: str) -> Verdict:
+        shown = self._program_shown(element, item)
         return Verdict("confirm", S.CONFIRM_OPEN_PROGRAM, S.CONFIRM_OPEN_PROGRAM_DETAIL.format(target=shown))
 
     def _input_verdict(
         self, steps: Sequence[str | KeyCombo], window: WindowInfo | None, element: ElementInfo | None, clipboard: str | None,
+        *, in_menu: bool = False,
     ) -> Verdict:
-        """The question for input into a terminal, a command box or a password field."""
+        """The question for input into a terminal, a command box or a password field. ``in_menu``: a
+        menu may be open at the start (also when the focus is on a menu entry)."""
         password = element is not None and element.is_password
         commands = not password
-        selection = _is_x11(window) and (is_terminal(window) or _is_integrated_terminal(window, element))
-        in_menu = element is not None and element.role.casefold() in _MENU_ROLES
+        in_menu = in_menu or (element is not None and element.role.casefold() in _MENU_ROLES)
         run = _render_input(
-            steps, password=password, commands=commands, clipboard=clipboard, selection_paste=selection, in_menu=in_menu
+            steps, password=password, commands=commands, clipboard=clipboard, window=window, element=element,
+            in_menu=in_menu,
         )
         if not run.asks:
             return ALLOW  # navigation keys only
@@ -1317,11 +1731,14 @@ class Policy:
         if run.menu_paste:  # a key may choose 「貼り付け」 in an open menu: show what it would paste
             menu = _render_input([_PASTE], password=password, commands=commands, clipboard=clipboard)
             lines.append(S.MENU_RUN_PASTE.format(text=menu.text))
+            if _is_tera_term(window):
+                lines.append(S.MENU_PASTE_CR_NOTE)
             entered += menu.entered
             run.pasted = True
             run.pasted_breaks = run.pasted_breaks or menu.pasted_breaks
             run.keys = run.keys or menu.keys
             run.marks = run.marks or menu.marks
+            run.blanks = run.blanks or menu.blanks
             run.clipboard_unknown = run.clipboard_unknown or menu.clipboard_unknown
         if entered > PREVIEW_LIMIT:
             return Verdict(
@@ -1343,6 +1760,8 @@ class Policy:
             lines.append(S.INPUT_KEYS_NOTE)
         if run.marks:
             lines.append(S.INPUT_MARKS_NOTE)
+        if run.blanks:
+            lines.append(S.INPUT_BLANKS_NOTE)
         if run.clipboard_unknown:
             lines.append(S.INPUT_CLIPBOARD_NOTE)
         if run.selection:
@@ -1372,6 +1791,8 @@ class Policy:
                 detail += "\n" + S.INPUT_KEYS_NOTE
             if run.marks:
                 detail += "\n" + S.INPUT_MARKS_NOTE
+            if run.blanks:
+                detail += "\n" + S.INPUT_BLANKS_NOTE
         return Verdict("confirm", S.CONFIRM_TERMINAL_PASTE, detail, batch_may_cover=False)
 
     def _open_verdict(

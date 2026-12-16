@@ -158,6 +158,8 @@ def test_access_key_controls_double_click_limits_and_translucent_windows():
     dont = fb.add_button(Rect(10, 10, 80, 20), "保存しない(N)", access_key="Alt+N")
     fb.access_controls = [dont]
     assert fb.access_key_controls() == [dont] and dont.access_key == "Alt+N"
+    fb.access_controls = None  # the search ran out of time: "not known", not "nothing"
+    assert fb.access_key_controls() is None
     assert DesktopBackend.double_click_limits(fb) == (0.5, 4, 4) == fb.double_click_limits()
     fb.double_click = (0.4, 8, 8)
     assert fb.double_click_limits() == (0.4, 8, 8)
