@@ -63,6 +63,28 @@ OUTCOME_ERROR = "エラーで中断しました: {message}"
 NEED_LOGIN = "Claude にサインインしていません。サインインしてください。"
 API_KEY_REMOVED = "APIキーの環境変数（{names}）を無効にしました。プランのサインインで動作します。"
 NOT_PLAN_LOGIN = "プランのサインイン以外の認証（{source}）が使われています。API課金になる可能性があります。"
+#: What authenticates, in words: never the internal values Claude Code reports.
+AUTH_SOURCES = {
+    "ANTHROPIC_API_KEY": "環境変数 ANTHROPIC_API_KEY の APIキー",
+    "api_key": "APIキー",
+    "apiKeyHelper": "apiKeyHelper の設定で得る APIキー",
+    "api_key_helper": "apiKeyHelper の設定で得る APIキー",
+    "/login managed key": "Claude Console の APIキー",
+    "ANTHROPIC_AUTH_TOKEN": "環境変数 ANTHROPIC_AUTH_TOKEN のトークン",
+    "oauth_token": "種類を確認できないトークン",
+    "profile": "Anthropic のプロファイル",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "外部から渡されたトークン",
+    "CCR_OAUTH_TOKEN_FILE": "外部から渡されたトークン",
+    "third_party": "他社のクラウドサービス",
+    "bedrock": "Amazon Bedrock",
+    "vertex": "Google Vertex AI",
+    "foundry": "Microsoft Foundry",
+    "anthropicAws": "Claude Platform on AWS",
+    "anthropicGoogleCloud": "Claude Platform on Google Cloud",
+    "mantle": "Amazon Bedrock（Mantle）",
+    "gateway": "クラウドのゲートウェイ",
+}
+AUTH_SOURCE_UNKNOWN = "種類を確認できない認証"
 LIMIT_REACHED = "プランの利用上限に達しました。{reset}"
 LIMIT_RESET_AT = "{time} にリセットされます。"
 LIMIT_WARNING = "プランの利用上限が近づいています（{percent}%）。"

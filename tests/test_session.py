@@ -286,20 +286,20 @@ def test_api_key_login_is_refused_when_plan_only(make_rig):
 
 def test_session_that_reports_api_billing_is_refused_when_plan_only(make_rig):
     rig = make_rig()
-    rig.hub.server_info = {**PLAN_INFO, "account": {"subscriptionType": "Claude API", "apiProvider": "firstParty"}}
+    rig.hub.server_info = {**PLAN_INFO, "account": {"apiKeySource": "/login managed key", "tokenSource": "none", "apiProvider": "firstParty"}}
     rig.start(Phase.ERROR)
-    assert "Claude API" in rig.log.of(PhaseChanged)[-1].detail
+    assert "/login managed key" in rig.log.of(PhaseChanged)[-1].detail
     assert rig.hub.clients[0].disconnected and rig.log.of(SessionReady) == []
 
 
 def test_without_plan_only_a_non_plan_session_runs_with_a_warning(make_rig):
     rig = make_rig(plan_only=False)
-    rig.hub.server_info = {**PLAN_INFO, "account": {"subscriptionType": "Claude API", "apiProvider": "firstParty"}}
+    rig.hub.server_info = {**PLAN_INFO, "account": {"apiKeySource": "/login managed key", "tokenSource": "none", "apiProvider": "firstParty"}}
     rig.start()
     assert not rig.sanitized
     (ready,) = rig.log.of(SessionReady)
     assert ready.plan_login is False
-    assert [n for n in rig.log.of(Notice) if n.level == "warn" and "Claude API" in n.message]
+    assert [n for n in rig.log.of(Notice) if n.level == "warn" and "/login managed key" in n.message]
 
 
 def test_connect_failure_is_an_error_and_a_later_request_retries(make_rig):

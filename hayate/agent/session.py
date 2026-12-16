@@ -704,7 +704,8 @@ class AgentController:
             await self._close_client(client)
             raise
         account = info.get("account") if isinstance(info, dict) else None
-        is_plan, source = account_is_plan(account)
+        # When the session says nothing either way, the sign-in check has to have proven the plan.
+        is_plan, source = account_is_plan(account, proven=self._auth is not None and self._auth.plan_login)
         if settings.plan_only and not is_plan:
             await self._close_client(client)
             raise NotPlanLogin(source)
