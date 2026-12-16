@@ -16,7 +16,8 @@ This is the part that turns "left_click (812, 440)" into real input, safely:
 * the ``RunGuard`` is checked between all primitive steps and once more right before
   anything is injected, so Stop / Esc / grabbing the mouse ends the run within a few
   milliseconds, nothing more is pressed, moved or typed, and no key or button stays held
-  (a held button is let go only after Esc, so that nothing is dropped);
+  (a held button is let go only after Esc, so that nothing is dropped; if the desktop refuses
+  that Esc, it is let go all the same, and the model and the user are told where);
 * clipboard text reaches the model or a question only when it is not protected, a paste of
   protected content where the screen shows it asks first, and a paste gives the user's
   clipboard back as it was;
@@ -41,14 +42,14 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Callable, Iterator, Protocol
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from .. import strings as S
-from ..desktop.base import BackendError, DesktopBackend, ElementInfo, Rect, WindowInfo
+from ..desktop.base import BackendError, DesktopBackend, ElementInfo, Rect, UserKeyHeld, WindowInfo
 from ..desktop.keys import KeyCombo, parse_combo
 from ..events import Emit, Notice, PointerFeedback, StepFinished, StepStarted
 from ..safety.guard import RunGuard, RunStopped, StopReason
@@ -175,6 +176,26 @@ _DRAG_CHANGED = (
     "the place where the drag ends changed while dragging, so the drag was cancelled with Esc and nothing was "
     "dropped. Look at the new screenshot."
 )
+# The Esc that cancels a drag could not be sent (``_escape_drag``), so the button was let go without it. {why} is
+# _NO_ESC_MODIFIER or _NO_ESC; {where} is _LET_GO_AT in the screenshot's coordinates, or _LET_GO_SOMEWHERE when
+# the pointer could not be read or was not on the display of the screenshot.
+_DRAG_DROPPED = (
+    "the place where the drag ends changed while dragging; the drag could not be cancelled with Esc ({why}), so the "
+    "mouse button was let go {where} and something may have been dropped there. Look at the new screenshot."
+)
+_DROPPED_BEFORE_ASKING = (
+    "this step needed the user's answer, and the drag had to be cancelled before asking, but it could not be "
+    "cancelled with Esc ({why}), so the mouse button was let go {where} and something may have been dropped there. "
+    "The user was not asked. Look at the new screenshot."
+)
+_DROPPED_GIVEN_UP = (
+    "The drag that was under way could not be cancelled with Esc ({why}), so the mouse button was let go {where} "
+    "and something may have been dropped there."
+)
+_NO_ESC_MODIFIER = "the user kept a modifier key down"
+_NO_ESC = "the desktop did not take the key"
+_LET_GO_AT = "at ({x}, {y})"
+_LET_GO_SOMEWHERE = "where the pointer was"
 #: Words of the desktop's English refusals (``BackendError``) that tell the panel why one came
 #: (``S.STEP_FAILED_WHY``); the first that matches counts ("blocked by Windows" names an
 #: administrator as well).
@@ -439,14 +460,17 @@ def _line_before(pieces: list[_Piece], k: int) -> str:
 
 def _failure_note(action: Action, error: Exception, partly: str | None = None) -> str:
     """The panel's note for a step that the desktop refused or failed, or that pointed outside the
-    screenshot: Japanese, with the reason where the desktop's English text tells it. ``partly``:
-    the note on what had gone out before (``ActionExecutor._partly``)."""
+    screenshot: Japanese, with the reason where the refusal (``UserKeyHeld``) or else the desktop's
+    English text tells it. ``partly``: the note on what had gone out before (``ActionExecutor._partly``)."""
     text = str(error).lower()
     if isinstance(error, ActionError):
         return S.STEP_OUTSIDE if "outside the screenshot" in text else S.STEP_FAILED
     if action.kind == "open":  # its texts name the target, which tells nothing here
         return S.STEP_OPEN_UNFINISHED if "has not finished opening" in text else S.STEP_OPEN_FAILED
-    why = next((S.STEP_FAILED_WHY[kind] for words, kind in _FAILURE_WORDS if words in text), None)
+    if isinstance(error, UserKeyHeld):  # whatever its text says
+        why: str | None = S.STEP_FAILED_WHY["modifier"]
+    else:
+        why = next((S.STEP_FAILED_WHY[kind] for words, kind in _FAILURE_WORDS if words in text), None)
     if partly is not None:
         return S.STEP_PARTLY_BECAUSE.format(why=why, partly=partly) if why else partly
     return S.STEP_FAILED_BECAUSE.format(why=why) if why else S.STEP_FAILED
@@ -617,6 +641,7 @@ class ActionExecutor:
         self._cached_point: tuple[int, tuple[int, int], _Point] | None = None
         self._release: tuple[tuple[int, int], tuple[_Point, ElementInfo | None]] | None = None  # where a held button goes up
         self._last_escape: float | None = None  # when the agent last let go of Esc (S19)
+        self._dropped: dict[str, str] | None = None  # a drag let go without Esc, not told yet (``_escape_drag``)
         self._blocked_policy: Policy | None = None  # the policy _blocked_seen was filled with
         self._blocked_seen: dict[tuple[str, str], bool] = {}
         self._clicking = False  # between the presses of a double or triple click
@@ -829,6 +854,8 @@ class ActionExecutor:
             self._end_batch()
             self.release_all()
             self.guard.disarm()
+            if self._dropped is not None:  # a drag given up without its Esc, which no step has told about
+                result.lines.append(self._told_drop(_DROPPED_GIVEN_UP))
 
         if result.stopped is None:
             try:
@@ -852,10 +879,14 @@ class ActionExecutor:
         return result
 
     def release_all(self) -> None:
-        """Let go of every key and button the agent is holding."""
+        """Let go of every key and button the agent is holding (Esc as ``_key_up`` does: not the user's)."""
         for key in reversed(self._held_keys):
             try:
+                if key == "esc":
+                    self.guard.note_escape()
                 self.backend.key_up(key)
+                if key == "esc":
+                    self._last_escape = time.monotonic()
             except Exception:
                 pass
         self._held_keys.clear()
@@ -897,9 +928,10 @@ class ActionExecutor:
                 self._menu = None
 
     def _end_batch(self) -> None:
-        """However the batch ended: a held button is let go only after Esc (S20), a copy made in
-        the batch is told from the user's text, and nothing of the batch is kept but a menu that
-        may still be open (the next batch looks at it again)."""
+        """However the batch ended: a held button is let go only after Esc (S20; without it when the
+        Esc cannot be sent, and ``run`` tells where), a copy made in the batch is told from the user's
+        text, and nothing of the batch is kept but a menu that may still be open (the next batch
+        looks at it again)."""
         self._escape_drag()
         try:
             self._resolve_copy()
@@ -1080,14 +1112,21 @@ class ActionExecutor:
         """Ask the user; the takeover watch is paused while they answer. It comes back after a yes
         only once the pointer rests, counted from the answer at the earliest: the user may have
         answered with the mouse and still be moving it away from the card. After a no nothing
-        more of the batch runs, so it does not come back."""
+        more of the batch runs, so it does not come back. A question in the middle of a drag
+        cancels the drag first; when that cannot be done with Esc, the button is let go all the
+        same, and nothing is asked: the step stops, as the screen may have changed under it.
+        Nor is anything asked after a stop that came while the desktop held that Esc back for
+        the user's modifier keys, which can take long (``_escape_drag``)."""
         if self.confirm_fn is None:
             return False
         self.guard.check()  # a request that was stopped has nothing left to ask
         was_armed = self.guard.armed
         self.guard.disarm()
-        self._escape_drag()  # a question in the middle of a drag cancels it: nothing is dropped
+        cancelled = self._escape_drag()  # a question in the middle of a drag cancels it: nothing is dropped
         self.release_all()
+        self.guard.check()  # stopped meanwhile: a drag let go without Esc is told after the batch (``run``)
+        if not cancelled:
+            raise _Stop(self._told_drop(_DROPPED_BEFORE_ASKING), note=S.STEP_DRAG_DROPPED)
         approved = False
         try:
             approved = bool(self.confirm_fn(title, detail, source))
@@ -1406,9 +1445,20 @@ class ActionExecutor:
 
     def _key_down(self, key: str) -> None:
         self.guard.check()
-        if key == "esc":
+        if key == "esc" and self._held_buttons:
+            # With a button of the agent's down (a manual drag) the desktop holds an Esc back for as long as the
+            # user holds a modifier key, as it does the one that cancels a drag: not the user's, however long.
+            with self.guard.own_escape():
+                self.backend.key_down(key)
+        elif key == "esc":
+            # Otherwise it is held back briefly at most, and a wait for the user's modifier key ends in a refusal,
+            # so an Esc seen during it is the user's once the grace is over. The grace starts again once the Esc
+            # has gone out: it may have waited for a modifier key the agent let go of just before.
             self.guard.note_escape()
-        self.backend.key_down(key)
+            self.backend.key_down(key)
+            self.guard.note_escape()
+        else:
+            self.backend.key_down(key)
         self._held_keys.append(key)
 
     def _key_up(self, key: str) -> None:
@@ -1442,32 +1492,86 @@ class ActionExecutor:
             self.guard.sleep(self.timing.key_hold)
             self._key_up(combo.key)
 
-    def _escape_drag(self) -> None:
+    def _escape_drag(self) -> bool:
         """While a mouse button is held: let go of the keys, press Esc, then let go of the button,
         so that a drag is cancelled instead of dropping where the pointer happens to be (S6,
-        S20). Never asks the guard: it runs after a stop too."""
+        S20). Never asks the guard: it runs after a stop too; ``own_escape`` keeps the guard from
+        taking the Esc for the user's while the desktop holds it back for the user's modifier keys.
+
+        Returns False when the button had to be let go without the Esc, which the desktop refused
+        (``UserKeyHeld`` once the user kept a modifier key down too long) or failed: whatever was
+        dragged may have been dropped where the pointer was. The user is told at once, the model
+        by the caller (``_told_drop``). True when no button was held, or the Esc went out (an Esc
+        whose key-up failed is let go of once more after the button, ``_let_go_of_escape``). Never
+        raises."""
         if not self._held_buttons:
-            return
+            return True
         for key in reversed(self._held_keys):  # Ctrl+Esc would open the Start menu
             try:
                 self.backend.key_up(key)
             except Exception:
                 pass
         self._held_keys.clear()
+        pressed = released = False
         try:
-            self.guard.note_escape()
-            self.backend.key_down("esc")
-            self.backend.key_up("esc")
-            self.guard.note_escape()
+            with self.guard.own_escape():
+                self.backend.key_down("esc")
+                pressed = True
+                self.backend.key_up("esc")
+                released = True
             self._last_escape = time.monotonic()
-        except Exception:
+        except Exception as e:
             log.debug("could not press Esc to cancel a drag", exc_info=True)
+            if not pressed:
+                self._dropped = self._drop_facts(e)  # read before the button goes up
         for button in reversed(self._held_buttons):
             try:
                 self.backend.mouse_up(button)  # type: ignore[arg-type]
             except Exception:
                 pass
         self._held_buttons.clear()
+        if pressed and not released:
+            self._let_go_of_escape()
+        if not pressed:
+            try:
+                self.emit(Notice("warn", S.DRAG_DROPPED_NOTICE))
+            except Exception:
+                log.debug("could not show the notice of a drag let go without Esc", exc_info=True)
+        return pressed
+
+    def _let_go_of_escape(self) -> None:
+        """The key-up of the Esc that cancelled a drag failed: try once more, now that the button is up, and else
+        leave it to ``release_all``, which follows ``_escape_drag`` everywhere. An Esc left down would read as the
+        user's to the guard, and stop the run, once its grace is over. Never raises."""
+        try:
+            with self.guard.own_escape():
+                self.backend.key_up("esc")
+            self._last_escape = time.monotonic()
+        except Exception:
+            log.debug("could not let go of the Esc that cancelled a drag", exc_info=True)
+            self._held_keys.append("esc")
+
+    def _drop_facts(self, error: Exception) -> dict[str, str]:
+        """Why the Esc that cancels a drag did not go out, and where the button goes up without it, as the
+        model is told (``_DRAG_DROPPED``): in the coordinates of the screenshot the model works with, or
+        without numbers when the pointer cannot be read or is not on that screenshot's display. Never raises."""
+        why = _NO_ESC_MODIFIER if isinstance(error, UserKeyHeld) else _NO_ESC
+        where = _LET_GO_SOMEWHERE
+        try:
+            x, y = self.backend.cursor_pos()
+            obs = self._obs
+            if obs is not None and obs.region.contains(x, y):
+                ix, iy = obs.viewport.to_image(x, y)
+                where = _LET_GO_AT.format(x=ix, y=iy)
+        except Exception:
+            log.debug("could not read where the pointer is", exc_info=True)
+        return {"why": why, "where": where}
+
+    def _told_drop(self, text: str) -> str:
+        """``text`` (``_DRAG_DROPPED`` or another of its kind) for the drag ``_escape_drag`` let go without
+        its Esc, which counts as told from here on."""
+        dropped, self._dropped = self._dropped, None
+        return text.format(**(dropped or {"why": _NO_ESC, "where": _LET_GO_SOMEWHERE}))
 
     # ------------------------------------------------------ pointer safety
     def _windows(self) -> list[WindowInfo]:
@@ -1778,8 +1882,9 @@ class ActionExecutor:
         self, x: int, y: int, seen: tuple[_Point, ElementInfo | None] | None,
     ) -> _Point:
         """Right before the button is let go: a protected window there, or another control there
-        that would need a question, cancels the drag with Esc instead of dropping (S6). ``seen``
-        is what was approved there before the button went down."""
+        that would need a question, cancels the drag with Esc instead of dropping (S6). When the
+        Esc cannot be sent, the button is let go all the same, and the stop says so and where.
+        ``seen`` is what was approved there before the button went down."""
         try:
             point = self._point_check(x, y)
             element = self._element_at(x, y)
@@ -1790,7 +1895,8 @@ class ActionExecutor:
                 if verdict.kind != "allow":
                     raise _Stop(_DRAG_CHANGED, note=S.STEP_DRAG_CANCELLED)
         except _Stop:
-            self._escape_drag()
+            if not self._escape_drag():
+                raise _Stop(self._told_drop(_DRAG_DROPPED), note=S.STEP_DRAG_DROPPED) from None
             raise
         return point
 
@@ -1939,7 +2045,7 @@ class ActionExecutor:
                 released = self._check_release_again(x1, y1, end)
                 self._release_button("left")
             except BaseException:
-                self._escape_drag()  # Esc first: nothing is dropped where the pointer happens to be
+                self._escape_drag()  # Esc first: nothing is dropped where the pointer happens to be (or run says so)
                 raise
         self._keys_windows = set(start.handles) | set(released.handles)
         self._dirty = True
@@ -2607,7 +2713,9 @@ class ActionExecutor:
         with self._holding(combo.modifiers):
             self._key_down(combo.key)
             try:
-                self.guard.sleep(action.duration)
+                # The agent's own Esc stays down for the hold, longer than the guard's grace: none seen is the user's.
+                with self.guard.own_escape() if combo.key == "esc" else nullcontext():
+                    self.guard.sleep(action.duration)
             finally:
                 self._key_up(combo.key)
         self._menu_after_key(combo, window, focus, before)

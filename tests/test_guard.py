@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from hayate.desktop.base import UserKeyHeld
 from hayate.desktop.fake import FakeBackend
 from hayate.safety.guard import RunGuard, RunStopped
 
@@ -205,6 +206,104 @@ def test_own_escape_press_is_ignored_for_a_moment(setup):
     fb.user_holds_escape(False)
     time.sleep(0.08)
     assert not guard.stopped
+
+
+# ---- own_escape: the agent's Esc may be held back for long before it goes out (the desktop waits for the user's
+# modifier keys first), and is never taken for the user's emergency Esc meanwhile
+
+
+@pytest.fixture
+def long_grace():
+    """A guard whose grace is long enough that a test thread under load is not late for it; ``stops`` has the time of each stop."""
+    fb = FakeBackend(1000, 800)
+    stops = []
+    guard = RunGuard(fb, interval=0.005, escape_grace=0.3, on_stop=lambda reason: stops.append((reason, time.monotonic())))
+    guard.start()
+    guard.begin_task()
+    time.sleep(0.35)  # past the grace that follows begin_task
+    yield fb, guard, stops
+    guard.close()
+
+
+def test_an_esc_seen_inside_own_escape_is_not_the_users_however_long_it_is_held_back(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    time.sleep(0.08)  # past the grace that follows begin_task
+    with guard.own_escape():
+        time.sleep(0.15)  # held back three times the grace (0.05 s) ...
+        fb.user_holds_escape()  # ... then it goes down, as the guard sees it
+        time.sleep(0.15)
+        assert not guard.stopped
+        fb.user_holds_escape(False)
+    time.sleep(0.1)
+    assert not guard.stopped and reasons == []
+
+
+def test_an_esc_seen_within_the_grace_after_own_escape_is_not_a_stop_and_one_seen_after_it_is(long_grace):
+    fb, guard, stops = long_grace
+    with guard.own_escape():
+        fb.user_holds_escape()  # its release does not show yet when the block ends
+    left = time.monotonic()
+    time.sleep(0.1)
+    assert not guard.stopped  # within the grace (0.3 s): still the agent's Esc
+    assert wait_until(lambda: guard.stopped, 2.0)  # still down after the grace: the user's
+    ((reason, when),) = stops
+    assert reason == "escape" and when - left >= 0.2  # not before the grace was over (with room for a late thread)
+
+
+def test_own_escape_is_counted_so_blocks_nest_and_overlap_on_other_threads(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    time.sleep(0.08)
+    entered, leave = threading.Event(), threading.Event()
+
+    def other_thread():
+        with guard.own_escape():
+            entered.set()
+            leave.wait(5)
+
+    other = threading.Thread(target=other_thread, daemon=True)
+    other.start()
+    assert entered.wait(5)
+    with guard.own_escape():
+        with guard.own_escape():
+            fb.user_holds_escape()
+        time.sleep(0.15)  # the inner block ended three graces ago: the outer one still counts
+        assert not guard.stopped
+    time.sleep(0.15)  # this thread's blocks are over, the other thread's is not
+    assert not guard.stopped
+    leave.set()
+    other.join(5)
+    assert wait_until(lambda: guard.stopped)  # none left: the Esc still down is the user's once the grace is over
+    assert reasons == ["escape"]
+
+
+def test_own_escape_gives_its_count_back_when_the_press_fails(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    with pytest.raises(UserKeyHeld):
+        with guard.own_escape():
+            raise UserKeyHeld("The user is holding a modifier key; nothing was typed.")
+    time.sleep(0.08)  # past its grace
+    fb.user_holds_escape()
+    assert wait_until(lambda: guard.stopped)
+    assert reasons == ["escape"]
+
+
+def test_an_esc_still_under_way_for_the_last_request_is_not_the_users_in_the_next(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    with guard.own_escape():
+        guard.end_task()  # the request ends while the worker still waits to press its Esc ...
+        guard.stand_by()
+        guard.begin_task()  # ... and the next one begins
+        time.sleep(0.08)  # past the grace that follows begin_task
+        fb.user_holds_escape()  # the Esc goes out now
+        time.sleep(0.1)
+        assert not guard.stopped
+        fb.user_holds_escape(False)
+    time.sleep(0.1)
+    assert not guard.stopped and reasons == []
 
 
 def test_wait_idle_returns_when_pointer_rests(setup):

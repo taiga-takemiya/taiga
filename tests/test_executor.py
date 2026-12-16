@@ -3,6 +3,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,10 +12,10 @@ import pytest
 from hayate import strings as S
 from hayate.agent.executor import NOT_EXECUTED, NOT_EXECUTED_LOOK, ActionExecutor, DesktopWorker, Timing
 from hayate.agent.observe import ScreenObserver
-from hayate.desktop.base import BackendError, ElementInfo, Rect
+from hayate.desktop.base import BackendError, ElementInfo, Monitor, Rect, UserKeyHeld
 from hayate.desktop.fake import FakeBackend, HotSpot
 from hayate.desktop.keys import parse_combo
-from hayate.events import EventLog, PointerFeedback, StepFinished, StepStarted
+from hayate.events import EventLog, Notice, PointerFeedback, StepFinished, StepStarted
 from hayate.safety.guard import RunGuard
 from hayate.safety.policy import FOR_MODEL_INPUT_TOO_LONG, FOR_MODEL_PROTECTED, PREVIEW_LIMIT, Policy
 
@@ -35,15 +36,18 @@ class Asker:
         return self.answer
 
 
-def make(fb=None, *, blocked=None, answer=True, own_pid=4242, timing=None, every_step=False, watch=False, quality="max"):
+def make(
+    fb=None, *, blocked=None, answer=True, own_pid=4242, timing=None, every_step=False, watch=False, quality="max",
+    target_monitor="auto", escape_grace=0.05,
+):
     fb = fb or FakeBackend(1000, 800)
     policy = Policy(blocked or [])
     log = EventLog()
-    guard = RunGuard(fb, interval=0.005, escape_grace=0.05)
+    guard = RunGuard(fb, interval=0.005, escape_grace=escape_grace)
     if watch:
         guard.start()
     asker = Asker(answer)
-    observer = ScreenObserver(fb, policy, quality=quality, own_pid=own_pid)
+    observer = ScreenObserver(fb, policy, quality=quality, own_pid=own_pid, target_monitor=target_monitor)
     ex = ActionExecutor(
         fb, observer, policy, guard, log, confirm=asker, timing=timing or Timing.instant(),
         confirm_every_step=every_step,
@@ -2563,18 +2567,19 @@ def test_an_approved_run_types_nothing_when_another_terminal_came_to_the_front()
 
 
 class RiskyButtonDuringDrag(FakeBackend):
-    """A risky button appears where the drag ends while the button is held."""
+    """A risky button appears where the drag ends (``risky``) while the button is held, at its ``risky_at``th move."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, risky=Rect(700, 500, 160, 40), risky_at=8, **kwargs):
         super().__init__(*args, **kwargs)
         self.moves = 0
+        self.risky, self.risky_at = risky, risky_at
 
     def move(self, x, y):
         super().move(x, y)
         if "left" in self.held_buttons:
             self.moves += 1
-            if self.moves == 8:
-                self.add_button(Rect(700, 500, 160, 40), "完全に削除")
+            if self.moves == self.risky_at:
+                self.add_button(self.risky, "完全に削除")
 
 
 def test_a_drag_whose_drop_point_becomes_a_risky_control_is_cancelled_with_esc():
@@ -2743,12 +2748,13 @@ BLOCKED = "Input was blocked by Windows (the target may run as administrator)."
 
 
 class Refusing(FakeBackend):
-    """Refuses the ``nth`` call (1-based) of ``method`` with ``message``, as the desktop does when the user
-    holds a modifier key, the screen locks or Windows blocks the input; the calls before it go through."""
+    """Refuses the ``nth`` call (1-based) of ``method`` with ``message`` (an ``error``), as the desktop does when
+    the user holds a modifier key, the screen locks or Windows blocks the input; the calls before it go through."""
 
-    def __init__(self, method=None, nth=0, message=""):
+    def __init__(self, method=None, nth=0, message="", error=BackendError):
         super().__init__(1000, 800)
         self.refuse = (method, nth, message)
+        self.error = error
         self.counts = {}
         self.add_window("メモ帳", Rect(0, 0, 900, 700), "notepad.exe")
 
@@ -2756,7 +2762,7 @@ class Refusing(FakeBackend):
         name, nth, message = self.refuse
         self.counts[method] = self.counts.get(method, 0) + 1
         if method == name and self.counts[method] == nth:
-            raise BackendError(message)
+            raise self.error(message)
 
     def type_text(self, text):
         self._call("type_text")
@@ -3106,3 +3112,464 @@ def test_a_question_declined_after_part_of_the_step_went_out_says_how_much_had()
     fb, ex, log, asker, guard = make(save_prompt(), answer=False)
     result = ex.run([{"action": "key", "text": "n"}])
     assert result.lines[0].endswith("→ NOT DONE: " + declined) and log.of(StepFinished)[-1].note == S.STEP_DECLINED
+
+
+def test_a_refusal_for_a_held_modifier_key_gives_that_reason_whatever_its_text_says():
+    """F1: the desktop refuses with ``UserKeyHeld`` when the user holds Ctrl, Alt, Shift or Win; the panel names that
+    reason also when the English text has none of the words it looks for, partway too. The same text from another
+    refusal tells no reason."""
+    said = "The user is pressing Ctrl; nothing was typed."
+    fb, ex, log, asker, guard = make(Refusing("type_text", 1, said, error=UserKeyHeld))
+    result = ex.run([{"action": "type", "text": "abc"}])
+    assert result.lines[0].endswith("→ FAILED: " + said), result.lines
+    assert log.of(StepFinished)[-1].note == S.STEP_FAILED_BECAUSE.format(why=S.STEP_FAILED_WHY["modifier"])
+    fb, ex, log, asker, guard = make(Refusing("type_text", 2, said, error=UserKeyHeld))
+    result = ex.run([{"action": "type", "text": "0123456789" * 6}])
+    assert result.lines[0].endswith(
+        "→ FAILED partway (24 of its 60 characters had gone in): The user is pressing Ctrl; nothing more was typed."
+    ), result.lines
+    assert log.of(StepFinished)[-1].note == S.STEP_PARTLY_BECAUSE.format(
+        why=S.STEP_FAILED_WHY["modifier"], partly=S.STEP_PARTLY_TYPED
+    )
+    fb, ex, log, asker, guard = make(Refusing("type_text", 1, said))
+    ex.run([{"action": "type", "text": "abc"}])
+    assert log.of(StepFinished)[-1].note == S.STEP_FAILED
+
+
+# ---- the Esc that cancels a drag cannot be sent: the button is let go all the same, and that is told (F2) ----
+class EscRefused(RiskyButtonDuringDrag):
+    """The desktop refuses an Esc while a mouse button is down (``refuse``), as the Windows backend refuses the one
+    that cancels a drag once the user kept a modifier key down too long (``error``: a refusal of another kind).
+    ``stop_at``: the user presses Stop at that move of the held button (``guard`` set by the test), ``stop_in_wait``:
+    while the desktop holds that Esc back; ``blind``: the pointer cannot be read right after; ``wander``: the user
+    moves the pointer there meanwhile."""
+
+    def __init__(
+        self, *args, refuse=True, error=UserKeyHeld, stop_at=None, stop_in_wait=False, blind=False, wander=None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.refuse, self.error, self.stop_at, self.stop_in_wait = refuse, error, stop_at, stop_in_wait
+        self.blind, self.wander = blind, wander
+        self.guard = None
+
+    def key_down(self, key):
+        if key == "esc" and self.held_buttons:
+            if self.stop_in_wait:
+                self.guard.cancel()
+            if self.wander is not None:
+                self.user_moves_mouse(*self.wander)
+            if self.refuse:
+                self.events.append(("refused", key))
+                raise self.error(MODIFIER_TYPED if self.error is UserKeyHeld else BLOCKED)
+        super().key_down(key)
+
+    def cursor_pos(self):
+        if self.blind and self.events_of("refused"):
+            self.blind = False
+            raise BackendError("The pointer could not be read.")
+        return super().cursor_pos()
+
+    def move(self, x, y):
+        super().move(x, y)
+        if self.moves == self.stop_at and "left" in self.held_buttons:
+            self.guard.cancel()
+
+
+def test_a_drag_that_cannot_be_cancelled_with_esc_is_let_go_and_the_step_says_where():
+    """The drop point turned into a risky control, and the desktop refused the Esc that cancels the drag: the button
+    is let go all the same (no Esc key-up for a key-down that never went out), and the model is told why and where,
+    in the coordinates of the screenshot it works with (scaled down here); the panel's note and a notice say so."""
+    fb, ex, log, asker, guard = make(EscRefused(1920, 1080), quality="auto")
+    viewport = ex.last_observation.viewport
+    end = at(ex, Rect(700, 500, 160, 40))
+    result = ex.run([{"action": "left_click_drag", "start_coordinate": [80, 80], "coordinate": end},
+                     {"action": "type", "text": "x"}])
+    names = [e[:2] for e in fb.events]
+    assert names.index(("refused", "esc")) < names.index(("up", "left")) and fb.held_buttons == []
+    assert ("key_down", "esc") not in names and ("key_up", "esc") not in names and fb.typed == []
+    (_, _, ux, uy), = fb.events_of("up")
+    x, y = viewport.to_image(ux, uy)  # where it went up, as the model counts: the end it gave, give or take a pixel
+    assert abs(x - end[0]) <= 1 and abs(y - end[1]) <= 1
+    assert result.failed and result.lines == [
+        f"1. left_click_drag (80, 80)→({end[0]}, {end[1]}) → NOT DONE: the place where the drag ends changed while "
+        "dragging; the drag could not be cancelled with Esc (the user kept a modifier key down), so the mouse button "
+        f"was let go at ({x}, {y}) and something may have been dropped there. Look at the new screenshot.",
+        '2. type "x" → ' + NOT_EXECUTED,
+    ], result.lines
+    assert result.observation is not None and result.stopped is None
+    assert [f.note for f in log.of(StepFinished)] == [S.STEP_DRAG_DROPPED]
+    assert log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
+
+
+def test_a_drag_let_go_where_the_pointer_cannot_be_read_is_told_without_numbers():
+    fb, ex, log, asker, guard = make(EscRefused(1000, 800, blind=True))
+    result = ex.run([{"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [780, 520]}])
+    assert fb.events_of("up") and fb.held_buttons == [] and not fb.blind
+    assert result.lines[0].endswith(
+        "(the user kept a modifier key down), so the mouse button was let go where the pointer was and something "
+        "may have been dropped there. Look at the new screenshot."
+    ), result.lines
+
+
+STOPPED = "Stopped: the user took over. Do not continue; wait for the user."
+DROP_SCENES = {
+    # the drop point turns into a risky control while dragging (the release is checked again)
+    "drop point": [{"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [780, 520]}],
+    # the same in a manual drag, at its first move with the button held: checked again at left_mouse_up
+    "manual drop point": [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"},
+                          {"action": "mouse_move", "coordinate": [780, 520]}, {"action": "left_mouse_up"}],
+    # Enter on the focused 送信 button in the middle of a manual drag needs the user's answer: the drag is
+    # cancelled before asking
+    "question": [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"},
+                 {"action": "mouse_move", "coordinate": [400, 300]}, {"action": "key", "text": "Return"},
+                 {"action": "left_mouse_up"}],
+    # a step of a manual drag fails: the batch ends with the button down
+    "failed step": [{"action": "mouse_move", "coordinate": [100, 100]}, {"action": "left_mouse_down"},
+                    {"action": "mouse_move", "coordinate": [5000, 100]}, {"action": "left_mouse_up"}],
+    # the user presses Stop at the 4th move of the drag, at (180, 140)
+    "stop": [{"action": "left_click_drag", "start_coordinate": [100, 100], "coordinate": [420, 260]}],
+}
+MANUAL_DRAG_LINES = ["1. mouse_move (100, 100) → OK", "2. left_mouse_down → OK"]
+OUTSIDE_LINES = [
+    *MANUAL_DRAG_LINES, "3. mouse_move (5000, 100) → FAILED: coordinate (5000, 100) is outside the screenshot, which "
+    "is 1000x800 px", "4. left_mouse_up → " + NOT_EXECUTED,
+]
+GIVEN_UP = (
+    "The drag that was under way could not be cancelled with Esc (the user kept a modifier key down), so the mouse "
+    "button was let go at ({}) and something may have been dropped there."
+)
+
+
+def drop_scene(scene, *, refuse, **kwargs):
+    fb = EscRefused(
+        1000, 800, refuse=refuse, stop_at=4 if scene == "stop" else None,
+        risky_at=1 if scene == "manual drop point" else 8, **kwargs,
+    )
+    if scene == "question":
+        fb.add_window("メール", Rect(0, 0, 1000, 800), "mailer.exe")
+        fb.focused = ElementInfo(name="送信", role="Button")
+    fb, ex, log, asker, guard = make(fb)
+    fb.guard = guard
+    result = ex.run(DROP_SCENES[scene])
+    return fb, log, asker, result
+
+
+@pytest.mark.parametrize("scene", list(DROP_SCENES))
+def test_a_drag_given_up_without_its_esc_is_told_to_the_model_and_once_to_the_user(scene):
+    """However the drag ends without its Esc: the button is let go, the model learns why and where it was let go, in
+    the step's own line or after the batch's, and the user gets one notice to look at the screen. A question that
+    needed the drag cancelled first is not asked: the screen may have changed under it."""
+    fb, log, asker, result = drop_scene(scene, refuse=True)
+    names = [e[:2] for e in fb.events]
+    assert names.index(("refused", "esc")) < names.index(("up", "left")) and fb.held_buttons == []
+    assert ("key_down", "esc") not in names and ("key_up", "esc") not in names
+    assert log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
+    assert result.lines == {
+        "drop point": [
+            "1. left_click_drag (100, 100)→(780, 520) → NOT DONE: the place where the drag ends changed while "
+            "dragging; the drag could not be cancelled with Esc (the user kept a modifier key down), so the mouse "
+            "button was let go at (780, 520) and something may have been dropped there. Look at the new screenshot.",
+        ],
+        "manual drop point": [
+            *MANUAL_DRAG_LINES, "3. mouse_move (780, 520) → OK",
+            "4. left_mouse_up → NOT DONE: the place where the drag ends changed while dragging; the drag could not be "
+            "cancelled with Esc (the user kept a modifier key down), so the mouse button was let go at (780, 520) and "
+            "something may have been dropped there. Look at the new screenshot.",
+        ],
+        "question": [
+            *MANUAL_DRAG_LINES, "3. mouse_move (400, 300) → OK",
+            "4. key enter → NOT DONE: this step needed the user's answer, and the drag had to be cancelled before "
+            "asking, but it could not be cancelled with Esc (the user kept a modifier key down), so the mouse button "
+            "was let go at (400, 300) and something may have been dropped there. The user was not asked. Look at the "
+            "new screenshot.",
+            "5. left_mouse_up → " + NOT_EXECUTED,
+        ],
+        "failed step": [*OUTSIDE_LINES, GIVEN_UP.format("100, 100")],
+        "stop": [STOPPED, GIVEN_UP.format("180, 140")],
+    }[scene], result.lines
+    notes = [f.note for f in log.of(StepFinished)]
+    assert (notes[-1] == S.STEP_DRAG_DROPPED) == (scene in ("drop point", "manual drop point", "question")), notes
+    assert asker.calls == [] and ("key_down", "enter") not in names
+    assert result.stopped == ("stopped" if scene == "stop" else None)
+
+
+@pytest.mark.parametrize("scene", list(DROP_SCENES))
+def test_when_the_esc_that_cancels_a_drag_goes_out_nothing_new_is_said(scene):
+    fb, log, asker, result = drop_scene(scene, refuse=False)
+    names = [e[:2] for e in fb.events]
+    assert names.index(("key_down", "esc")) < names.index(("key_up", "esc")) < names.index(("up", "left"))
+    assert fb.held_buttons == [] and log.of(Notice) == []
+    assert result.lines == {
+        "drop point": [
+            "1. left_click_drag (100, 100)→(780, 520) → NOT DONE: the place where the drag ends changed while "
+            "dragging, so the drag was cancelled with Esc and nothing was dropped. Look at the new screenshot.",
+        ],
+        "manual drop point": [
+            *MANUAL_DRAG_LINES, "3. mouse_move (780, 520) → OK",
+            "4. left_mouse_up → NOT DONE: the place where the drag ends changed while dragging, so the drag was "
+            "cancelled with Esc and nothing was dropped. Look at the new screenshot.",
+        ],
+        "question": [
+            *MANUAL_DRAG_LINES, "3. mouse_move (400, 300) → OK", "4. key enter → OK",
+            "5. left_mouse_up → NOT DONE: the left button is not held. Press and release within one call.",
+        ],
+        "failed step": OUTSIDE_LINES,
+        "stop": [STOPPED],
+    }[scene], result.lines
+    notes = [f.note for f in log.of(StepFinished)]
+    assert S.STEP_DRAG_DROPPED not in notes
+    assert (notes[-1] == S.STEP_DRAG_CANCELLED) == (scene in ("drop point", "manual drop point")), notes
+    assert len(asker.calls) == (scene == "question") and (("key_down", "enter") in names) == (scene == "question")
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_nothing_is_asked_after_a_stop_that_came_while_the_esc_before_the_question_waited(refuse):
+    """The user pressed Stop while the desktop held back the Esc that cancels the drag before a question (for their
+    modifier keys, which can take long): whether that Esc then went out or not, the question is not asked, and a drag
+    let go without its Esc is told after the stop, as for any other stop in the middle of a drag."""
+    fb, log, asker, result = drop_scene("question", refuse=refuse, stop_in_wait=True)
+    assert asker.calls == [] and result.stopped == "stopped" and fb.held_buttons == []
+    told = [GIVEN_UP.format("400, 300")] if refuse else []
+    assert result.lines == [*MANUAL_DRAG_LINES, "3. mouse_move (400, 300) → OK", STOPPED, *told], result.lines
+    assert log.of(Notice) == ([Notice("warn", S.DRAG_DROPPED_NOTICE)] if refuse else [])
+
+
+def test_a_drag_whose_esc_the_desktop_did_not_take_for_another_reason_says_so():
+    fb, ex, log, asker, guard = make(EscRefused(1000, 800, error=BackendError))
+    result = ex.run(DROP_SCENES["drop point"])
+    assert fb.events_of("up") and fb.held_buttons == [] and log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
+    assert result.lines[0].endswith(
+        "the drag could not be cancelled with Esc (the desktop did not take the key), so the mouse button was let go "
+        "at (780, 520) and something may have been dropped there. Look at the new screenshot."
+    ), result.lines
+
+
+# display B is left of and above the main display A, at 150 %
+TWO_DISPLAYS = [
+    Monitor(0, Rect(0, 0, 1920, 1080), True, 1.0, "A"), Monitor(1, Rect(-2880, -360, 2880, 1620), False, 1.5, "B"),
+]
+END_ON_B = (-1000, 500)  # where the drag ends, in physical pixels on display B
+
+
+def drag_on_b(**kwargs):
+    """A drag on display B, which the screenshot shows (``target_monitor`` "1"), whose drop point turns risky."""
+    quality = kwargs.pop("quality", "max")
+    fb = EscRefused(monitors=TWO_DISPLAYS, risky=Rect(END_ON_B[0] - 80, END_ON_B[1] - 20, 160, 40), **kwargs)
+    fb, ex, log, asker, guard = make(fb, quality=quality, target_monitor="1")
+    obs = ex.last_observation
+    assert obs.region == Rect(-2880, -360, 2880, 1620)
+    start, end = list(obs.viewport.to_image(-2500, 0)), list(obs.viewport.to_image(*END_ON_B))
+    result = ex.run([{"action": "left_click_drag", "start_coordinate": start, "coordinate": end}])
+    return fb, log, obs.viewport, end, result
+
+
+@pytest.mark.parametrize("quality", ["max", "auto", "saver"])
+def test_the_drop_point_is_told_in_the_screenshots_coordinates_on_a_scaled_display_away_from_the_origin(quality):
+    """The screenshot is of display B, away from the origin and at 150 %, scaled for each quality: the point where the
+    button went up is told as the model counts on that screenshot (the end it gave, give or take a pixel)."""
+    fb, log, viewport, end, result = drag_on_b(quality=quality)
+    (_, _, ux, uy), = fb.events_of("up")
+    x, y = viewport.to_image(ux, uy)
+    assert (ux, uy) != (x, y) and abs(x - end[0]) <= 1 and abs(y - end[1]) <= 1
+    said = f"(the user kept a modifier key down), so the mouse button was let go at ({x}, {y}) and something may"
+    assert said in result.lines[0], result.lines
+    assert log.of(Notice) == [Notice("warn", S.DRAG_DROPPED_NOTICE)]
+
+
+def test_a_drag_let_go_on_another_display_than_the_screenshots_is_told_without_numbers():
+    """The user moved the pointer to display A while the desktop held the Esc back: where the button went up has no
+    coordinates on the screenshot of display B, so none are told."""
+    fb, log, viewport, end, result = drag_on_b(wander=(500, 500))
+    assert fb.events_of("up") == [("up", "left", 500, 500)] and fb.held_buttons == []
+    assert "(the user kept a modifier key down), so the mouse button was let go where the pointer was and" in (
+        result.lines[0]
+    ), result.lines
+
+
+class SlowEsc(RiskyButtonDuringDrag):
+    """While a mouse button is down, the desktop holds an Esc back (the user holds a modifier key) for five times the
+    guard's grace in these tests, then sends it: the guard sees it down until its key-up, as GetAsyncKeyState sees
+    an injected key, and looks at it a few times meanwhile."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.looks = self.looks_at_esc = 0
+        self.add_window("メモ帳", Rect(0, 0, 1000, 800), "notepad.exe")
+
+    def poll_user_input(self):
+        seen = super().poll_user_input()
+        self.looks += 1
+        if seen.escape_down:
+            self.looks_at_esc += 1
+        return seen
+
+    def key_down(self, key):
+        if key == "esc" and self.held_buttons:
+            time.sleep(0.25)
+            self.user_holds_escape()
+            looks, deadline = self.looks, time.monotonic() + 2
+            while self.looks < looks + 3 and time.monotonic() < deadline:
+                time.sleep(0.005)
+        super().key_down(key)
+
+    def key_up(self, key):
+        super().key_up(key)
+        if key == "esc":
+            self.user_holds_escape(False)
+
+
+@pytest.mark.parametrize("scene", ["drop point", "model's esc"])
+def test_an_esc_the_desktop_holds_back_longer_than_the_grace_is_not_taken_for_the_users(scene):
+    """The guard takes an Esc seen down for the user's unless the agent is pressing one: ``own_escape`` covers the
+    agent's Esc from before its key-down, however long that waits, until after its key-up, for the Esc that cancels
+    a drag and for the model's own Esc in a manual drag alike. The graces from before its key-down and from its
+    key-up alone (as before ``own_escape``) run out while the desktop holds the key back: the agent's own Esc
+    stopped the run."""
+    batch = DROP_SCENES["drop point"] if scene == "drop point" else [
+        *DROP_SCENES["question"][:3], {"action": "key", "text": "Escape"}, {"action": "left_mouse_up"},
+    ]
+    fb, ex, log, asker, guard = make(SlowEsc(1000, 800), watch=True)
+    try:
+        result = ex.run(batch)
+    finally:
+        guard.close()
+    assert fb.looks_at_esc >= 2 and fb.events_of("key_up")[-1] == ("key_up", "esc") and fb.held_buttons == []
+    assert guard.reason is None and result.stopped is None, result.lines
+    if scene == "drop point":
+        assert "so the drag was cancelled with Esc and nothing was dropped" in result.lines[0], result.lines
+    else:
+        assert result.lines[3:] == ["4. key esc → OK", "5. left_mouse_up → OK"], result.lines
+
+    fb, ex, log, asker, guard = make(SlowEsc(1000, 800), watch=True)
+
+    @contextmanager
+    def grace_only():
+        guard.note_escape()
+        yield
+        guard.note_escape()
+
+    guard.own_escape = grace_only
+    try:
+        ex.run(batch)
+    finally:
+        guard.close()
+    assert fb.looks_at_esc >= 2 and guard.reason == "escape"
+
+
+# ---- the agent's own Esc, as the guard sees it on Windows: GetAsyncKeyState reports an injected key as down too ----
+class SeesOwnEsc(RiskyButtonDuringDrag):
+    """Reports an Esc the agent holds down as down, as GetAsyncKeyState does, and counts the guard's looks (``looks``)
+    and those that saw an Esc down (``looks_at_esc``)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.looks = self.looks_at_esc = 0
+        self.add_window("メモ帳", Rect(0, 0, 1000, 800), "notepad.exe")
+
+    def poll_user_input(self):
+        seen = super().poll_user_input()
+        with self._lock:
+            seen = replace(seen, escape_down=seen.escape_down or "esc" in self.held_keys)
+            self.looks += 1
+            self.looks_at_esc += seen.escape_down
+        return seen
+
+    def wait_for_looks(self, count):
+        looks, deadline = self.looks, time.monotonic() + 2
+        while self.looks < looks + count and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+
+class EscUpFails(SeesOwnEsc):
+    """The key-up of the Esc that cancels a drag fails the first ``fails`` times; its key-down went out."""
+
+    def __init__(self, *args, fails, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fails = fails
+
+    def key_up(self, key):
+        if key == "esc" and self.fails > 0:
+            self.fails -= 1
+            self.events.append(("key_up_failed", key))
+            raise BackendError(BLOCKED)
+        super().key_up(key)
+
+
+@pytest.mark.parametrize("fails", [1, 2])
+def test_an_esc_whose_key_up_failed_after_it_cancelled_a_drag_is_let_go_of_all_the_same(fails):
+    """The Esc that cancels a drag went down, so the drag was cancelled and nothing was dropped, but its key-up failed:
+    it is let go of once more after the button, and else when the batch lets go of everything. Left down, it would
+    read as the user's Esc to the guard once its grace is over, and stop the run for a reason that is not true."""
+    fb, ex, log, asker, guard = make(EscUpFails(1000, 800, fails=fails), watch=True)
+    try:
+        result = ex.run(DROP_SCENES["drop point"])
+        time.sleep(0.3)  # six graces: an Esc left down would have stopped the run by now
+    finally:
+        guard.close()
+    names = [e[:2] for e in fb.events]
+    assert names.count(("key_up_failed", "esc")) == fails and fb.held_keys == [] and fb.held_buttons == []
+    assert names.index(("key_down", "esc")) < names.index(("up", "left")) < names.index(("key_up", "esc"))
+    assert guard.reason is None and result.stopped is None and log.of(Notice) == [], result.lines
+    assert "so the drag was cancelled with Esc and nothing was dropped" in result.lines[0], result.lines
+
+
+def test_the_models_own_esc_held_for_longer_than_the_grace_is_not_taken_for_the_users():
+    """hold_key keeps the agent's own Esc down for six times the guard's grace here, and the guard sees it down all
+    along: it is not the user's."""
+    fb, ex, log, asker, guard = make(SeesOwnEsc(1000, 800), watch=True)
+    try:
+        result = ex.run([{"action": "hold_key", "text": "Escape", "duration": 0.3}])
+    finally:
+        guard.close()
+    assert fb.looks_at_esc >= 2 and fb.events_of("key_up") == [("key_up", "esc")] and fb.held_keys == []
+    assert guard.reason is None and result.stopped is None and not result.failed, result.lines
+
+
+class EscHeldBack(SeesOwnEsc):
+    """With no button down, the desktop holds the model's own Esc back for ``wait`` seconds, as the Windows backend
+    does for 1.5 s at most while a modifier key is down. ``refuse``: that key was the user's, who taps Esc meanwhile,
+    and the Esc is refused (``UserKeyHeld``); else it was one the agent let go of just before, and the Esc goes out."""
+
+    def __init__(self, *args, refuse, wait, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refuse, self.wait = refuse, wait
+
+    def key_down(self, key):
+        if key == "esc" and not self.held_buttons:
+            time.sleep(self.wait)
+            if self.refuse:
+                self.user_holds_escape()  # the user's emergency Esc ...
+                self.wait_for_looks(3)
+                self.user_holds_escape(False)  # ... a tap the guard looked at
+                raise UserKeyHeld(MODIFIER_TYPED)
+        super().key_down(key)
+
+
+def test_an_esc_of_the_users_while_the_desktop_holds_the_models_own_esc_back_stops_the_run():
+    """No button is down, so the desktop holds the model's Esc back briefly at most, and a wait for the user's
+    modifier key ends in a refusal: no Esc of the agent's goes out. The user's Esc during that wait, once the grace
+    noted before the key-down (0.05 s here) is over, stops the run: the guard is not blind for the rest of the wait,
+    as it is (``own_escape``) only while the Esc that cancels a drag is held back."""
+    fb, ex, log, asker, guard = make(EscHeldBack(1000, 800, refuse=True, wait=0.15), watch=True)
+    try:
+        result = ex.run([{"action": "key", "text": "Escape"}, {"action": "type", "text": "x"}])
+    finally:
+        guard.close()
+    assert fb.looks_at_esc >= 2 and fb.events_of("key_down") == [] and fb.typed == []
+    assert guard.reason == "escape" and result.stopped == "escape" and result.lines[-1] == STOPPED, result.lines
+
+
+def test_the_models_own_esc_that_goes_out_late_is_not_taken_for_the_users():
+    """The wait was for a modifier key the agent let go of just before: the model's Esc goes out once the grace noted
+    before its key-down is over, and is seen down until its key-up. Its grace starts again once it has gone out."""
+    fb, ex, log, asker, guard = make(
+        EscHeldBack(1000, 800, refuse=False, wait=0.5), watch=True, escape_grace=0.2,
+        timing=replace(Timing.instant(), key_hold=0.08),
+    )
+    try:
+        result = ex.run([{"action": "key", "text": "Escape"}])
+    finally:
+        guard.close()
+    assert fb.looks_at_esc >= 2 and fb.events_of("key_up") == [("key_up", "esc")] and fb.held_keys == []
+    assert guard.reason is None and result.stopped is None and result.lines == ["1. key esc → OK"], result.lines

@@ -11,7 +11,7 @@ Esc is watched for the whole task. The pointer is watched while the agent is act
 (``arm`` .. ``disarm``): the guard knows where the agent last put the pointer, so any
 position farther than ``tolerance`` from that spot can only be the human, and the run
 stops. The agent's own pointer moves are bracketed by ``own_motion()`` so they are never
-mistaken for the user.
+mistaken for the user, and its own Esc presses by ``own_escape()``.
 
 Between ``end_task()`` and the next ``begin_task()`` the guard is *ended*: ``check()``
 raises, so work that is still on the worker thread for a request that is already over
@@ -89,6 +89,7 @@ class RunGuard:
         self._gen = 0  # bumped whenever pointer expectations change
         self._expected: tuple[int, int] | None = None
         self._ignore_escape_until = 0.0
+        self._own_escapes = 0  # depth of own_escape(), on all threads together
         self._last_user_motion = 0.0  # monotonic time the human last moved the pointer
 
         self._thread: threading.Thread | None = None
@@ -343,9 +344,32 @@ class RunGuard:
                     self._expected = pos
 
     def note_escape(self) -> None:
-        """The agent is about to press Esc itself; do not treat it as the user's."""
+        """The agent is about to press Esc itself, or has just let go of it; do not treat it as the
+        user's (for ``escape_grace`` from now: an Esc that the desktop may hold back long before it goes
+        out, or that stays down longer than that, is bracketed with ``own_escape`` instead)."""
         with self._lock:
             self._ignore_escape_until = time.monotonic() + self._escape_grace
+
+    @contextmanager
+    def own_escape(self) -> Iterator[None]:
+        """Bracket an Esc the agent presses itself, from before its key-down to after its key-up.
+
+        No Esc seen down meanwhile is taken for the user's, however long the key-down takes (the
+        desktop holds an Esc back while the user holds Ctrl, Alt, Shift or Win: the one that cancels
+        the agent's drag for a long while) or the key stays down, and none within ``escape_grace``
+        after the block either, so that its release is covered too. Only for such an Esc: an Esc of
+        the user's is lost meanwhile. Counted, so blocks may nest and run on several threads at
+        once. Not reset by ``begin_task`` or ``stand_by``: an Esc the worker is still pressing for
+        an earlier request is not the user's either.
+        """
+        with self._lock:
+            self._own_escapes += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._own_escapes = max(self._own_escapes - 1, 0)
+                self._ignore_escape_until = max(self._ignore_escape_until, time.monotonic() + self._escape_grace)
 
     # ------------------------------------------------------------- internals
     def _far(self, a: tuple[int, int], b: tuple[int, int]) -> bool:
@@ -356,7 +380,7 @@ class RunGuard:
         last_gen = -1
         while not self._quit.wait(self._interval):
             with self._lock:
-                busy, gen = self._busy, self._gen
+                busy, gen, escaping = self._busy, self._gen, self._own_escapes
             try:
                 snap = self._backend.poll_user_input()
             except Exception:
@@ -370,7 +394,9 @@ class RunGuard:
                     self._last_user_motion = now
                 last_seen, last_gen = snap.cursor, self._gen
                 if self._reason is None and self._active:
-                    if snap.escape_down and now >= self._ignore_escape_until:
+                    # Likewise an Esc, while the agent presses one (before the look or after it) and for a grace after.
+                    agents_escape = bool(escaping or self._own_escapes) or now < self._ignore_escape_until
+                    if snap.escape_down and not agents_escape:
                         reason = "escape"
                     elif self._armed and not ours and self._expected is not None and self._far(snap.cursor, self._expected):
                         reason = "mouse"

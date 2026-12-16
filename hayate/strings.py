@@ -240,6 +240,10 @@ STEP_OTHER_WINDOW = "前面のウィンドウが変わっていたため、入�
 STEP_CHANGED_WHILE_ASKED = "確認している間に画面が変わったため、実行しませんでした"
 STEP_INPUT_TARGET_CHANGED = "入力先が変わったため、ここから先は入力しませんでした"
 STEP_DRAG_CANCELLED = "ドラッグの行き先が変わったため、Esc キーで取り消しました"
+# The Esc that cancels a drag could not be sent (the user kept Ctrl, Alt, Shift or Win down, say), so the mouse
+# button was let go where the pointer was, without it: under the step, and as a notice to look at the screen.
+STEP_DRAG_DROPPED = "Esc キーで取り消せなかったため、ドラッグをその位置で終えました"
+DRAG_DROPPED_NOTICE = "Esc キーでドラッグを取り消せなかったため、その位置でマウスのボタンを離しました。画面を確かめてください。"
 STEP_PROTECTED_OPENED = "保護されたアプリが前面に出たため、ここで止めました"
 STEP_SCREEN_CHANGED = "画面が変わっていたため、押しませんでした"
 STEP_LOOK_AGAIN = "画面が変わったため、続きは新しい画面を確かめてから行います"
