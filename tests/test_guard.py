@@ -1,0 +1,201 @@
+import threading
+import time
+
+import pytest
+
+from hayate.desktop.fake import FakeBackend
+from hayate.safety.guard import RunGuard, RunStopped
+
+
+def wait_until(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+@pytest.fixture
+def setup():
+    fb = FakeBackend(1000, 800)
+    fb.user_moves_mouse(100, 100)
+    reasons = []
+    guard = RunGuard(fb, interval=0.005, tolerance=20, escape_grace=0.05, on_stop=reasons.append)
+    guard.start()
+    yield fb, guard, reasons
+    guard.close()
+
+
+def test_cancel_wakes_sleep_and_first_reason_wins(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    threading.Timer(0.05, guard.cancel).start()
+    started = time.monotonic()
+    with pytest.raises(RunStopped) as e:
+        guard.sleep(5)
+    assert time.monotonic() - started < 1
+    assert e.value.reason == "stopped"
+    guard.cancel("mouse")
+    assert guard.reason == "stopped"
+    assert reasons == ["stopped"]
+
+
+def test_begin_task_clears_previous_stop(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.cancel()
+    assert guard.stopped
+    guard.begin_task()
+    assert not guard.stopped
+    guard.check()
+    guard.sleep(0.01)
+
+
+def test_user_moving_mouse_while_armed_stops_the_run(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.arm(fb.cursor_pos())
+    time.sleep(0.03)
+    assert not guard.stopped
+    fb.user_moves_mouse(400, 400)
+    assert wait_until(lambda: guard.stopped)
+    assert guard.reason == "mouse"
+    assert reasons == ["mouse"]
+
+
+def test_small_jitter_is_tolerated(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.arm(fb.cursor_pos())
+    fb.user_moves_mouse(110, 95)
+    time.sleep(0.06)
+    assert not guard.stopped
+
+
+def test_not_armed_means_mouse_is_free(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    fb.user_moves_mouse(700, 700)
+    time.sleep(0.05)
+    assert not guard.stopped
+    guard.arm(fb.cursor_pos())
+    guard.disarm()
+    fb.user_moves_mouse(10, 10)
+    time.sleep(0.05)
+    assert not guard.stopped
+
+
+def test_own_motion_is_not_a_takeover(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.arm(fb.cursor_pos())
+    for step in range(40):
+        with guard.own_motion():
+            fb.move(100 + step * 20, 100 + step * 10)
+        time.sleep(0.002)
+    time.sleep(0.05)
+    assert not guard.stopped
+    fb.user_moves_mouse(0, 0)
+    assert wait_until(lambda: guard.stopped)
+    assert guard.reason == "mouse"
+
+
+def test_own_motion_notices_the_user_fighting_for_the_mouse(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    guard.arm(fb.cursor_pos())
+    with guard.own_motion():
+        fb.move(200, 200)
+    fb.user_moves_mouse(600, 600)  # human yanks it before the next step of a drag
+    with pytest.raises(RunStopped):
+        with guard.own_motion():
+            fb.move(210, 210)
+    assert guard.reason == "mouse"
+
+
+def test_escape_stops_during_the_whole_task_even_when_not_armed(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    time.sleep(0.08)  # past the grace period that follows begin_task
+    fb.user_holds_escape()
+    assert wait_until(lambda: guard.stopped)
+    assert guard.reason == "escape"
+
+
+def test_escape_outside_a_task_is_ignored(setup):
+    fb, guard, reasons = setup
+    fb.user_holds_escape()
+    time.sleep(0.05)
+    assert not guard.stopped
+    guard.begin_task()
+    guard.end_task()
+    time.sleep(0.08)
+    assert not guard.stopped
+
+
+def test_own_escape_press_is_ignored_for_a_moment(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    time.sleep(0.08)
+    guard.note_escape()
+    fb.user_holds_escape()
+    time.sleep(0.02)
+    assert not guard.stopped
+    fb.user_holds_escape(False)
+    time.sleep(0.08)
+    assert not guard.stopped
+
+
+def test_wait_idle_returns_when_pointer_rests(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    stop = threading.Event()
+
+    def wiggle():
+        n = 0
+        while not stop.is_set() and n < 20:
+            fb.user_moves_mouse(300 + n * 15, 300)
+            n += 1
+            time.sleep(0.01)
+
+    t = threading.Thread(target=wiggle)
+    t.start()
+    time.sleep(0.05)
+    started = time.monotonic()
+    assert guard.wait_idle(0.08, 2.0) is True
+    waited = time.monotonic() - started
+    stop.set()
+    t.join()
+    assert 0.05 < waited < 1.0
+    assert not guard.stopped  # not armed, so wiggling is not a takeover
+
+
+def test_wait_idle_times_out_when_the_user_keeps_moving(setup):
+    fb, guard, reasons = setup
+    guard.begin_task()
+    stop = threading.Event()
+
+    def wiggle():
+        n = 0
+        while not stop.is_set():
+            fb.user_moves_mouse(300 + (n % 50) * 5, 300)
+            n += 1
+            time.sleep(0.005)
+
+    t = threading.Thread(target=wiggle)
+    t.start()
+    time.sleep(0.03)
+    try:
+        assert guard.wait_idle(0.1, 0.25) is False
+    finally:
+        stop.set()
+        t.join()
+
+
+def test_wait_idle_is_immediate_when_nothing_moved(setup):
+    fb, guard, reasons = setup
+    time.sleep(0.03)
+    started = time.monotonic()
+    assert guard.wait_idle(0.02, 1.0) is True
+    assert time.monotonic() - started < 0.2

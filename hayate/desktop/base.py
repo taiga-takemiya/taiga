@@ -1,0 +1,252 @@
+"""Platform-neutral desktop primitives.
+
+Everything above this layer (action executor, safety checks, MCP tools, UI) talks to a
+``DesktopBackend``. A backend only implements thin primitives; timing, batching, drag
+interpolation, paste-vs-type decisions and settling live in ``hayate.agent.executor`` so
+they are shared by every platform and can be tested without Windows.
+
+Coordinate convention: every x/y/Rect here is in *physical* pixels of the virtual desktop
+(the same space Win32 uses in a per-monitor-DPI-aware process). The primary monitor's
+top-left is (0, 0); monitors to the left of or above it have negative coordinates.
+
+Threading: a backend instance is used from one dedicated worker thread only (see
+``hayate.agent.executor.DesktopWorker``). Backends may rely on that, e.g. for COM.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:  # Pillow is only needed by implementations
+    from PIL import Image
+
+MouseButton = Literal["left", "right", "middle"]
+
+
+class BackendError(Exception):
+    """A desktop operation failed. The message is shown to the model, keep it short."""
+
+
+@dataclass(frozen=True)
+class Rect:
+    left: int
+    top: int
+    width: int
+    height: int
+
+    @property
+    def right(self) -> int:
+        return self.left + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.top + self.height
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (self.left + self.width // 2, self.top + self.height // 2)
+
+    @property
+    def area(self) -> int:
+        return max(self.width, 0) * max(self.height, 0)
+
+    def contains(self, x: int, y: int) -> bool:
+        return self.left <= x < self.right and self.top <= y < self.bottom
+
+    def intersection(self, other: "Rect") -> "Rect | None":
+        left = max(self.left, other.left)
+        top = max(self.top, other.top)
+        right = min(self.right, other.right)
+        bottom = min(self.bottom, other.bottom)
+        if right <= left or bottom <= top:
+            return None
+        return Rect(left, top, right - left, bottom - top)
+
+    def inflated(self, margin: int) -> "Rect":
+        return Rect(self.left - margin, self.top - margin, self.width + 2 * margin, self.height + 2 * margin)
+
+    def clamp_point(self, x: int, y: int) -> tuple[int, int]:
+        return (min(max(x, self.left), self.right - 1), min(max(y, self.top), self.bottom - 1))
+
+
+@dataclass(frozen=True)
+class Monitor:
+    index: int  # 0-based, stable for the lifetime of the backend
+    rect: Rect
+    primary: bool
+    scale: float = 1.0  # DPI scale factor, e.g. 1.5 for "150%"
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    handle: int
+    title: str
+    app: str  # executable name without path, e.g. "notepad.exe"; "" if unknown
+    rect: Rect
+    minimized: bool = False
+    maximized: bool = False
+    foreground: bool = False
+    pid: int = 0
+
+
+@dataclass(frozen=True)
+class UserInput:
+    """Snapshot used to notice the human taking over."""
+
+    cursor: tuple[int, int]
+    escape_down: bool = False
+
+
+@dataclass(frozen=True)
+class ElementInfo:
+    """What the accessibility layer knows about the control under a point (best effort)."""
+
+    name: str
+    role: str  # e.g. "Button", "Edit", "Hyperlink", "MenuItem"; "" if unknown
+    rect: Rect | None = None
+    value: str | None = None
+    enabled: bool = True
+    is_password: bool = False
+
+
+class DesktopBackend(ABC):
+    """Thin, synchronous desktop primitives. All methods may block briefly."""
+
+    #: short identifier: "windows", "x11", "fake"
+    name: str = "base"
+
+    #: True when windows excluded via the UI's capture-exclusion never appear in ``capture``
+    supports_capture_exclusion: bool = False
+
+    # ------------------------------------------------------------------ screen
+    @abstractmethod
+    def monitors(self) -> list[Monitor]:
+        """All monitors, primary first is not required; ``index`` identifies them."""
+
+    @abstractmethod
+    def capture(self, rect: Rect) -> "Image.Image":
+        """Grab ``rect`` (physical px) as an RGB image of exactly rect.width x rect.height."""
+
+    @abstractmethod
+    def cursor_pos(self) -> tuple[int, int]:
+        ...
+
+    @abstractmethod
+    def poll_user_input(self) -> UserInput:
+        """Pointer position and whether Esc is physically held.
+
+        Unlike every other method this one is called from a *second* thread (the
+        takeover watchdog), so it must be thread-safe and must never block.
+        """
+
+    # ------------------------------------------------------------------- mouse
+    @abstractmethod
+    def move(self, x: int, y: int) -> None:
+        """Move the pointer, generating real mouse-move input."""
+
+    @abstractmethod
+    def mouse_down(self, button: MouseButton = "left") -> None:
+        ...
+
+    @abstractmethod
+    def mouse_up(self, button: MouseButton = "left") -> None:
+        ...
+
+    @abstractmethod
+    def scroll(self, dx: int, dy: int) -> None:
+        """Scroll at the current pointer position by wheel notches.
+
+        ``dy > 0`` scrolls the content down (towards the end of the document),
+        ``dx > 0`` scrolls right.
+        """
+
+    # ---------------------------------------------------------------- keyboard
+    @abstractmethod
+    def key_down(self, key: str) -> None:
+        """Press a key given by its canonical name from ``hayate.desktop.keys``."""
+
+    @abstractmethod
+    def key_up(self, key: str) -> None:
+        ...
+
+    @abstractmethod
+    def type_text(self, text: str) -> None:
+        """Type literal text as Unicode key events (no shortcuts, layout independent).
+
+        ``"\\n"`` presses Enter and ``"\\t"`` presses Tab.
+        """
+
+    # --------------------------------------------------------------- clipboard
+    @abstractmethod
+    def get_clipboard_text(self) -> str | None:
+        ...
+
+    @abstractmethod
+    def set_clipboard_text(self, text: str) -> None:
+        ...
+
+    # ----------------------------------------------------------------- windows
+    @abstractmethod
+    def list_windows(self) -> list[WindowInfo]:
+        """Visible top-level application windows, front-most first."""
+
+    @abstractmethod
+    def foreground_window(self) -> WindowInfo | None:
+        ...
+
+    @abstractmethod
+    def focus_window(self, handle: int) -> bool:
+        """Bring a window to the front (restoring it if minimised). True on success."""
+
+    # ------------------------------------------------------------------- shell
+    @abstractmethod
+    def open_target(self, target: str) -> None:
+        """Open an app name, file, folder, URL or URI with the OS shell.
+
+        Raises ``BackendError`` if the shell cannot resolve it.
+        """
+
+    # ----------------------------------------------------------- accessibility
+    def element_at(self, x: int, y: int) -> ElementInfo | None:
+        """Accessibility info for the control at a point, or None when unavailable.
+
+        Must return within a fraction of a second even if the target app is hung.
+        """
+        return None
+
+    def focused_element(self) -> ElementInfo | None:
+        """Accessibility info for the control that has keyboard focus, or None."""
+        return None
+
+    # --------------------------------------------------------------- lifecycle
+    def close(self) -> None:
+        """Release OS resources. Safe to call more than once."""
+
+    # ----------------------------------------------------------------- helpers
+    def virtual_rect(self) -> Rect:
+        mons = self.monitors()
+        left = min(m.rect.left for m in mons)
+        top = min(m.rect.top for m in mons)
+        right = max(m.rect.right for m in mons)
+        bottom = max(m.rect.bottom for m in mons)
+        return Rect(left, top, right - left, bottom - top)
+
+    def monitor_at(self, x: int, y: int) -> Monitor:
+        mons = self.monitors()
+        for m in mons:
+            if m.rect.contains(x, y):
+                return m
+        for m in mons:
+            if m.primary:
+                return m
+        return mons[0]
+
+    def primary_monitor(self) -> Monitor:
+        mons = self.monitors()
+        for m in mons:
+            if m.primary:
+                return m
+        return mons[0]

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+models/
+.DS_Store
+Thumbs.db
+report.xml
+*.log
+uv.lock.bak

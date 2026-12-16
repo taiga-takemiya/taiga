@@ -1,0 +1,61 @@
+import pytest
+
+from hayate.desktop.base import Rect
+from hayate.desktop.scaling import (
+    MODEL_MAX_EDGE, MODEL_MAX_TOKENS, QUALITY_LIMITS, Viewport, fit_size, image_size_for, visual_tokens,
+)
+
+
+def test_visual_tokens_rounds_up_per_patch():
+    assert visual_tokens(28, 28) == 1
+    assert visual_tokens(29, 28) == 2
+    assert visual_tokens(1456, 819) == 52 * 30
+
+
+def test_fit_size_matches_documented_examples():
+    # Documented behaviour for the 1568 px / 1568 token tier.
+    saver = QUALITY_LIMITS["saver"]
+    assert fit_size(1920, 1080, saver) == (1456, 819)
+    assert fit_size(1075, 1520, saver) == (924, 1307)
+    assert fit_size(800, 600, saver) == (800, 600)  # already fits: untouched
+
+
+@pytest.mark.parametrize("size", [(1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440), (1080, 1920), (1366, 768), (5120, 1440)])
+@pytest.mark.parametrize("quality", ["auto", "saver", "max"])
+@pytest.mark.parametrize("dpi", [1.0, 1.25, 1.5, 2.0])
+def test_image_size_always_within_model_limits(size, quality, dpi):
+    w, h = image_size_for(*size, quality=quality, dpi_scale=dpi)
+    assert w <= size[0] and h <= size[1]
+    assert max(w, h) <= MODEL_MAX_EDGE
+    assert visual_tokens(w, h) <= MODEL_MAX_TOKENS
+    assert abs(w / h - size[0] / size[1]) < 0.01
+
+
+def test_auto_quality_keeps_text_legible_but_saves_tokens():
+    assert image_size_for(1920, 1080, "auto", 1.0) == (1459, 821) or visual_tokens(*image_size_for(1920, 1080, "auto", 1.0)) <= 1680
+    # 4K at 150 %: logical 2560x1440 -> about 1946 px wide, far more detail than "saver".
+    w, _ = image_size_for(3840, 2160, "auto", 1.5)
+    assert 1900 <= w <= 2000
+    # "saver" is a floor for auto.
+    assert image_size_for(3840, 2160, "auto", 3.0)[0] >= image_size_for(3840, 2160, "saver")[0]
+
+
+def test_viewport_round_trip_is_exact_enough():
+    vp = Viewport(Rect(-1920, 0, 1920, 1080), 1456, 819)
+    for ix, iy in [(0, 0), (728, 409), (1455, 818), (100, 700)]:
+        sx, sy = vp.to_screen(ix, iy)
+        assert vp.region.contains(sx, sy)
+        bx, by = vp.to_image(sx, sy)
+        assert abs(bx - ix) <= 1 and abs(by - iy) <= 1
+
+
+def test_viewport_clamps_out_of_range_points():
+    vp = Viewport(Rect(0, 0, 1920, 1080), 1456, 819)
+    assert vp.to_screen(99999, -5) == (1919, 0)
+    assert not vp.in_image(1456, 10)
+
+
+def test_viewport_rect_to_screen_is_clipped():
+    vp = Viewport(Rect(100, 50, 1000, 500), 500, 250)
+    r = vp.rect_to_screen(400, 200, 300, 300)
+    assert r.left == 900 and r.top == 450 and r.right == 1100 and r.bottom == 550

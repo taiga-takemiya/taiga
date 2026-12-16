@@ -1,0 +1,88 @@
+name: Windows
+
+# Hayate is a Windows app that is developed on Linux. These jobs run everything that needs a
+# real Windows desktop (screen capture, input, window handling, the installer) on GitHub's
+# Windows machines. Results are published as annotations and in the job summary.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        run: python -m pip install --disable-pip-version-check uv
+
+      - name: Install Hayate (locked versions)
+        run: python -m uv sync --locked --extra dev --extra voice
+
+      - name: Tests
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe -m pytest -q -ra --junitxml=report.xml > pytest.txt 2>&1
+
+      - name: Self-test
+        if: hashFiles('hayate/selftest.py') != ''
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe -m hayate --selftest > selftest.txt 2>&1
+
+      - name: Report
+        if: always()
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt
+
+  install:
+    name: Installer on a fresh machine
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the installer the way a user does
+        if: hashFiles('scripts/install.bat') != ''
+        shell: cmd
+        run: call scripts\install.bat < NUL > install.txt 2>&1
+
+      - name: The installed app answers
+        if: always() && hashFiles('scripts/install.bat') != ''
+        continue-on-error: true
+        shell: cmd
+        run: |
+          .venv\Scripts\python.exe -m hayate --version > version.txt 2>&1
+          .venv\Scripts\python.exe -m hayate --selftest > selftest.txt 2>&1
+          dir "%USERPROFILE%\Desktop" > shortcuts.txt 2>&1
+          exit /b 0
+
+      - name: Report
+        if: always() && hashFiles('scripts/install.bat') != ''
+        shell: cmd
+        run: |
+          if exist .venv\Scripts\python.exe (
+            .venv\Scripts\python.exe .github\scripts\annotate.py install --text "installer output" install.txt --text "version" version.txt --text "self-test" selftest.txt --text "desktop" shortcuts.txt
+          ) else (
+            python .github\scripts\annotate.py install --text "installer output" install.txt
+            exit /b 1
+          )

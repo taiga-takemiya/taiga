@@ -1,0 +1,226 @@
+import asyncio
+import base64
+
+import pytest
+
+from hayate.agent import tools as T
+from hayate.agent.executor import ActionExecutor, DesktopWorker, Timing
+from hayate.agent.observe import ScreenObserver
+from hayate.agent.tools import ToolRuntime
+from hayate.desktop.base import Rect
+from hayate.desktop.fake import FakeBackend
+from hayate.events import EventLog, Phase
+from hayate.safety.guard import RunGuard
+from hayate.safety.policy import Policy
+
+
+class Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+class Harness:
+    def __init__(self, *, max_steps=60, answer="はい", confirm=True):
+        self.fb = FakeBackend(1000, 800)
+        self.fb.add_window("メモ帳", Rect(0, 0, 900, 700), "notepad.exe")
+        policy = Policy([])
+        self.guard = RunGuard(self.fb, interval=0.005, escape_grace=0.05)
+        self.confirms = []
+        observer = ScreenObserver(self.fb, policy, quality="max", own_pid=4242)
+        self.executor = ActionExecutor(
+            self.fb, observer, policy, self.guard, EventLog(), timing=Timing.instant(),
+            confirm=lambda title, detail, source: (self.confirms.append((title, detail, source)), confirm)[1],
+        )
+        self.worker = DesktopWorker()
+        self.clock = Clock()
+        self.phases = []
+        self.stuck = 0
+        self.questions = []
+        self.answer = answer
+        self.max_steps = max_steps
+
+        async def ask(question, options):
+            self.questions.append((question, options))
+            return self.answer
+
+        self.rt = ToolRuntime(
+            self.executor, self.worker, max_steps=lambda: self.max_steps, ask=ask,
+            on_phase=self.phases.append, on_stuck=self._stuck, clock=self.clock,
+        )
+        self.guard.begin_task()
+        self.executor.begin_task(1)
+        self.executor.look()
+        self.rt.begin_task()
+
+    def _stuck(self):
+        self.stuck += 1
+
+    def close(self):
+        self.worker.shutdown()
+
+
+@pytest.fixture
+def h():
+    harness = Harness()
+    yield harness
+    harness.close()
+
+
+def texts(result):
+    return [c["text"] for c in result["content"] if c["type"] == "text"]
+
+
+def images(result):
+    return [c for c in result["content"] if c["type"] == "image"]
+
+
+async def test_computer_returns_text_then_a_jpeg_screenshot(h):
+    result = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}, {"action": "type", "text": "abc"}]})
+    assert "is_error" not in result
+    assert result["content"][0]["type"] == "text"
+    assert "1. left_click (300, 200) → OK" in texts(result)[0]
+    assert "The image is the screen now." in texts(result)[0]
+    (image,) = images(result)
+    assert image["mimeType"] == "image/jpeg" and base64.b64decode(image["data"])[:2] == b"\xff\xd8"
+    assert h.fb.clicks() == [(300, 200, "left")] and h.fb.typed == ["abc"]
+    assert h.rt.calls == 1 and h.rt.images_sent == 1
+    assert h.phases == [Phase.ACTING, Phase.THINKING]
+    assert not h.rt.busy
+
+
+async def test_a_single_action_without_the_list_is_accepted(h):
+    result = await h.rt.computer({"action": "key", "text": "ctrl+s"})
+    assert "key ctrl+s → OK" in texts(result)[0]
+
+
+async def test_zoom_adds_its_image_before_the_screenshot(h):
+    result = await h.rt.computer({"actions": [{"action": "zoom", "region": [0, 0, 200, 100]}]})
+    assert len(images(result)) == 2
+    assert "Image 1:" in texts(result)[0] and "Image 2 is the screen now." in texts(result)[0]
+    assert h.rt.images_sent == 1  # only full screenshots count towards the conversation budget
+
+
+async def test_a_call_sent_together_with_the_previous_one_is_refused(h):
+    first = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}]})
+    assert images(first)
+    second = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [500, 500]}]})
+    assert texts(second) == [T.MSG_TOO_SOON] and not images(second)
+    assert h.fb.clicks() == [(300, 200, "left")]
+    h.clock.now += 1.0  # a real model round trip later
+    third = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [500, 500]}]})
+    assert images(third) and len(h.fb.clicks()) == 2
+    assert h.rt.calls == 2
+
+
+async def test_overlapping_calls_are_refused(h):
+    slow = asyncio.ensure_future(h.rt.computer({"actions": [{"action": "wait", "duration": 0.4}]}))
+    await asyncio.sleep(0.05)
+    assert h.rt.busy
+    other = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [10, 10]}]})
+    assert texts(other) == [T.MSG_OVERLAP]
+    assert images(await slow)
+    assert h.fb.clicks() == []
+
+
+async def test_step_limit_refuses_further_calls_and_reports_a_stuck_model():
+    h = Harness(max_steps=2)
+    try:
+        for _ in range(2):
+            assert images(await h.rt.computer({"actions": [{"action": "screenshot"}]}))
+            h.clock.now += 1.0
+        assert not h.rt.limit_hit
+        for expected_stuck in (0, 0, 1):
+            refused = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [10, 10]}]})
+            assert texts(refused) == [T.MSG_STEP_LIMIT]
+            assert h.stuck == expected_stuck
+            h.clock.now += 1.0
+        assert h.rt.limit_hit and h.rt.calls == 2 and h.fb.clicks() == []
+        h.rt.begin_task()
+        assert not h.rt.limit_hit and h.rt.calls == 0
+    finally:
+        h.close()
+
+
+async def test_confirm_text_is_passed_to_the_user_and_blank_confirm_is_ignored(h):
+    await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}], "confirm": "  "})
+    assert h.confirms == []
+    h.clock.now += 1.0
+    await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}], "confirm": "メールを送信します"})
+    assert len(h.confirms) == 1 and "メールを送信します" in " ".join(h.confirms[0][:2])
+    assert h.confirms[0][2] == "model"
+
+
+async def test_declined_confirmation_runs_nothing():
+    h = Harness(confirm=False)
+    try:
+        result = await h.rt.computer({"actions": [{"action": "left_click", "coordinate": [300, 200]}], "confirm": "削除します"})
+        assert "Nothing was run" in texts(result)[0]
+        assert h.fb.clicks() == []
+    finally:
+        h.close()
+
+
+async def test_bad_arguments_are_reported_to_the_model_not_raised(h):
+    result = await h.rt.computer({"actions": [{"action": "fly"}]})
+    assert "Nothing was run" in texts(result)[0] and "unknown action" in texts(result)[0]
+    h.clock.now += 1.0
+    result = await h.rt.computer({})
+    assert "Nothing was run" in texts(result)[0]
+
+
+async def test_internal_failure_is_an_error_result(h, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(h.executor, "run", boom)
+    result = await h.rt.computer({"actions": [{"action": "screenshot"}]})
+    assert result.get("is_error") is True and "RuntimeError" in texts(result)[0]
+    assert not h.rt.busy and h.phases[-1] == Phase.THINKING
+
+
+async def test_ask_user_returns_the_answer_and_a_fresh_screenshot(h):
+    result = await h.rt.ask_user({"question": " どのファイルですか？ ", "options": ["A.txt", "", "B.txt", 3, "x", "y"]})
+    assert h.questions == [("どのファイルですか？", ("A.txt", "B.txt", "3", "x"))]
+    assert "<user_answer>\nはい\n</user_answer>" in texts(result)[0]
+    assert "Screenshot:" in texts(result)[0] and len(images(result)) == 1
+    assert h.rt.images_sent == 1 and not h.rt.busy
+
+
+async def test_ask_user_without_an_answer_or_question(h):
+    h.answer = None
+    result = await h.rt.ask_user({"question": "続けますか？"})
+    assert texts(result) == [T.MSG_NO_ANSWER] and not images(result)
+    result = await h.rt.ask_user({"question": "   "})
+    assert "Not asked" in texts(result)[0]
+    assert len(h.questions) == 1
+
+
+async def test_ask_user_is_busy_while_waiting():
+    h = Harness()
+    gate = asyncio.Event()
+    seen = []
+
+    async def ask(question, options):
+        seen.append(h.rt.busy)
+        await gate.wait()
+        return "OK"
+
+    h.rt._ask = ask
+    try:
+        pending = asyncio.ensure_future(h.rt.ask_user({"question": "?"}))
+        await asyncio.sleep(0.02)
+        assert h.rt.busy and seen == [True]
+        gate.set()
+        await pending
+        assert not h.rt.busy
+    finally:
+        h.close()
+
+
+def test_build_server_exposes_exactly_the_two_tools(h):
+    server = T.build_server(h.rt)
+    assert server["type"] == "sdk" and server["name"] == "pc"
+    assert T.ALLOWED_TOOLS == ["mcp__pc__computer", "mcp__pc__ask_user"]
