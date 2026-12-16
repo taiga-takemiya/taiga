@@ -73,8 +73,11 @@ ACTIONABLE_ROLES = frozenset(
     }
 )  # fmt: skip
 
-#: Roles of the placeholder a Chromium window answers with before its accessibility tree exists.
+#: What a Chromium window answers with before its accessibility tree exists: a container
+#: without children, or a pane with one of these names, children or not. Chrome and Edge both
+#: answered with an unnamed pane on the test machines.
 CONTAINER_ROLES = frozenset({"", "Pane", "Document", "Window", "Group", "Custom"})
+PLACEHOLDER_PANE_NAMES = frozenset({"", "Chrome Legacy Window"})
 
 #: List entries, and the roles of what they are made of in Explorer: the icon and the text of
 #: each column ("Edit" elements named after the column in the details view). A point on such a
@@ -92,8 +95,9 @@ TRANSACTION_TIMEOUT_MS = 1500
 SLOW_QUERY_S = 0.8
 SKIP_SLOW_PROCESS_S = 60.0
 #: How long to keep asking a Chromium window that has no accessibility tree yet, and how often.
-#: Below the second the app's self-test allows for one look-up.
-TREE_WAIT_S = 0.7
+#: On the test machines the button of a page that had just opened was there after 0.3 s in
+#: Chrome and after 1.8 s in Edge, whose look-ups ran into the timeout meanwhile.
+TREE_WAIT_S = 2.0
 TREE_POLL_S = 0.05
 
 
@@ -126,11 +130,11 @@ class UiaClient:
     machines.
 
     Chromium builds its accessibility tree only once a client asks for it, and the tree
-    arrives a moment later; until then a look-up finds an empty placeholder (the document,
-    or the "Chrome Legacy Window" pane) instead of the button under the pointer. For a
-    Chromium window the client therefore asks again for a little while when the answer is
-    a container without children. A window that never builds a tree is not waited for
-    again for a minute.
+    arrives a moment later; until then a look-up finds a placeholder (an unnamed pane, the
+    "Chrome Legacy Window" pane, an empty document) instead of the button under the pointer.
+    For a Chromium window the client therefore asks again for a little while when the answer
+    looks like one, also when a look-up runs into the timeout meanwhile. A window that never
+    builds a tree is not waited for again for a minute.
     """
 
     def __init__(self, automation: Any, point_type: Any) -> None:
@@ -182,7 +186,9 @@ class UiaClient:
             element = find()
             info = self._describe(element, at_point) if element else None
             placeholder = chromium and (
-                info is None or (info.role in CONTAINER_ROLES and not self._walker.GetFirstChildElement(element))
+                info is None
+                or (info.role == "Pane" and info.name in PLACEHOLDER_PANE_NAMES)
+                or (info.role in CONTAINER_ROLES and not self._walker.GetFirstChildElement(element))
             )
         except Exception:  # COM errors, timeouts, elements that vanished: all mean "no answer"
             log.debug("UI Automation look-up failed", exc_info=True)
@@ -194,7 +200,9 @@ class UiaClient:
     ) -> tuple[ElementInfo | None, float]:
         """Ask again until Chromium's accessibility tree is there; the first look-up asked it to build one.
 
-        Returns the last answer and how long its look-up took (for the time budget).
+        A look-up that runs into the timeout meanwhile does not end the wait: the browser is
+        busy building the tree. Returns the last answer and how long its look-up took (for the
+        time budget).
         """
         answer = (first.role or "no role") if first is not None else "none"
         log.debug("No accessibility tree yet in process %d (answer: %s); asking again", pid, answer)
@@ -203,12 +211,14 @@ class UiaClient:
         while time.monotonic() - started < TREE_WAIT_S:
             time.sleep(TREE_POLL_S)
             info, placeholder, elapsed = look_up()
-            if not placeholder or elapsed > SLOW_QUERY_S:
-                if not placeholder:
-                    log.debug("The accessibility tree of process %d arrived after %.2f s", pid, time.monotonic() - started)
+            if not placeholder:
+                log.debug("The accessibility tree of process %d arrived after %.2f s", pid, time.monotonic() - started)
                 return info, elapsed
         self._no_wait_until[pid] = time.monotonic() + SKIP_SLOW_PROCESS_S
-        log.info("Process %d built no accessibility tree within %.1f s; not waiting for one for %.0f s", pid, TREE_WAIT_S, SKIP_SLOW_PROCESS_S)
+        log.info(
+            "Process %d built no accessibility tree within %.1f s; not waiting for one for %.0f s",
+            pid, TREE_WAIT_S, SKIP_SLOW_PROCESS_S,
+        )  # fmt: skip
         return info, elapsed
 
     def _describe(self, element: Any, at_point: bool) -> ElementInfo:
@@ -219,7 +229,7 @@ class UiaClient:
         """
         info = _read(element)
         inside = wants_parent(info.role, info.name)
-        part = at_point and not info.item_type and info.role in ITEM_PART_ROLES
+        part = at_point and info.role in ITEM_PART_ROLES
         if inside or part:
             parent = self._walker.GetParentElement(element)
             role = role_for_control_type(int(parent.CurrentControlType)) if parent else ""

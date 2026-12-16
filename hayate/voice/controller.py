@@ -195,7 +195,7 @@ class VoiceInput(QObject):
         try:
             recognizer = self._make_recognizer()
         except Exception as e:
-            log.warning("the speech model did not load: %s: %s", type(e).__name__, e)
+            log.warning("the speech model did not load: %s", type(e).__name__)  # its text holds the user's path
             recognizer = None
         else:
             log.info("speech model loaded in %.2f s", time.perf_counter() - started)

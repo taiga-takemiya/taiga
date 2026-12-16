@@ -4,13 +4,12 @@
     Hayate (ハヤテ) のショートカットと自動起動の設定を削除します。
 
 .DESCRIPTION
-    管理者権限は不要です。設定・ログ・音声モデルは残します（-RemoveData を付けると削除します）。
-    ハヤテのフォルダー自体は削除しません。このあと手動で削除できます。
-    実行方法: このファイルを右クリック →「PowerShell で実行」、または
-      powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -RemoveData
+    管理者権限は不要です。ハヤテのフォルダー自体は削除しません。このあと手動で削除できます。
+    設定・ログ・音声モデル（%LOCALAPPDATA%\Hayate）も削除するかは、途中で尋ねます。
+    実行方法: 同じフォルダーの uninstall.bat をダブルクリックします。
 
 .PARAMETER RemoveData
-    設定・ログ・音声モデル（%LOCALAPPDATA%\Hayate）も削除します。
+    設定・ログ・音声モデル（%LOCALAPPDATA%\Hayate）も、尋ねずに削除します。
 
 .PARAMETER NoPause
     終了時にキー入力を待ちません。
@@ -79,12 +78,20 @@ try {
     }
 
     if ($DataDir -and (Test-Path -LiteralPath $DataDir)) {
-        if ($RemoveData) {
+        $removeData = [bool]$RemoveData
+        if (-not $removeData) {
+            Write-Host ''
+            Write-Host "設定・ログ・音声モデルが残っています: $DataDir"
+            Write-Host 'これも削除する場合は y を入力して Enter キーを、残す場合は Enter キーだけを押してください。'
+            $answer = ''
+            try { $answer = Read-Host '削除しますか？ (y/N)' } catch { }  # no console input: keep the data
+            $removeData = "$answer".Trim() -match '^[yｙ]'  # -match ignores case; ｙ: the input method may be on
+        }
+        if ($removeData) {
             Remove-Item -LiteralPath $DataDir -Recurse -Force
             Write-Note "設定・ログ・音声モデルを削除しました: $DataDir"
         } else {
             Write-Note "設定・ログ・音声モデルは残してあります: $DataDir"
-            Write-Note '（これも削除するには、-RemoveData を付けて実行してください）'
         }
     }
 

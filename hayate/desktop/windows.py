@@ -48,6 +48,9 @@ _CLIPBOARD_PRIVACY_FORMATS = (
     "CanIncludeInClipboardHistory",
     "CanUploadToCloudClipboard",
 )
+#: Registered clipboard format with a random token: content this backend put on the clipboard.
+_CLIPBOARD_OWN_FORMAT = "HayateClipboardContent"
+_TOKEN_BYTES = 16
 
 _MONITOR_CACHE_S = 1.0
 _PROCESS_CACHE_S = 10.0  # elevation and executable name per process id
@@ -148,8 +151,8 @@ class WindowsBackend(DesktopBackend):
         self._last_input = UserInput(self._cursor() or (0, 0))
         self._held: dict[str, _Press] = {}
         self._ime_off: list[int] = []  # IME windows switched off for the agent's input, to switch on again
-        #: (clipboard sequence number, private, owner) of what this backend put on the clipboard last
-        self._clipboard_mark: tuple[int, bool, WindowInfo | None] | None = None
+        #: (token, private, owner) of what this backend put on the clipboard last
+        self._clipboard_mark: tuple[bytes, bool, WindowInfo | None] | None = None
         self._out_of_reach: _TimedCache[bool] = _TimedCache(_PROCESS_CACHE_S)
         self._process_names: _TimedCache[str] = _TimedCache(_PROCESS_CACHE_S)
         self._start_apps: list[tuple[str, str]] | None = None
@@ -586,7 +589,7 @@ class WindowsBackend(DesktopBackend):
             if not self._put_clipboard(win32.CF_UNICODETEXT, text.encode("utf-16-le", "surrogatepass") + b"\0\0"):
                 raise BackendError(_CLIPBOARD_FAILED)
             self._mark_private()
-        self._remember_clipboard(False, None)
+            self._mark_own(False, None)
 
     def clipboard_is_private(self, is_protected: Callable[[WindowInfo], bool] | None = None) -> bool:
         """Whether the clipboard content must not be handed to the model; never raises.
@@ -599,12 +602,12 @@ class WindowsBackend(DesktopBackend):
         another program keeps the clipboard open, counts as private.
         """
         try:
-            mark = self._clipboard_mark
-            if mark is not None and mark[0] == self._user32.GetClipboardSequenceNumber():
-                _number, private, owner = mark  # put there by this backend and unchanged since
+            with self._clipboard():
+                known = self._own_content()
+                private = known[0] if known is not None else self._marked_private()
+            if known is not None:
+                owner = known[1]  # put there by this backend: the window it had come from
             else:
-                with self._clipboard():
-                    private = self._marked_private()
                 owner = self._owner_info(self._user32.GetClipboardOwner()) if is_protected and not private else None
             return private or (owner is not None and is_protected is not None and bool(is_protected(owner)))
         except Exception:
@@ -647,8 +650,11 @@ class WindowsBackend(DesktopBackend):
                 total += size
             if not items:
                 return None
-            private, owner = self._marked_private(), self._user32.GetClipboardOwner()
-        return SavedClipboard(tuple(items), private, self._owner_info(owner))
+            known = self._own_content()
+            if known is None:
+                known = (self._marked_private(), self._owner_info(self._user32.GetClipboardOwner()))
+            private, owner = known
+        return SavedClipboard(tuple(items), private, owner)
 
     def restore_clipboard(self, saved: SavedClipboard | None) -> None:
         """Put back what ``save_clipboard`` returned, kept out of clipboard history like the assistant's text.
@@ -660,12 +666,12 @@ class WindowsBackend(DesktopBackend):
         with self._clipboard():
             if not self._user32.EmptyClipboard():
                 raise BackendError(_CLIPBOARD_FAILED)
-            privacy = {self._user32.RegisterClipboardFormatW(name) for name in _CLIPBOARD_PRIVACY_FORMATS} - {0}
-            outcomes = [self._put_clipboard(number, data) for number, data in saved.items if number not in privacy]
+            marks = {self._user32.RegisterClipboardFormatW(name) for name in (*_CLIPBOARD_PRIVACY_FORMATS, _CLIPBOARD_OWN_FORMAT)}
+            outcomes = [self._put_clipboard(number, data) for number, data in saved.items if number not in marks]
             if not any(outcomes):
                 raise BackendError(_CLIPBOARD_FAILED)
             self._mark_private()
-        self._remember_clipboard(saved.private, saved.owner)
+            self._mark_own(saved.private, saved.owner)
 
     def _mark_private(self) -> None:
         """Keep what was just put on the clipboard out of clipboard history and cloud sync; best effort."""
@@ -700,15 +706,31 @@ class WindowsBackend(DesktopBackend):
             return None
         return self._describe_window(owner, self._class_name(owner), False)
 
-    def _remember_clipboard(self, private: bool, owner: WindowInfo | None) -> None:
-        """Note what this backend has just put on the clipboard, for ``clipboard_is_private``.
+    def _mark_own(self, private: bool, owner: WindowInfo | None) -> None:
+        """Tag what was just put on the open clipboard as this backend's, with how private it is.
 
-        The sequence number is read after closing the clipboard, in case Windows counts the
-        change only then. A change by another program in between shows as a clipboard owner:
-        after a change by this backend, which opens the clipboard without a window, there is none.
+        The tag is a fresh random token in a format of its own, so that no change by another
+        program, however soon after, passes for this backend's.
         """
-        number = self._user32.GetClipboardSequenceNumber()
-        self._clipboard_mark = (number, private, owner) if number and not self._user32.GetClipboardOwner() else None
+        token = os.urandom(_TOKEN_BYTES)
+        registered = self._user32.RegisterClipboardFormatW(_CLIPBOARD_OWN_FORMAT)
+        self._clipboard_mark = (token, private, owner) if registered and self._put_clipboard(registered, token) else None
+
+    def _own_content(self) -> tuple[bool, WindowInfo | None] | None:
+        """(private, owner) of the content of the open clipboard if this backend put it there, else None."""
+        mark = self._clipboard_mark
+        registered = self._user32.RegisterClipboardFormatW(_CLIPBOARD_OWN_FORMAT) if mark else 0
+        if not mark or not registered or not self._user32.IsClipboardFormatAvailable(registered):
+            return None
+        memory = self._user32.GetClipboardData(registered)
+        source = self._kernel32.GlobalLock(memory) if memory and self._kernel32.GlobalSize(memory) >= _TOKEN_BYTES else None
+        if not source:
+            return None
+        try:
+            token = ctypes.string_at(source, _TOKEN_BYTES)
+        finally:
+            self._kernel32.GlobalUnlock(memory)
+        return (mark[1], mark[2]) if token == mark[0] else None
 
     def _put_clipboard(self, clipboard_format: int, data: bytes) -> bool:
         """Give ``data`` to the open clipboard; False when Windows refuses."""

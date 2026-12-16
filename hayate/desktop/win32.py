@@ -645,7 +645,6 @@ PROTOTYPES: dict[str, dict[str, tuple[Any, tuple[Any, ...]]]] = {
         "IsClipboardFormatAvailable": (BOOL, (UINT,)),
         "EnumClipboardFormats": (UINT, (UINT,)),
         "GetClipboardFormatNameW": (INT, (UINT, LPWSTR, INT)),
-        "GetClipboardSequenceNumber": (DWORD, ()),
         "GetClipboardOwner": (HANDLE, ()),
         "GetClipboardData": (HANDLE, (UINT,)),
         "SetClipboardData": (HANDLE, (UINT, HANDLE)),

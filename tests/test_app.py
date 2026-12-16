@@ -184,11 +184,13 @@ class World:
         self.opened: list[object] = []
         self.open_ok = True
         self.effects_class = FakeEffects
+        self.parts_panel = FakePanel  # app_module._make_panel for the real one
+        self.parts_border = FakeEffects  # app_module._make_border for the real one
         self.shells: list[HayateApp] = []
 
     def parts(self) -> Parts:
         return Parts(
-            panel=FakePanel, effects=lambda store: self.effects_class(store), border=FakeEffects,
+            panel=self.parts_panel, effects=lambda store: self.effects_class(store), border=self.parts_border,
             voice=self._voice, controller=FakeController, backend=lambda: self.backend,
             hotkeys=lambda parent: HotkeyManager(parent, system=self.system),
             foreground=lambda: self.foreground, open_path=self._open,
@@ -222,6 +224,8 @@ class World:
         for shell in self.shells:
             shell.shutdown()
             shell.panel.deleteLater()
+            for window in shell.border.windows():  # the real border's strips have no parent
+                window.deleteLater()
             if shell.settings_dialog is not None:
                 shell.settings_dialog.deleteLater()
 
@@ -302,12 +306,48 @@ def test_first_run_started_hidden_shows_the_welcome_without_focus(world):
 
 def test_events_reach_every_view(world, qtbot):
     shell = world.started()
+    shell.ui_bridge.capture_excluded = True  # as after a passing probe on Windows
     events = [PhaseChanged(Phase.IDLE), TaskStarted(1, "x"), PointerFeedback(10, 20), TaskFinished(1, "done")]
     for event in events:
         shell.bridge(event)
     assert shell.panel.events == events
     assert shell.effects.events == events and shell.border.events == events
     assert shell.tray.tooltip() == "ハヤテ — 準備OK"
+
+
+def test_the_border_gets_no_events_without_capture_exclusion(world):
+    shell = world.started()
+    assert shell.border_available() is False  # nothing proven yet (and never off Windows)
+    shell.bridge(TaskStarted(1, "x"))
+    shell.bridge(PointerFeedback(10, 20))
+    assert shell.border.events == [] and shell.border.hidden == 2  # kept hidden instead
+    assert len(shell.effects.events) == 2
+
+
+def test_the_real_border_never_shows_in_screenshots(world, qtbot):
+    """With the real ScreenBorder: the frame appears only while capture exclusion is active."""
+    world.parts_border = app_module._make_border
+    shell = world.started(show_screen_border=True)
+    border = shell.border
+
+    def visible():
+        return [strip for strip in border.windows() if strip.isVisible()]
+
+    shell.bridge(TaskStarted(1, "x"))
+    shell.bridge(PointerFeedback(10, 20))
+    assert visible() == []  # capture exclusion is off: Claude would see the frame
+    shell.ui_bridge.before_capture()  # and nothing that only the effects would hide is left
+    assert visible() == []
+
+    shell.ui_bridge.capture_excluded = True  # what a passing probe sets
+    shell.bridge(TaskStarted(2, "y"))
+    assert len(visible()) == 4
+
+    shell.own.excluded_ok = False
+    shell.own.exclusion_failed.emit()  # Windows refused one of our windows mid-task
+    assert visible() == []
+    shell.bridge(PointerFeedback(30, 40))
+    assert visible() == []  # it does not come back with the next event
 
 
 def test_events_from_the_agent_thread_arrive_on_the_gui_thread(world, qtbot):
@@ -499,6 +539,43 @@ def test_new_conversation_from_the_tray(world):
     shell.panel.new_conversation = lambda: cleared.append(1)  # a panel that clears its own feed
     shell.tray.new_conversation_requested.emit()
     assert cleared == [1]
+    assert shell.controller.calls.count("new_conversation") == 1  # the panel tells the agent itself
+
+
+def test_new_conversation_never_uses_the_panels_private_handler(world):
+    shell = world.started()
+    private = []
+    shell.panel._new_conversation = lambda: private.append(1)  # not part of the contract
+    shell.tray.new_conversation_requested.emit()
+    assert private == []
+    assert shell.controller.calls[-1] == "new_conversation"
+
+
+# The shell relies on two things of the real panel that the UI contract does not spell
+# out; these tests make a change on either side fail here instead of in the user's hands.
+def test_the_real_panel_stays_in_sight_on_a_tray_click_while_busy(world):
+    world.parts_panel = app_module._make_panel
+    shell = world.started(first_run_done=True, voice_enabled=False)
+    panel = shell.panel
+    assert panel.isVisible()
+    shell.bridge(TaskStarted(1, "メモ帳を開いて"))
+    shell.bridge(PhaseChanged(Phase.THINKING))
+    assert panel.busy
+    shell.tray.toggle_requested.emit()
+    assert panel.isVisible()  # Stop stays in sight: Panel.closeEvent turns the close into the slim bar
+
+    shell.bridge(TaskFinished(1, "done", "終わりました。"))
+    shell.bridge(PhaseChanged(Phase.IDLE))
+    assert not panel.busy
+    shell.tray.toggle_requested.emit()
+    assert not panel.isVisible()
+
+
+def test_the_real_panel_starts_a_new_conversation_exactly_once(world):
+    world.parts_panel = app_module._make_panel
+    shell = world.started(first_run_done=True, voice_enabled=False)
+    shell.tray.new_conversation_requested.emit()
+    # Through Panel.new_conversation() once the panel has it, directly before that; never twice.
     assert shell.controller.calls.count("new_conversation") == 1
 
 
@@ -558,8 +635,10 @@ def test_self_test_from_the_tray_shows_the_report(world, qtbot, monkeypatch):
 
     seen = {}
 
-    def fake_run(*, gui=None, hotkeys_active=None, store=None, input_test=False):
-        seen.update(gui=gui, hotkeys_active=hotkeys_active, store=store, thread=threading.get_ident())
+    def fake_run(*, gui=None, hotkeys_active=None, store=None, input_test=False, start_audio=True):
+        seen.update(
+            gui=gui, hotkeys_active=hotkeys_active, store=store, thread=threading.get_ident(), start_audio=start_audio,
+        )
         return [selftest.Check("OS", "ok", "Windows"), selftest.Check("マイク", "warn", "見つかりません", "接続してください")]
 
     monkeypatch.setattr(selftest, "run_selftest", fake_run)
@@ -573,6 +652,7 @@ def test_self_test_from_the_tray_shows_the_report(world, qtbot, monkeypatch):
     assert dialog.selftest_button.isEnabled()
     assert seen["gui"] is shell.calls and seen["store"] is world.store
     assert seen["thread"] != threading.get_ident()  # not on the GUI thread
+    assert seen["start_audio"] is False  # that short-lived thread never starts the sound system
     assert seen["hotkeys_active"] == {"hotkey_summon": True, "hotkey_talk": True}
 
 
@@ -657,6 +737,54 @@ def test_backend_factory_trusts_exclusion_only_after_the_probe(world, qtbot, mon
     shell.own.exclusion_failed.emit()  # later, Windows refuses one of our windows
     assert shell.ui_bridge.capture_excluded is False
     assert backend.supports_capture_exclusion is False
+
+
+def test_the_border_option_follows_the_probe(world, qtbot, monkeypatch, as_windows):
+    monkeypatch.setattr(ExclusionProbe, "run", lambda self, capture: True)
+    shell = world.started()
+    shell.open_settings()  # opened before the probe has decided
+    box, note = shell.settings_dialog.show_border, shell.settings_dialog.border_note
+    assert not box.isEnabled() and not note.isHidden()
+
+    in_background(qtbot, shell.controller.backend_factory)
+    qtbot.waitUntil(box.isEnabled, timeout=2000)  # told from the worker thread, applied on the GUI thread
+    assert note.isHidden()
+
+    shell.own.excluded_ok = False
+    shell.own.exclusion_failed.emit()
+    assert not box.isEnabled() and not note.isHidden()
+
+
+def test_a_window_refused_during_the_probe_switches_exclusion_off(world, qtbot, monkeypatch, as_windows):
+    """Windows refuses one of our windows while the start-up probe runs (e.g. the user opens one then)."""
+    refuse = threading.Event()
+    monkeypatch.setattr(native, "exclude_from_capture", lambda hwnd: not refuse.is_set())
+    shell = world.started()
+    late: list[QWidget] = []
+
+    def probe(self, capture):
+        refuse.set()  # from now on SetWindowDisplayAffinity fails
+
+        def open_a_window():
+            window = QWidget()
+            window.setGeometry(40, 40, 200, 120)
+            window.show()
+            late.append(window)
+
+        shell.calls.call(open_a_window, timeout=2.0)
+        return True  # the probe's own windows were excluded before that
+
+    monkeypatch.setattr(ExclusionProbe, "run", probe)
+    try:
+        backend = in_background(qtbot, shell.controller.backend_factory)
+        assert shell.own.excluded_ok is False
+        assert shell.ui_bridge.capture_excluded is False
+        assert backend.supports_capture_exclusion is False  # so the observer paints our windows out
+        assert shell.border_available() is False
+    finally:
+        for window in late:
+            window.close()
+            window.deleteLater()
 
 
 def test_backend_factory_falls_back_when_the_probe_fails(world, qtbot, monkeypatch, as_windows, caplog):
@@ -891,11 +1019,22 @@ def test_powershell_scripts_keep_the_encoding_windows_powershell_needs(name):
     assert "ハヤテ" in data.decode("utf-8-sig")
 
 
-@pytest.mark.parametrize("name", ["install.bat", "Hayate.bat"])
+@pytest.mark.parametrize("name", ["install.bat", "uninstall.bat", "Hayate.bat"])
 def test_batch_files_keep_the_encoding_cmd_needs(name):
     data = (SCRIPTS / name).read_bytes()
     assert not data.startswith(b"\xef\xbb\xbf")  # the mark would break the first line
     assert data.count(b"\n") == data.count(b"\r\n") > 0  # cmd loses labels in files with bare line feeds
     lines = data.decode("utf-8").split("\r\n")
-    first_japanese = next(index for index, line in enumerate(lines) if not line.isascii())
-    assert any("chcp 65001" in line for line in lines[:first_japanese])  # UTF-8 is switched on before it is needed
+    first_japanese = next((index for index, line in enumerate(lines) if not line.isascii()), len(lines))
+    # UTF-8 is switched on before it is needed (by the file itself or by the PowerShell script it runs)
+    assert any("chcp 65001" in line for line in lines[:first_japanese])
+
+
+@pytest.mark.parametrize("name", ["install", "uninstall"])
+def test_double_click_wrappers_run_their_script_the_same_way(name):
+    text = (SCRIPTS / f"{name}.bat").read_bytes().decode("utf-8")  # keeps the CRLF line ends
+    # This process only may run the script; quoted, so spaces and non-ASCII user names survive.
+    assert f'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0{name}.ps1"' in text
+    assert "\r\npause\r\n" in text  # the window stays open until the result has been read
+    assert "exit /b %HAYATE_RESULT%" in text
+    assert (SCRIPTS / f"{name}.ps1").exists()

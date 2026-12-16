@@ -7,8 +7,8 @@ import sys
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QInputMethodEvent, QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel, QLayout, QWidget
+from PySide6.QtGui import QColor, QHelpEvent, QInputMethodEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
 from hayate.config import SettingsStore
 from hayate.events import (
@@ -19,7 +19,7 @@ from hayate.ui import coords, feed, panel as panel_module, strings as S, theme
 from hayate.ui.coords import ScreenBox
 from hayate.ui.feed import FeedModel
 from hayate.ui.panel import Panel
-from hayate.ui.widgets import ConfirmCard, ErrorCard, QuestionCard, SignInCard, TextBlock, WelcomeCard
+from hayate.ui.widgets import ConfirmCard, ErrorCard, QuestionCard, SignInCard, TextBlock, WelcomeCard, plain_tip
 
 FULL_HD = ScreenBox(0, 0, 1920, 1080, 1.0, (0, 0, 1920, 1040), True)
 LAPTOP = ScreenBox(0, 0, 1366, 768, 1.0, (0, 0, 1366, 728), True)
@@ -262,21 +262,128 @@ def test_streamed_text_appears_while_it_arrives(make):
     assert kinds(panel) == ["request", "text"]
     assert rows(panel)[1].text == "まず、メモ帳を開きます。"
     assert panel._feed.widgets[1].text() == "まず、メモ帳を開きます。"
-    # A step ends the block; text after it is a new row.
+    # A step follows: that text was a working note and goes; text after the step is a new row.
     panel.handle_event(StepStarted(1, 1, "open", "開く", "メモ帳"))
+    assert kinds(panel) == ["request", "step"]
+    assert len(panel._feed.widgets) == 2 and isinstance(panel._feed.widgets[1], feed._StepRow)
     panel.handle_event(AssistantDelta(1, "開きました。"))
-    assert kinds(panel) == ["request", "text", "step", "text"]
+    assert kinds(panel) == ["request", "step", "text"]
+    assert panel._feed.widgets[2].text() == "開きました。"
 
 
 def test_done_summary_that_differs_from_the_last_text_is_added(make):
     panel, _actions, _store = make()
     idle(panel)
     start(panel)
-    panel.handle_event(AssistantText(1, "途中の説明です。"))
     panel.handle_event(StepStarted(1, 1, "key", "キー操作", "Ctrl+S"))
     panel.handle_event(StepFinished(1, 1, True))
+    panel.handle_event(AssistantText(1, "保存できたか確認します。"))
     finish(panel, 1, "done", "保存しました。")
-    assert [row.text for row in rows(panel) if row.kind == "text"] == ["途中の説明です。", "保存しました。"]
+    assert [row.text for row in rows(panel) if row.kind == "text"] == ["保存できたか確認します。", "保存しました。"]
+
+
+# The two notes below are what the real model wrote in live runs (addendum 1 of the panel spec).
+def test_a_working_note_between_steps_is_removed_and_the_answer_stays(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel, 1, "設定画面で通知をオフにして")
+    note = "Scroll with the mouse over a non-field area to avoid changing the select."
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「設定」"))
+    panel.handle_event(StepFinished(1, 1, True))
+    panel.handle_event(AssistantDelta(1, note[:20]))
+    panel.handle_event(AssistantDelta(1, note[20:]))
+    assert rows(panel)[-1].text == note  # while it streams it may be seen ...
+    assert panel._bar_text() == "考え中…"  # ... but never in the bar
+    panel.handle_event(AssistantText(1, note))
+    assert panel._bar_text() == "考え中…"
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    panel.handle_event(StepStarted(1, 2, "scroll", "スクロール", "下へ 3"))
+    assert kinds(panel) == ["request", "step", "step"]
+    assert not any(note in row.text for row in rows(panel))
+    assert len(panel._feed.widgets) == 3 and not any(isinstance(w, feed._TextRow) for w in panel._feed.widgets)
+    panel.handle_event(StepStarted(1, 2, "scroll", "スクロール", "下へ 3（一覧）"))  # an update is not a new step
+    panel.handle_event(StepFinished(1, 2, True))
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+    answer = "通知をオフにしました。"
+    panel.handle_event(AssistantText(1, answer))
+    finish(panel, 1, "done", answer, steps=2)
+    assert kinds(panel) == ["request", "step", "step", "text", "meta"]
+    assert rows(panel)[3].text == answer
+    assert [type(w) for w in panel._feed.widgets] == [
+        feed._RequestRow, feed._StepRow, feed._StepRow, feed._TextRow, feed._MetaRow,
+    ]
+    assert panel._feed.widgets[3].text() == answer
+
+
+def test_a_working_note_before_a_confirmation_is_removed(make):
+    panel, actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel, 1, "通知の履歴を消して")
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「通知」"))
+    panel.handle_event(StepFinished(1, 1, True))
+    note = "「すべて削除」は削除なので確認が必要。"
+    panel.handle_event(AssistantText(1, note))
+    assert panel._bar_text() == "考え中…"
+    panel.handle_event(ConfirmRequested(7, "すべて削除", "1. クリック 「すべて削除」", "model"))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+    assert kinds(panel) == ["request", "step"]
+    assert len(panel._feed.widgets) == 2
+    assert isinstance(panel._card, ConfirmCard)
+    panel._card.approve.click()
+    assert actions.calls == [("answer_confirm", 7, True)]
+    panel.handle_event(RequestClosed(7))
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    panel.handle_event(StepStarted(1, 2, "click", "クリック", "「すべて削除」"))
+    panel.handle_event(StepFinished(1, 2, True))
+    finish(panel, 1, "done", "履歴をすべて削除しました。", steps=2)
+    assert [(row.kind, row.text) for row in rows(panel) if row.kind == "text"] == [("text", "履歴をすべて削除しました。")]
+
+
+def test_a_working_note_before_a_question_is_removed(make):
+    panel, actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel, 2, "メールを送って")
+    panel.handle_event(AssistantDelta(2, "Need the address "))
+    panel.handle_event(AssistantDelta(2, "first."))
+    panel.handle_event(QuestionAsked(9, "宛先を教えてください", ("田中さん", "佐藤さん")))
+    assert kinds(panel) == ["request"]
+    assert len(panel._feed.widgets) == 1
+    panel.handle_event(AssistantDelta(2, "x"))  # (nothing streams into the removed row)
+    assert [row.text for row in rows(panel)] == ["メールを送って", "x"]
+    panel._card.option_buttons[0].click()
+    assert actions.calls == [("answer_question", 9, "田中さん")]
+
+
+def test_the_last_text_stays_when_a_request_is_stopped(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "open", "開く", "メモ帳"))
+    panel.handle_event(StepFinished(1, 1, True))
+    panel.handle_event(AssistantText(1, "メモ帳が開きました。次に入力します。"))
+    finish(panel, 1, "stopped", "停止しました。")
+    assert [(row.kind, row.text) for row in rows(panel)][2:4] == [
+        ("text", "メモ帳が開きました。次に入力します。"), ("outcome", "停止しました。"),
+    ]
+
+
+def test_notes_of_an_older_request_are_not_touched(qapp):
+    model = FeedModel()
+    model.start_task(1, "一つ目")
+    model.step_started(1, 1, "click", "クリック")
+    model.assistant_text(1, "一つ目の答えです。")
+    model.finish(1, "done", "一つ目の答えです。", 1.0, 1)
+    model.start_task(2, "二つ目")
+    model.assistant_text(2, "Let me look first.")
+    removed = []
+    model.removed_at.connect(removed.append)
+    model.step_started(2, 1, "screenshot", "画面を確認")
+    assert removed == [len(model.rows) - 1]
+    assert [(row.task_id, row.kind) for row in model.rows] == [
+        (1, "request"), (1, "step"), (1, "text"), (1, "meta"), (2, "request"), (2, "step"),
+    ]
+    model.drop_notes(99)  # unknown request: nothing happens
+    assert len(model.rows) == 6
 
 
 @pytest.mark.parametrize(
@@ -355,6 +462,26 @@ def test_new_conversation_clears_the_feed_and_later_events_are_ignored(make):
     assert panel._bar_text() == S.PHASE_TEXT[Phase.IDLE]  # no outcome of a request that is not shown
 
 
+def test_new_conversation_is_public_for_the_tray(make):
+    """The tray reaches it through hayate/app.py; the "+" button and the menu use the same method."""
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック"))
+    finish(panel, 1, "done", "終わりました。")
+    assert panel._bar_text() == "終わりました。"
+    panel.new_conversation()
+    assert actions.calls == [("new_conversation",)]
+    assert rows(panel) == [] and panel._feed.widgets == [] and panel._feed.isHidden()
+    assert panel._outcome_line == "" and panel._bar_text() == S.PHASE_TEXT[Phase.IDLE]
+    for event in (StepStarted(1, 2, "click", "クリック"), AssistantText(1, "古い"), TaskFinished(1, "done", "古い", 1.0, 1)):
+        panel.handle_event(event)
+    assert rows(panel) == []
+    assert not hasattr(panel, "_new_conversation")
+    panel._build_menu().actions()[0].trigger()
+    assert actions.calls == [("new_conversation",)] * 2
+
+
 def test_older_requests_stay_above_dimmed(make):
     panel, _actions, _store = make()
     idle(panel)
@@ -407,7 +534,7 @@ def test_request_text_is_two_lines_at_most_with_the_full_text_as_tool_tip(make):
     start(panel, 1, text)
     settle()
     widget = panel._feed.widgets[0]
-    assert widget.toolTip() == text
+    assert widget.toolTip() == plain_tip(text)
     assert widget.label.truncated
     assert widget.label.height() == 2 * widget.label.line_height()
 
@@ -446,6 +573,174 @@ def test_feed_follows_the_newest_row_unless_scrolled_up(make):
     panel.handle_event(StepStarted(1, 101, "click", "クリック", "さらに"))
     settle()
     assert bar.value() == bar.maximum()
+
+
+def test_a_new_request_is_followed_even_after_the_user_scrolled_up(make):
+    panel, _actions, _store = make()  # compact while working: the feed is out of sight during the request
+    idle(panel)
+    for task in range(1, 4):
+        start(panel, task, f"依頼 {task}")
+        for index in range(6):
+            panel.handle_event(StepStarted(task, index, "click", "クリック", f"項目 {index}"))
+            panel.handle_event(StepFinished(task, index, True))
+        panel.handle_event(AssistantText(task, f"依頼 {task} の答えです。" * 3))
+        finish(panel, task, "done", f"依頼 {task} の答えです。" * 3, steps=6)
+        settle()
+    bar = panel._feed.verticalScrollBar()
+    assert 0 < bar.maximum() == bar.value()
+    bar.setValue(0)  # the user scrolls up to read the first answer
+    settle()
+
+    panel._edit.set_text("次の依頼")
+    panel._send_clicked()
+    start(panel, 4, "次の依頼")
+    settle()
+    for index in range(6):
+        panel.handle_event(StepStarted(4, index, "click", "クリック", f"項目 {index}"))
+        panel.handle_event(StepFinished(4, index, True))
+    panel.handle_event(AssistantText(4, "新しい答えです。"))
+    finish(panel, 4, "done", "新しい答えです。", steps=6)
+    settle()
+    assert panel._view == "full"
+    assert bar.value() == bar.maximum()
+    answer = [w for w in panel._feed.widgets if isinstance(w, feed._TextRow)][-1]
+    assert answer.text() == "新しい答えです。"
+    top = answer.mapTo(panel._feed.viewport(), QPoint(0, 0)).y()
+    assert 0 <= top and top + answer.height() <= panel._feed.viewport().height()
+
+
+def test_the_requests_the_feed_knows_stay_as_few_as_its_rows(qapp):
+    model = FeedModel()
+    view = feed.FeedView(model)
+    for task in range(1, 1001):
+        model.start_task(task, f"依頼 {task}")
+        model.step_started(task, 1, "click", "クリック")
+        model.step_finished(task, 1, True)
+        model.finish(task, "done", "はい。", 1.0, 1)
+    assert len(model.rows) == feed.MAX_ROWS and len(view.widgets) == feed.MAX_ROWS
+    assert len(model._tasks) <= feed.MAX_ROWS + 1
+    assert not model.knows(1) and model.knows(1000)
+    model.start_task(1001, "まだ動いている")
+    for index in range(feed.MAX_ROWS + 5):  # a long request pushes even its own request row out
+        model.step_started(1001, index, "click", "クリック", str(index))
+    assert model.knows(1001)
+    model.step_finished(1001, feed.MAX_ROWS + 4, True)
+    assert model.rows[-1].state == "ok"
+    view.deleteLater()
+
+
+# ============================================================================== Markdown
+@pytest.mark.parametrize(
+    "text",
+    [
+        "メモ帳を開いて、買い物リストを書きました。",
+        "a * b = c、x_1 と y_2",
+        "my_file_name.txt を保存しました",
+        "2*3 は 6 です",
+        "__init__.py と C:\\__pycache__\\x を確認しました",
+        "#1 の項目と #hashtag",
+        "-5度、*注",
+        "** 太字ではない **",
+        "it`s",
+        "1. 一つ目\n2. 二つ目",
+        "",
+    ],
+)
+def test_text_without_marks_is_returned_unchanged(text):
+    assert S.strip_marks(text) == text
+
+
+@pytest.mark.parametrize(
+    "text, shown",
+    [
+        ("**保存**しました。", "保存しました。"),
+        ("__強調__です", "強調です"),
+        ("`report.txt` を確認", "report.txt を確認"),
+        ("``a`b`` を入力", "a`b を入力"),
+        ("`**x**` はそのまま", "**x** はそのまま"),  # nothing changes inside `...`
+        ("**`x`** も", "x も"),
+        ("## 結果", "結果"),
+        ("# 見出し\n本文", "見出し\n本文"),
+        ("- 一つ目\n* 二つ目\n  - 下位", "・一つ目\n・二つ目\n  ・下位"),
+        ("**a** と **b**", "a と b"),
+        (
+            "## 結果\n**保存**しました。`report.txt` を確認してください。\n- 一つ目\n* 二つ目\n__強調__",
+            "結果\n保存しました。report.txt を確認してください。\n・一つ目\n・二つ目\n強調",
+        ),
+        ("**二行に\nまたがる**", "**二行に\nまたがる**"),  # marks only count within one line
+    ],
+)
+def test_markdown_marks_are_taken_out(text, shown):
+    assert S.strip_marks(text) == shown
+
+
+def test_the_feed_and_the_bar_show_text_without_marks(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel)
+    for chunk in ("## 結", "果\n**保", "存**しました。`rep", "ort.txt`"):  # marks split across deltas
+        panel.handle_event(AssistantDelta(1, chunk))
+    assert rows(panel)[-1].text == "結果\n保存しました。report.txt"
+    assert panel._feed.widgets[-1].text() == "結果\n保存しました。report.txt"
+    reply = "## 結果\n**保存**しました。`report.txt` を確認してください。\n- 一つ目"
+    panel.handle_event(AssistantText(1, reply))
+    finish(panel, 1, "done", reply)
+    shown = "結果\n保存しました。report.txt を確認してください。\n・一つ目"
+    assert [row.text for row in rows(panel) if row.kind == "text"] == [shown]  # the summary is not added again
+    assert panel._feed.widgets[1].text() == shown
+    assert panel._bar_text() == "結果"
+
+    start(panel, 2)
+    panel.handle_event(AssistantText(2, "**ここまで**進めました。"))
+    panel.handle_event(TaskFinished(2, "limit", "**ここまで**進めました。\n\n手順の上限（40）に達しました。", 9.0, 40))
+    assert [(row.kind, row.text) for row in rows(panel) if row.task_id == 2][1:3] == [
+        ("text", "ここまで進めました。"), ("outcome", "手順の上限（40）に達しました。"),
+    ]
+    assert panel._feed.widgets[-2].label.text() == "手順の上限（40）に達しました。"
+
+
+def test_cards_show_the_models_words_without_marks(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(ConfirmRequested(7, "**メールを送信**", "1. 入力 「**重要** `rm` __init__」", "model"))
+    card = panel._card
+    assert card.title.text() == "メールを送信"
+    assert card.detail.text() == "1. 入力 「**重要** `rm` __init__」"  # what will be typed, exactly
+    panel.handle_event(RequestClosed(7))
+    panel.handle_event(ConfirmRequested(8, "「**」を含む名前のボタンを押します", "「**」", "policy"))
+    assert panel._card.title.text() == "「**」を含む名前のボタンを押します"  # written by the agent's code: as it is
+    panel.handle_event(RequestClosed(8))
+    panel.handle_event(QuestionAsked(10, "## どれにしますか？\n**A** か **B**", ("A", "B")))
+    assert panel._card.question.text() == "どれにしますか？\nA か B"
+
+
+# ============================================================================== tool tips
+def test_tool_tips_show_untrusted_text_as_it_is(make, qtbot):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    start(panel, 1, "<b>太字</b> にして")
+    panel.handle_event(StepStarted(1, 1, "type", "入力", "「<b>太字</b>を<u>下線</u>で」"))
+    panel.handle_event(StepFinished(1, 1, False, "<i>失敗</i>"))
+    request, step = panel._feed.widgets[:2]
+    for widget, text in ((request, "<b>太字</b> にして"), (step, "入力 「<b>太字</b>を<u>下線</u>で」\n<i>失敗</i>")):
+        assert widget.toolTip() == plain_tip(text)
+        assert "&lt;b&gt;" in widget.toolTip() or "&lt;i&gt;" in widget.toolTip()
+        assert "<b>" not in widget.toolTip()
+    question(panel, options=("<h1>大</h1> 選択肢",))
+    option = panel._card.option_buttons[0]
+    assert option.toolTip() == plain_tip("<h1>大</h1> 選択肢") and "<h1>" not in option.toolTip()
+    assert plain_tip("") == ""
+    assert plain_tip("a\nb & <c>") == "<p style='white-space:pre-wrap'>a\nb &amp; &lt;c&gt;</p>"
+
+    # A one-line label cut with "…" shows its whole text as a tool tip: escaped too.
+    label = panel._bar.text
+    panel._set_view("bar")
+    label.setText("<b>" + "長い文" * 40 + "</b>")
+    settle()
+    QApplication.sendEvent(label, QHelpEvent(QEvent.Type.ToolTip, QPoint(5, 5), label.mapToGlobal(QPoint(5, 5))))
+    assert QToolTip.text() == plain_tip(label.text())
+    QToolTip.hideText()
 
 
 # ============================================================================ the editor
@@ -587,6 +882,29 @@ def test_editor_grows_to_four_lines_then_scrolls(make):
     panel._edit.setPlainText("")
     assert panel._edit.height() == one
     assert panel._edit.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+
+@pytest.mark.parametrize("text", ["abcdefghij" * 40, "あいうえおかきくけこさしすせそたちつてと" * 20])
+def test_a_scrolled_request_field_shows_no_sliver_of_the_line_above(make, text):
+    panel, _actions, _store = make()
+    idle(panel)
+    edit = panel._edit
+    edit.set_text(text)  # one long wrapped line: the field scrolls to its end
+    settle()
+    assert edit.verticalScrollBar().value() > 0
+    assert edit.document().documentMargin() == 0
+    assert edit.viewport().height() == edit.shown_lines() * edit._line_height()  # whole lines, nothing more
+    image = panel._box.grab().toImage()
+    origin = edit.viewport().mapTo(panel._box, QPoint(0, 0))
+    background = QColor(edit.background())
+    for y in range(origin.y(), origin.y() + math.ceil(edit.first_line_top())):
+        for x in range(origin.x(), origin.x() + edit.viewport().width()):
+            pixel = image.pixelColor(x, y)
+            assert max(abs(pixel.red() - background.red()), abs(pixel.green() - background.green()),
+                       abs(pixel.blue() - background.blue())) <= 2, (x, y, pixel.name())
+    # Also the very first row of the text area (where the line above used to show through).
+    row = [image.pixelColor(x, origin.y()) for x in range(origin.x(), origin.x() + edit.viewport().width())]
+    assert all(abs(pixel.lightness() - background.lightness()) <= 2 for pixel in row)
 
 
 def test_long_text_wraps_in_the_editor_and_the_panel_grows_with_it(make):
@@ -739,6 +1057,52 @@ def test_question_card_field_respects_the_input_method(make, qtbot):
     QApplication.sendEvent(field, commit)
     qtbot.keyClick(field, Qt.Key.Key_Return)
     assert actions.calls == [("answer_question", 9, "会議室")]
+
+
+def inside_viewport(area, widget) -> bool:
+    """The widget lies completely inside the visible part of a scroll area."""
+    top_left = widget.mapTo(area.viewport(), QPoint(0, 0))
+    return top_left.x() >= 0 and top_left.x() + widget.width() <= area.viewport().width()
+
+
+@pytest.mark.parametrize("screen", [LAPTOP, FULL_HD], ids=["1366x768", "1920x1080"])
+def test_long_options_never_make_the_question_card_wider_than_the_panel(make, screens, screen):
+    screens(screen)
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    long = "共有ドライブ（営業部／二〇二六年度／見積書と請求書と納品書のまとめ）に保存して、関係者にも知らせる" + "あ" * 11
+    assert len(long) >= 60
+    options = (long, "共有ドライブ（経理部／二〇二六年度／請求書）に保存する", "保存しない")
+    panel.handle_event(QuestionAsked(9, "どこに保存しますか？" * 4, options))
+    panel.handle_event(PhaseChanged(Phase.CONFIRMING))
+    settle()
+    card, area = panel._card, panel._card_area
+    assert panel.width() == 380
+    assert card.width() <= area.viewport().width()
+    for widget in (card.dismiss, card.send, card.field, card.question, *card.option_buttons):
+        assert inside_viewport(area, widget), widget
+        assert whole(panel, widget), widget
+    first = card.option_buttons[0]
+    assert first.shown_text().endswith("…") and first.width() <= area.viewport().width()
+    assert card.option_buttons[2].shown_text() == "保存しない"  # a short one is not cut
+    assert first.accessibleName() == long and first.toolTip() == plain_tip(long)
+    first.click()
+    assert actions.calls == [("answer_question", 9, long)]  # the whole text is the answer
+
+
+def test_an_ampersand_in_an_option_is_text_not_a_shortcut(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel, options=("R&D部", "Tom & Jerry"))
+    settle()
+    rd, tom = panel._card.option_buttons
+    assert (rd.text(), tom.text()) == ("R&&D部", "Tom && Jerry")  # "&&" draws one "&", no mnemonic
+    assert rd.shown_text() == "R&D部" and tom.shown_text() == "Tom & Jerry"
+    assert rd.shortcut().isEmpty() and tom.shortcut().isEmpty()
+    rd.click()
+    assert actions.calls == [("answer_question", 9, "R&D部")]
 
 
 def test_question_card_dismiss_answers_none(make):
@@ -1038,16 +1402,19 @@ def test_bar_text_priority(make):
     idle(panel)
     assert panel._bar_text() == "準備OK"
     start(panel)
-    assert panel._bar_text() == "考え中…"  # nothing else yet: the phase
+    assert panel._bar_text() == "考え中…"  # nothing else yet
     panel.handle_event(AssistantDelta(1, "まず、メモ帳を"))
     panel.handle_event(AssistantDelta(1, "開きます。\nそのあと入力します。"))
-    assert panel._bar_text() == "まず、メモ帳を開きます。"  # first line of the reply so far
+    assert panel._bar_text() == "考え中…"  # never the model's text: it may be a working note
+    assert panel._bar.text.text() == "考え中…"
     panel.handle_event(PhaseChanged(Phase.ACTING))
     panel.handle_event(StepStarted(1, 1, "click", "クリック", "「送信」"))
-    assert panel._bar_text() == "クリック 「送信」"  # the current step wins over the reply
+    assert panel._bar_text() == "クリック 「送信」"  # the running step
     assert panel._bar.text.text() == "クリック 「送信」"
     panel.handle_event(StepFinished(1, 1, True))
-    assert panel._bar_text() == "操作中…"
+    assert panel._bar_text() == "考え中…"  # no step running: "thinking"
+    panel.handle_event(AssistantText(1, "送信しました。"))
+    assert panel._bar_text() == "考え中…"
 
     voice.set("listening")
     assert panel._bar_text() == "聞いています…"  # voice wins over everything
@@ -1289,6 +1656,21 @@ def test_header_buttons_and_menu(make, qtbot):
     assert not panel.isVisible()
 
 
+def test_right_clicks_do_not_pile_up_menus(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    for count in range(20):
+        area = panel._header if count % 2 else panel._bar
+        area.menu_requested.emit(QPoint(100, 100))
+        panel._menu.hide()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    QApplication.processEvents()
+    menus = panel.findChildren(QMenu)
+    assert len(menus) <= 1 and panel._menu in menus
+    entries = [action.text() for action in panel._menu.actions() if not action.isSeparator()]
+    assert entries == ["新しい会話", "設定", "隠す", "終了"]
+
+
 def test_hiding_or_closing_during_a_request_leaves_the_bar(make):
     panel, _actions, _store = make(compact_while_working=False)
     idle(panel)
@@ -1431,7 +1813,7 @@ def whole(panel: Panel, widget) -> bool:
 
 
 def editor_height(panel: Panel, lines: int) -> int:
-    return math.ceil(lines * panel._edit._line_height() + 2 * panel._edit.document().documentMargin())
+    return math.ceil(lines * panel._edit._line_height()) + 2 * panel._edit.MARGIN
 
 
 def nothing_squeezed(panel: Panel) -> bool:
@@ -1521,7 +1903,7 @@ def concessions(panel: Panel) -> tuple[bool, int, int, int, bool]:
     # Text that scrolls always shows whole lines: no sliver of the next line.
     assert detail.height() % detail.block.line_height() == 0, (detail.height(), detail.block.line_height())
     assert notice.height() % notice.block.line_height() == 0, (notice.height(), notice.block.line_height())
-    typed = round((edit.height() - 2 * edit.document().documentMargin()) / edit._line_height())
+    typed = round((edit.height() - 2 * edit.MARGIN) / edit._line_height())
     assert edit.height() == editor_height(panel, typed), (edit.height(), typed)
     return (
         not panel._feed.isVisibleTo(panel),
@@ -1824,7 +2206,9 @@ def test_unbreakable_text_wraps_instead_of_widening_the_panel(make):
     idle(panel)
     start(panel, 1, "C:\\" + "a" * 300)
     panel.handle_event(AssistantText(1, "https://example.com/" + "x" * 400))
-    panel.handle_event(StepStarted(1, 1, "open", "開く", "y" * 400))
+    finish(panel, 1, "done", "https://example.com/" + "x" * 400)
+    start(panel, 2, "C:\\" + "b" * 300)
+    panel.handle_event(StepStarted(2, 1, "open", "開く", "y" * 400))
     confirm(panel, detail="z" * 500)
     settle()
     assert panel.width() == 380
@@ -2381,7 +2765,7 @@ def test_missing_model_opens_the_download_prompt(make, state):
     plain = panel.height()
     panel._mic.click()
     assert prompt.isVisibleTo(panel)
-    assert prompt.text.text() == "音声入力には音声モデル（約160MB）のダウンロードが必要です"
+    assert prompt.text.text() == "音声入力には音声モデルのダウンロードが必要です（通信量 約700MB・保存 約160MB）"
     assert prompt.download.isVisibleTo(panel) and prompt.download.text() == "ダウンロード"
     assert prompt.bar.isHidden() and prompt.cancel.isHidden()
     assert panel.height() > plain
@@ -2499,6 +2883,42 @@ def test_voice_answers_a_question_like_typed_text(make):
     question(panel)
     voice.final.emit("デスクトップ")
     assert actions.calls == [("answer_question", 9, "デスクトップ")]
+
+
+@pytest.mark.parametrize("heard", ["はい", "あっ", "a", "OK", " え "])
+def test_one_or_two_characters_are_never_sent_by_themselves(make, heard):
+    """The recogniser answers a noise with はい / あっ: such a result waits in the field."""
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    panel._set_view("bar")
+    voice.set("listening")
+    voice.set("transcribing")
+    voice.final.emit(heard)
+    voice.set("ready")
+    assert actions.calls == []
+    assert panel._edit.toPlainText() == heard.strip()
+    assert panel._view == "full" and panel._send.isEnabled()  # there to be sent or deleted
+
+
+def test_a_short_spoken_answer_to_a_question_waits_in_the_field(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    start(panel)
+    question(panel)
+    voice.final.emit("はい")
+    assert actions.calls == []
+    assert panel._edit.toPlainText() == "はい"
+
+
+def test_three_characters_are_sent_when_auto_send_is_on(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    voice.final.emit("戻して")
+    assert actions.calls == [("submit", "戻して")]
+    assert panel._edit.toPlainText() == ""
 
 
 def test_spoken_text_shows_the_hidden_panel_when_it_is_not_sent(make):

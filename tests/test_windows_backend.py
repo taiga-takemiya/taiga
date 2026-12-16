@@ -791,10 +791,9 @@ def test_all_windows_also_lists_dialogs_and_tool_windows(backend, worker, make_w
         assert [w.handle for w in worker.call(backend.list_windows) if w.handle in handles] == [int(main.winId())]
         everything = [w for w in worker.call(backend.all_windows) if w.handle in handles]
         assert {w.handle for w in everything} == handles
-        listed = worker.call(backend.list_windows)
         for info in everything:
             assert info.pid == os.getpid() and info.app and "QWindow" in info.class_name and info.rect.area, info
-        assert [w for w in everything if w.handle == int(main.winId())] == [w for w in listed if w.handle == int(main.winId())]
+        assert {w.title for w in everything} == {main.windowTitle(), dialog.windowTitle(), tool.windowTitle()}
         note("all_windows: " + ", ".join(f"{w.title!r} ({w.class_name})" for w in everything))
     finally:
         dialog.close()
@@ -922,7 +921,11 @@ def test_the_first_look_at_a_freshly_opened_browser_page_finds_its_button(backen
         took = time.monotonic() - started
         story = "; ".join(record.getMessage() for record in caplog.records if record.name == "hayate.desktop.win_uia")
         found = (element.role, element.name) if element else None
-        note(f"{browser}: the first look-up at a page that just opened found {found} in {took:.2f} s ({story or 'no second look'})")
+        hit = worker.call(lambda: backend._class_name(backend._user32.WindowFromPoint(win32.POINT(*spot))))
+        note(
+            f"{browser}: the first look-up at a page that just opened (window class {hit!r} at the spot) "
+            f"found {found} in {took:.2f} s ({story or 'no second look'})"
+        )
         if found != ("Button", "送信する"):
             later = None
             deadline = time.monotonic() + 15
@@ -937,18 +940,18 @@ def test_the_first_look_at_a_freshly_opened_browser_page_finds_its_button(backen
         subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
 
 
-# -------------------------------------------------------------------------- privileges
 def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp_path):
     folder = tmp_path / f"hayate-check-{uuid.uuid4().hex[:8]}"
     folder.mkdir()
     (folder / "tool.bat").write_text("@echo off\r\n", encoding="ascii")
     (folder / "notes.txt").write_text("notes\r\n", encoding="ascii")
-    before = {window.handle for window in worker.call(backend.list_windows)}
-    subprocess.Popen(["explorer.exe", str(folder)])
+    launcher = subprocess.Popen(["explorer.exe", str(folder)])  # hands the folder to the running Explorer
 
     def explorer() -> WindowInfo | None:
+        # The folder name is unique; Windows 11 adds " - File Explorer" to it, and may open it
+        # as a tab of an Explorer window that was open already.
         listed = worker.call(backend.list_windows)
-        return next((w for w in listed if w.handle not in before and w.title == folder.name), None)
+        return next((w for w in listed if w.title == folder.name or w.title.startswith(folder.name + " - ")), None)
 
     window = wait_until(explorer, "the Explorer window", timeout=30)
     try:
@@ -986,8 +989,13 @@ def test_explorer_entries_report_what_kind_of_item_they_are(backend, worker, tmp
             assert found.name in ("tool", "tool.bat"), (spot, found)
     finally:
         close_window(window.handle)
+        try:
+            launcher.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
 
 
+# -------------------------------------------------------------------------- privileges
 def test_the_backend_knows_its_privileges_and_its_desktop(backend, worker):
     is_admin = bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
     assert backend._elevated is is_admin

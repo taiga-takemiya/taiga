@@ -7,6 +7,7 @@ Text produced by the agent side (step titles, outcome summaries, notices) lives 
 from __future__ import annotations
 
 import datetime as _dt
+import re as _re
 
 from ..events import Phase
 
@@ -84,6 +85,42 @@ def meta_text(outcome: str, seconds: float, steps: int) -> str:
     if steps > 0:
         parts.append(f"{steps}手順")
     return "・".join(parts)
+
+
+# ---- text written by the model ----------------------------------------------------
+_HEADING = _re.compile(r"^([ \t]*)#{1,6}(?:[ \t]+|$)", _re.MULTILINE)
+_BULLET = _re.compile(r"^([ \t]*)[-*][ \t]+", _re.MULTILINE)
+_INLINE = _re.compile(
+    r"(`+)(?P<code>[^`\n](?:[^\n]*?[^`\n])?)\1"  # `code`, ``code``
+    r"|\*\*(?=\S)(?P<strong>[^\n]+?)(?<=\S)\*\*"  # **strong**
+    r"|__(?=\S)(?P<under>[^\n]+?)(?<=\S)__"  # __strong__
+)
+_NAME = _re.compile(r"[A-Za-z0-9_]+")
+
+
+def strip_marks(text: str) -> str:
+    """The model's text without the Markdown marks it sometimes writes although it is told not to.
+
+    The panel shows text as plain text (never rendered: it is untrusted), so the marks
+    would show as raw symbols. Only these change: ``**x**`` and ``__x__`` -> x, `` `x` `` -> x
+    (inside it nothing else changes), leading ``#``s of a line -> removed, a leading "- " or
+    "* " of a line -> "・". A lone ``*`` or ``_`` stays, and so does a name such as
+    ``__init__`` (``__`` around a plain ASCII name is part of the name, not emphasis).
+    """
+
+    def inline(match: _re.Match[str]) -> str:
+        if match.group("code") is not None:
+            return match.group("code")
+        inner = match.group("strong")
+        if inner is None:
+            inner = match.group("under")
+            if _NAME.fullmatch(inner):
+                return match.group(0)
+        return _INLINE.sub(inline, inner)
+
+    text = _HEADING.sub(r"\1", text)
+    text = _BULLET.sub(r"\1・", text)
+    return _INLINE.sub(inline, text)
 
 
 # ---- cards -------------------------------------------------------------------------
@@ -178,7 +215,7 @@ def reset_tip(resets_at: int | None, now: _dt.datetime | None = None) -> str:
 VOICE_LISTENING = "聞いています…"
 VOICE_TRANSCRIBING = "文字にしています…"
 VOICE_NOT_HEARD = "聞き取れませんでした"
-VOICE_NEEDS_MODEL = "音声入力には音声モデル（約160MB）のダウンロードが必要です"
+VOICE_NEEDS_MODEL = "音声入力には音声モデルのダウンロードが必要です（通信量 約700MB・保存 約160MB）"
 VOICE_DOWNLOAD = "ダウンロード"
 VOICE_DOWNLOADING = "音声モデルをダウンロード中…"
 VOICE_CANCEL = "キャンセル"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -309,6 +310,89 @@ def test_voice_model_and_microphone_are_checked_without_recording(store, backend
     checks = by_name(run_selftest(store=store))
     assert checks[T.CHECK_VOICE_MODEL].status == "ok"
     assert checks[T.CHECK_MICROPHONE].status == "warn"
+
+
+def test_the_voice_functions_the_shell_calls_exist():
+    """The self-test and the settings window call these spec-50 functions, which the UI contract does not list."""
+    pytest.importorskip("numpy")  # hayate.voice.recorder needs it when imported
+    from hayate.voice import models, recorder
+
+    assert callable(models.is_installed) and callable(models.remove) and callable(recorder.list_devices)
+
+
+@pytest.fixture
+def fake_voice_parts(monkeypatch):
+    """Voice packages "installed", with a recorder whose device listing is recorded."""
+    import types
+
+    import hayate.voice as voice_package
+
+    monkeypatch.setattr(selftest, "VOICE_PACKAGES", ("json",))
+    listed: list[str] = []
+    models = types.ModuleType("hayate.voice.models")
+    models.is_installed = lambda: True
+    recorder = types.ModuleType("hayate.voice.recorder")
+
+    def list_devices():
+        listed.append(threading.current_thread().name)
+        return [("マイク", "マイク")]
+
+    recorder.list_devices = list_devices
+    for name, module in (("models", models), ("recorder", recorder)):
+        monkeypatch.setitem(sys.modules, f"hayate.voice.{name}", module)
+        monkeypatch.setattr(voice_package, name, module, raising=False)
+    return SimpleNamespace(models=models, recorder=recorder, listed=listed)
+
+
+def test_the_running_app_never_starts_the_sound_system_for_the_microphone_check(store, backend, no_cli, monkeypatch, fake_voice_parts):
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)  # nothing has started PortAudio yet
+    store.update(voice_enabled=False)
+    mic = by_name(run_selftest(store=store, start_audio=False))[T.CHECK_MICROPHONE]
+    assert (mic.status, mic.detail) == ("skip", T.DETAIL_MICROPHONE_VOICE_OFF)
+    store.update(voice_enabled=True)
+    mic = by_name(run_selftest(store=store, start_audio=False))[T.CHECK_MICROPHONE]
+    assert (mic.status, mic.detail) == ("skip", T.DETAIL_MICROPHONE_NOT_STARTED)
+    assert fake_voice_parts.listed == [] and "sounddevice" not in sys.modules
+
+    # Once the voice input has started it, listing only reads what PortAudio already knows.
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace())
+    mic = by_name(run_selftest(store=store, start_audio=False))[T.CHECK_MICROPHONE]
+    assert mic.status == "ok" and len(fake_voice_parts.listed) == 1
+
+    monkeypatch.delitem(sys.modules, "sounddevice")
+    mic = by_name(run_selftest(store=store))[T.CHECK_MICROPHONE]  # the separate --selftest process may
+    assert mic.status == "ok" and len(fake_voice_parts.listed) == 2
+
+
+def test_the_voice_checks_run_on_their_own_thread(store, backend, no_cli, fake_voice_parts):
+    run_selftest(store=store)
+    assert fake_voice_parts.listed == ["hayate-selftest-voice"]
+
+
+def test_a_stalled_audio_driver_does_not_hold_back_the_report(store, backend, no_cli, monkeypatch, fake_voice_parts):
+    monkeypatch.setattr(selftest, "VOICE_TIMEOUT", 0.1)
+    release = threading.Event()
+    fake_voice_parts.recorder.list_devices = lambda: release.wait(30.0) and []  # a host API that never answers
+    started = time.monotonic()
+    try:
+        checks = by_name(run_selftest(store=store))
+    finally:
+        release.set()
+    assert time.monotonic() - started < 5.0
+    mic = checks[T.CHECK_MICROPHONE]
+    assert mic.status == "fail" and "応答がありませんでした" in mic.detail and mic.hint == T.HINT_MICROPHONE
+    assert checks[T.CHECK_VOICE_MODEL].status == "ok"
+    assert T.CHECK_INPUT in checks  # the checks after it still ran
+
+    # A stalled disk on the model check: the microphone check is skipped, not stuck behind it.
+    release.clear()
+    fake_voice_parts.models.is_installed = lambda: release.wait(30.0)
+    try:
+        checks = by_name(run_selftest(store=store))
+    finally:
+        release.set()
+    assert checks[T.CHECK_VOICE_MODEL].status == "fail"
+    assert (checks[T.CHECK_MICROPHONE].status, checks[T.CHECK_MICROPHONE].detail) == ("skip", T.DETAIL_AFTER_HANG)
 
 
 # =================================================================== hot keys

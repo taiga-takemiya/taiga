@@ -160,6 +160,7 @@ def server():
 @pytest.fixture(autouse=True)
 def small_model(monkeypatch):
     monkeypatch.setattr(models, "FILES", SMALL_FILES)
+    monkeypatch.setattr(models, "TOKENS", SMALL_FILES[3])
 
 
 @pytest.fixture
@@ -314,6 +315,21 @@ def test_not_enough_disk_space_is_noticed_before_downloading(server, dest, monke
     assert_nothing_left(dest)
 
 
+def test_disk_full_message_asks_for_what_the_check_needs(server, dest, monkeypatch):
+    monkeypatch.setattr(models, "FILES", (models.ENCODER, models.DECODER, models.JOINER, models.TOKENS))  # the real sizes
+    monkeypatch.setattr(models.shutil, "disk_usage", lambda _path: SimpleNamespace(free=170_000_000))
+    with pytest.raises(ModelError) as failure:
+        fetch(server, dest)
+    assert failure.value.kind == "disk"
+    asked = int(str(failure.value).split("約")[1].split("MB")[0])
+    assert asked == 180  # 160 MB of files and 16 MiB to spare, rounded up: more than the 170 MB there are
+    monkeypatch.setattr(models.shutil, "disk_usage", lambda _path: SimpleNamespace(free=asked * 1_000_000))
+    monkeypatch.setattr(models, "_fetch", lambda *args: (_ for _ in ()).throw(ModelError("cancelled", models.MSG_CANCELLED)))
+    with pytest.raises(ModelError) as failure:
+        fetch(server, dest)
+    assert failure.value.kind == "cancelled"  # with the space asked for, the check lets the download begin
+
+
 def test_disk_full_while_writing(server, dest, monkeypatch):
     def full(_fd: int) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -362,6 +378,51 @@ def test_is_installed_needs_the_marker_and_every_file(server, dest):
 
     (dest / "joiner-epoch-99-avg-1.int8.onnx").unlink()
     assert not models.is_installed(dest)
+
+
+def test_a_damaged_token_table_is_not_an_installed_model(server, dest):
+    """sherpa-onnx ends the process on a malformed token line, so a same-size damage must count as missing."""
+    fetch(server, dest)
+    tokens = bytearray(CONTENT["tokens.txt"])
+    tokens[len(tokens) // 3] ^= 0xFF
+    (dest / "tokens.txt").write_bytes(bytes(tokens))
+    assert not models.tokens_intact(dest) and not models.is_installed(dest)
+    fetch(server, dest)  # so the next download replaces it
+    assert models.tokens_intact(dest) and models.is_installed(dest)
+    assert (dest / "tokens.txt").read_bytes() == CONTENT["tokens.txt"]
+
+
+def test_a_cancelled_download_stuck_in_a_read_does_not_remove_the_next_one(server, dest, monkeypatch):
+    """A voice input shut down during a stalled download leaves its thread behind; the next download must survive it."""
+    release = threading.Event()
+    monkeypatch.setattr(server, "release", release)
+    stale_cancel = threading.Event()
+    failures: list[BaseException] = []
+
+    def run(path: str, cancelled) -> None:
+        try:
+            fetch(server, dest, path, cancelled=cancelled)
+        except BaseException as e:  # noqa: BLE001 (collected for the asserts below)
+            failures.append(e)
+
+    stale = threading.Thread(target=run, args=("/stalled", stale_cancel.is_set))
+    stale.start()
+    deadline = time.monotonic() + 5
+    while "/stalled" not in server.requests and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)  # it is now waiting for bytes that do not come
+    stale_cancel.set()
+    fresh = threading.Thread(target=run, args=("/model.tar.bz2", never))
+    fresh.start()
+    time.sleep(0.3)
+    assert fresh.is_alive() and not models.is_installed(dest)  # it waits for the stale run to clean up
+    release.set()  # the stalled read returns; the stale run notices its cancel and removes its files
+    stale.join(10)
+    fresh.join(10)
+    assert not stale.is_alive() and not fresh.is_alive()
+    assert [getattr(e, "kind", type(e).__name__) for e in failures] == ["cancelled"]
+    assert models.is_installed(dest)
+    assert sorted(p.name for p in dest.iterdir()) == sorted([*CONTENT, models.MARKER])
 
 
 def test_marker_of_another_model_version_does_not_count(server, dest, monkeypatch):

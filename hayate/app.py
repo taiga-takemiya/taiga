@@ -168,6 +168,7 @@ class HayateApp(QObject):
     """Everything of one running Hayate. Create it, call ``start()``; ``shutdown()`` undoes both."""
 
     _selftest_done = Signal(str)
+    _exclusion_known = Signal()  # emitted on the desktop worker thread once the probe has decided
 
     def __init__(
         self,
@@ -222,6 +223,7 @@ class HayateApp(QObject):
         self.panel.settings_requested.connect(self.open_settings)
         self.panel.quit_requested.connect(self.quit)
         self._selftest_done.connect(self._on_selftest_done)
+        self._exclusion_known.connect(self._on_exclusion_changed)  # queued: emitted on the worker thread
         self._app.aboutToQuit.connect(self.shutdown)
         self._focus_timer = QTimer(self)
         self._focus_timer.setInterval(FOCUS_POLL_MS)
@@ -302,7 +304,10 @@ class HayateApp(QObject):
             if target is None:
                 continue
             try:
-                target.handle_event(event)
+                if target is self.border and not self.border_available():
+                    target.hide_now()  # the frame would be in every screenshot sent to Claude
+                else:
+                    target.handle_event(event)
             except Exception:  # one broken view must not starve the others
                 log.exception("%s could not handle %s", type(target).__name__, type(event).__name__)
 
@@ -350,12 +355,11 @@ class HayateApp(QObject):
 
     def new_conversation(self) -> None:
         """Tray: start over. The panel's own handler also empties its feed, so prefer it."""
-        for name in ("new_conversation", "_new_conversation"):
-            clear = getattr(self.panel, name, None)
-            if callable(clear):
-                clear()  # tells the agent through its actions
-                return
-        self.controller.new_conversation()
+        clear = getattr(self.panel, "new_conversation", None)
+        if callable(clear):
+            clear()  # tells the agent through its actions
+        else:  # a panel without it: at least the agent forgets
+            self.controller.new_conversation()
 
     def open_settings(self) -> None:
         self._show_settings(None)
@@ -426,6 +430,14 @@ class HayateApp(QObject):
     def hotkeys_supported(self) -> bool:
         return self.hotkeys.supported
 
+    def border_available(self) -> bool:
+        """Can the screen border be shown? Only while our windows are proven missing from screenshots.
+
+        The border strips are click-through, so the agent does not paint them out of a
+        screenshot; without capture exclusion Claude would see the frame.
+        """
+        return bool(self.ui_bridge.capture_excluded)
+
     def open_login(self) -> None:
         self.controller.open_login()
 
@@ -463,7 +475,11 @@ class HayateApp(QObject):
         from . import selftest
 
         try:
-            checks = selftest.run_selftest(gui=self.calls, hotkeys_active=hotkeys_active, store=self.store)
+            # start_audio=False: this short-lived thread must not be the one that starts the
+            # sound system (PortAudio ties its COM set-up to that thread); the voice input does.
+            checks = selftest.run_selftest(
+                gui=self.calls, hotkeys_active=hotkeys_active, store=self.store, start_audio=False,
+            )
             report = selftest.format_report(checks)
         except Exception as e:
             log.exception("the self-test could not run")
@@ -509,20 +525,30 @@ class HayateApp(QObject):
         """The controller's backend factory. Runs on the desktop worker thread.
 
         Decides, once, whether the app's windows are really missing from screenshots.
-        If that cannot be proven, the agent side paints them out of every screenshot
-        and the click ripple is hidden before each capture.
+        If that cannot be proven, the agent side paints them out of every screenshot,
+        the click ripple is hidden before each capture and the screen border stays off.
         """
         backend = self._parts.backend()
+        # Known before the probe: a window that Windows refuses meanwhile (the GUI thread
+        # handles that in _on_exclusion_failed) must be able to switch this backend off.
+        self._backend = backend
         excluded = bool(backend.supports_capture_exclusion) and native.is_windows() and self.own.excluded_ok
         if excluded:
             excluded = ExclusionProbe(self.calls, near=self._panel_rect).run(backend.capture)
             if not excluded:
                 log.warning("capture exclusion is not reliable here: own windows will be painted out of screenshots")
-        if not excluded and backend.supports_capture_exclusion:
+        self.ui_bridge.capture_excluded = excluded
+        # Read after the write: a refusal before this line is seen here, one after it runs
+        # _on_exclusion_failed, which overwrites both flags. Either way they end up off.
+        if not self.own.excluded_ok:
+            self.ui_bridge.capture_excluded = excluded = False
+        if not excluded:
             backend.supports_capture_exclusion = False
-        self._backend = backend
-        self.ui_bridge.capture_excluded = excluded and self.own.excluded_ok
         log.info("desktop backend %s ready (capture exclusion %s)", type(backend).__name__, "on" if excluded else "off")
+        try:
+            self._exclusion_known.emit()
+        except RuntimeError:  # the app went away meanwhile
+            pass
         return backend
 
     def _on_exclusion_failed(self) -> None:
@@ -532,6 +558,19 @@ class HayateApp(QObject):
         if backend is not None:
             backend.supports_capture_exclusion = False
         log.warning("capture exclusion switched off for this run")
+        self._on_exclusion_changed()
+
+    def _on_exclusion_changed(self) -> None:
+        """GUI thread: whether our windows are kept out of screenshots was decided or changed."""
+        if self._closed:
+            return
+        try:
+            if not self.border_available():
+                self.border.hide_now()
+            if self.settings_dialog is not None:
+                self.settings_dialog.refresh_border()
+        except Exception:
+            log.exception("the windows could not follow the capture exclusion change")
 
 
 def _about_tab() -> int:

@@ -64,6 +64,7 @@ _DOT = {
     Phase.ERROR: ("danger", ""),
 }
 _VOICE_SIGNALS = ("state_changed", "level", "partial", "final", "error", "progress")
+_VOICE_TOO_SHORT = 2  # a recognised text of at most this many characters is never sent by itself
 _FEED_MIN_HEIGHT = 26  # one row; a feed with less room than this is not shown
 _CARD_MIN_HEIGHT = 48  # what is left of the card area on a screen too small for the card
 _OVERHANG = theme.PAD - 2  # scroll bars of the feed and the card area sit in the right padding
@@ -305,7 +306,7 @@ class Panel(QWidget):
 
     def _connect(self) -> None:
         header, bar = self._header, self._bar
-        header.new.clicked.connect(self._new_conversation)
+        header.new.clicked.connect(self.new_conversation)
         header.settings.clicked.connect(self.settings_requested)
         header.collapse.clicked.connect(lambda: self._choose_view("bar"))
         bar.expand.clicked.connect(lambda: self._choose_view("full"))
@@ -426,6 +427,16 @@ class Panel(QWidget):
         if self._voice is not None and self._voice.state == "listening":
             self._voice.stop()
 
+    def new_conversation(self) -> None:
+        """Start over (the "+" button, the panel menu and the tray): tell the agent and empty the feed.
+
+        Events that still arrive for the requests shown so far are ignored from now on.
+        """
+        self._actions.new_conversation()
+        self._feed_model.clear()
+        self._outcome_line = ""
+        self._refresh()
+
     def refresh_settings(self) -> None:
         """Settings changed: voice button, compact mode, welcome card, saved position."""
         if not self._displaced and self._drag_offset is None:
@@ -490,7 +501,7 @@ class Panel(QWidget):
             return
         self._task = None
         if shown:
-            self._outcome_line = first_line(event.summary) or S.OUTCOME_LABEL.get(event.outcome, "")
+            self._outcome_line = first_line(S.strip_marks(event.summary)) or S.OUTCOME_LABEL.get(event.outcome, "")
         self._request_over()
         if self._phase in BUSY_PHASES:
             # The phase change follows. Waiting for it keeps the bar in place when another
@@ -523,12 +534,17 @@ class Panel(QWidget):
             self._refresh()
 
     def _on_confirm(self, event: ConfirmRequested) -> None:
-        card = ConfirmCard(event.request_id, event.title, event.detail, event.source)
+        self._drop_notes()
+        # The model writes the title of its own confirmations; every detail is written by the
+        # agent's code and quotes exactly what will be typed, opened or pasted (approve what you see).
+        title = S.strip_marks(event.title) if event.source == "model" else event.title
+        card = ConfirmCard(event.request_id, title, event.detail, event.source)
         card.answered.connect(self._actions.answer_confirm)
         self._open_request_card(card)
 
     def _on_question(self, event: QuestionAsked) -> None:
-        card = QuestionCard(event.request_id, event.question, event.options)
+        self._drop_notes()
+        card = QuestionCard(event.request_id, S.strip_marks(event.question), event.options)
         card.answered.connect(self._actions.answer_question)
         self._open_request_card(card)
         if self.isActiveWindow():
@@ -555,6 +571,11 @@ class Panel(QWidget):
             self._set_view("full")
         if self._displaced:
             self._load_home()
+
+    def _drop_notes(self) -> None:
+        """A card follows the model's text: that text was a working note, not the answer."""
+        if self._task is not None:
+            self._feed_model.drop_notes(self._task)
 
     def _open_request_card(self, card: Card) -> None:
         """A card that needs the user is always shown in the full view."""
@@ -657,12 +678,6 @@ class Panel(QWidget):
         self._edit.setFocus(Qt.FocusReason.MouseFocusReason)
         self._sync_input()
 
-    def _new_conversation(self) -> None:
-        self._actions.new_conversation()
-        self._feed_model.clear()
-        self._outcome_line = ""
-        self._refresh()
-
     # ===================================================================== voice
     def _voice_usable(self, voice_enabled: bool) -> bool:
         return self._voice is not None and voice_enabled
@@ -724,8 +739,12 @@ class Panel(QWidget):
         settings = self._store.get()
         if not text:
             self._tell(S.VOICE_NOT_HEARD, level="info")
-        elif isinstance(self._card, ConfirmCard) or not settings.voice_auto_send or not self._submit(text):
-            # A confirmation is never answered by voice; the words wait in the field instead.
+        elif (
+            isinstance(self._card, ConfirmCard) or not settings.voice_auto_send or len(text) <= _VOICE_TOO_SHORT
+            or not self._submit(text)
+        ):
+            # A confirmation is never answered by voice, and one or two characters are what the
+            # recogniser makes of a noise (はい, あっ): the words wait in the field instead.
             self._edit.set_text(join_text(self._edit.text(), text))
             if self._view != "full":
                 self._choose_view("full")
@@ -786,7 +805,8 @@ class Panel(QWidget):
         if self.busy:
             if self._phase in (Phase.STOPPING, Phase.CONFIRMING) or self._task is None:
                 return phase_text
-            return self._feed_model.activity(self._task) or phase_text
+            # Never the model's text (it may be a working note): the running step, else "thinking".
+            return self._feed_model.activity(self._task) or S.PHASE_TEXT[Phase.THINKING]
         return self._outcome_line or phase_text
 
     def _sync_input(self) -> None:
@@ -856,12 +876,14 @@ class Panel(QWidget):
             self.hide()
 
     def _show_menu(self, global_pos: QPoint) -> None:
+        if self._menu is not None:
+            self._menu.deleteLater()  # one menu at a time, not one more per right click for as long as the app runs
         self._menu = self._build_menu()
         self._menu.popup(global_pos)
 
     def _build_menu(self) -> QMenu:
         menu = QMenu(self)
-        menu.addAction(S.MENU_NEW, self._new_conversation)
+        menu.addAction(S.MENU_NEW, self.new_conversation)
         menu.addAction(S.MENU_SETTINGS, self.settings_requested.emit)
         menu.addSeparator()
         menu.addAction(S.MENU_HIDE, self._hide_requested)

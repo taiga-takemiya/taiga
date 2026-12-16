@@ -35,6 +35,7 @@ Status = Literal["ok", "warn", "fail", "skip"]
 
 MIN_BUILD = 19041  # Windows 10 2004: needed to keep the panel out of screenshots
 DESKTOP_TIMEOUT = 15.0  # s for one desktop check before it counts as hung
+VOICE_TIMEOUT = 10.0  # s for the speech model or microphone query (a stalled audio driver)
 ACCESSIBILITY_SLOW = 1.0  # s; the backend promises a fraction of a second
 EXPIRY_WARNING_DAYS = 3.0
 VOICE_PACKAGES = ("sounddevice", "numpy", "sherpa_onnx")
@@ -51,23 +52,24 @@ class Check:
 
 
 class _Hung(Exception):
-    """A desktop check did not come back in time (``seconds``), or an earlier one never did (None)."""
+    """A check did not come back in time (``seconds``), or an earlier one on its thread never did (None)."""
 
     def __init__(self, seconds: float | None = None):
-        super().__init__("the desktop did not answer")
+        super().__init__("the system did not answer")
         self.seconds = seconds
 
 
-class _DesktopThread:
-    """Runs the desktop checks on one thread (a backend belongs to one thread), with a time limit.
+class _CheckThread:
+    """Runs checks on one thread of their own, each with a time limit.
 
-    The thread is a daemon: if a check hangs inside the operating system, the report is
-    still produced and the process can still exit.
+    One for the desktop checks (a backend belongs to one thread), one for the voice
+    checks. The thread is a daemon: if a check hangs inside the operating system or a
+    driver, the report is still produced and the process can still exit.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, name: str) -> None:
         self._jobs: queue.Queue = queue.Queue()
-        self._thread = threading.Thread(target=self._loop, name="hayate-selftest-desktop", daemon=True)
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
         self.hung = False
 
@@ -106,7 +108,9 @@ class _Context:
     input_test: bool
     gui: "GuiCalls | None"
     hotkeys_active: Mapping[str, bool] | None
-    desktop: _DesktopThread = field(default_factory=_DesktopThread)
+    start_audio: bool = True
+    desktop: _CheckThread = field(default_factory=lambda: _CheckThread("hayate-selftest-desktop"))
+    voice: _CheckThread | None = None  # started when the voice packages are there
     backend: "DesktopBackend | None" = None
 
 
@@ -116,16 +120,19 @@ def run_selftest(
     gui: "GuiCalls | None" = None,
     hotkeys_active: Mapping[str, bool] | None = None,
     store: SettingsStore | None = None,
+    start_audio: bool = True,
 ) -> list[Check]:
     """Run every check and return the results in report order.
 
     ``gui`` (a ``GuiCalls`` of a running ``QApplication``) enables the capture-exclusion
     probe; call this from a thread other than the GUI thread then. ``hotkeys_active``
     is given by the running app (settings field -> registered?), because its own hot
-    keys cannot be registered a second time.
+    keys cannot be registered a second time. ``start_audio=False`` (the running app)
+    lists microphones only when the sound system is already running: the self-test's
+    short-lived thread must not be the one that starts it.
     """
     settings = (store or SettingsStore()).get()
-    ctx = _Context(settings, input_test, gui, hotkeys_active)
+    ctx = _Context(settings, input_test, gui, hotkeys_active, start_audio=start_audio)
     checks: list[Check] = []
     try:
         for name, check in _CHECKS:
@@ -138,16 +145,20 @@ def run_selftest(
             except Exception:
                 log.debug("closing the self-test backend failed", exc_info=True)
         ctx.desktop.close()
+        if ctx.voice is not None:
+            ctx.voice.close()
     return checks
 
 
-def _guarded(name: str, check: Callable[[_Context], "Check | list[Check]"], ctx: _Context) -> list[Check]:
+def _guarded(
+    name: str, check: Callable[[_Context], "Check | list[Check]"], ctx: _Context, *, hint_if_hung: str = T.HINT_BACKEND,
+) -> list[Check]:
     try:
         result = check(ctx)
     except _Hung as e:
         if e.seconds is None:
             return [Check(name, "skip", T.DETAIL_AFTER_HANG)]
-        return [Check(name, "fail", T.DETAIL_HUNG.format(seconds=round(e.seconds)), T.HINT_BACKEND)]
+        return [Check(name, "fail", T.DETAIL_HUNG.format(seconds=round(e.seconds)), hint_if_hung)]
     except Exception as e:
         log.exception("self-test check %s crashed", name)
         return [Check(name, "fail", T.DETAIL_ERROR.format(error=_brief(e)))]
@@ -388,10 +399,16 @@ def _check_voice(ctx: _Context) -> list[Check]:
             Check(T.CHECK_VOICE_MODEL, "skip", T.DETAIL_VOICE_OFF),
             Check(T.CHECK_MICROPHONE, "skip", T.DETAIL_VOICE_OFF),
         ]
+    # A stalled audio driver (or disk) must not hold back the report: own thread, time limit.
+    ctx.voice = voice = _CheckThread("hayate-selftest-voice")
+
+    def limited(check: Callable[[_Context], Check]) -> Callable[[_Context], Check]:
+        return lambda ctx: voice.call(lambda: check(ctx), timeout=VOICE_TIMEOUT)
+
     return [
         Check(T.CHECK_VOICE_PACKAGES, "ok", T.DETAIL_VOICE_PACKAGES_OK),
-        *_guarded(T.CHECK_VOICE_MODEL, _check_voice_model, ctx),
-        *_guarded(T.CHECK_MICROPHONE, _check_microphone, ctx),
+        *_guarded(T.CHECK_VOICE_MODEL, limited(_check_voice_model), ctx),
+        *_guarded(T.CHECK_MICROPHONE, limited(_check_microphone), ctx, hint_if_hung=T.HINT_MICROPHONE),
     ]
 
 
@@ -410,6 +427,11 @@ def _check_voice_model(ctx: _Context) -> Check:
 
 
 def _check_microphone(ctx: _Context) -> Check:
+    if not ctx.start_audio and "sounddevice" not in sys.modules:
+        # Importing sounddevice starts PortAudio, which sets up COM for the thread that
+        # starts it; in the running app that must be the voice input's thread, not this one.
+        detail = T.DETAIL_MICROPHONE_NOT_STARTED if ctx.settings.voice_enabled else T.DETAIL_MICROPHONE_VOICE_OFF
+        return Check(T.CHECK_MICROPHONE, "skip", detail)
     try:
         from .voice import recorder
     except ImportError:

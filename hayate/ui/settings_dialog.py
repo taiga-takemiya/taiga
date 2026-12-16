@@ -64,6 +64,9 @@ class SettingsHost(Protocol):
 
     def hotkeys_supported(self) -> bool: ...
 
+    def border_available(self) -> bool:
+        """Can the screen border be shown? (Only when it stays out of Claude's screenshots.)"""
+
     def open_login(self) -> None: ...
 
     def recheck_login(self) -> None: ...
@@ -217,6 +220,7 @@ class SettingsDialog(QWidget):
         outer.setContentsMargins(0, 6, 0, 0)
         outer.addWidget(self.tabs)
         self._refresh_account()
+        self.refresh_border()
         self.refresh_voice()
 
     # ================================================================ public
@@ -237,6 +241,7 @@ class SettingsDialog(QWidget):
             self.tabs.setCurrentIndex(tab)
         if not self.isVisible():
             _fill_combo(self.target_monitor, self._monitor_choices(), self._store.get().target_monitor)
+            self.refresh_border()
             self.refresh_voice()
             self.move(self._position(avoid))
             # The real frame is known only once the window is up: correct a guess that was too small.
@@ -261,6 +266,19 @@ class SettingsDialog(QWidget):
         self.report_view.setVisible(True)
         self.copy_button.setVisible(True)
         self.about_notes.setVisible(False)  # the report needs the room
+
+    def refresh_border(self) -> None:
+        """Offer the screen border only where it stays out of Claude's screenshots.
+
+        Elsewhere the box shows off and says why; the stored choice is kept for a run in
+        which capture exclusion works.
+        """
+        available = bool(self._host.border_available())
+        self.show_border.blockSignals(True)  # showing it off here is not the user's choice
+        self.show_border.setChecked(available and self._store.get().show_screen_border)
+        self.show_border.blockSignals(False)
+        self.show_border.setEnabled(available)
+        self.border_note.setVisible(not available)
 
     def refresh_voice(self) -> None:
         """Bring the voice tab in line with the settings and the host's current ``VoiceInput``."""
@@ -410,9 +428,11 @@ class SettingsDialog(QWidget):
 
         self.show_pointer = self._check(T.SHOW_POINTER, settings.show_pointer_effects, "show_pointer_effects")
         self.show_border = self._check(T.SHOW_BORDER, settings.show_screen_border, "show_screen_border")
+        self.border_note = _note(T.SHOW_BORDER_UNAVAILABLE)
+        self.border_note.setContentsMargins(24, 0, 0, 0)  # under the box's text, not under the box
         self.compact = self._check(T.COMPACT, settings.compact_while_working, "compact_while_working")
-        for box in (self.show_pointer, self.show_border, self.compact):
-            layout.addWidget(box)
+        for widget in (self.show_pointer, self.show_border, self.border_note, self.compact):
+            layout.addWidget(widget)
         layout.addSpacing(6)
 
         layout.addWidget(QLabel(T.BLOCKED_WINDOWS))
@@ -465,6 +485,9 @@ class SettingsDialog(QWidget):
             row = QHBoxLayout()
             row.setSpacing(8)
             edit = QLineEdit(self._hotkey_label(getattr(settings, field)))
+            # Key names are typed in Latin letters: with the Japanese input method on they
+            # would come out full-width or as kana.
+            edit.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
             edit.setEnabled(supported)
             edit.returnPressed.connect(lambda field=field: self._apply_hotkey(field))
             button = _button(T.HOTKEY_APPLY, lambda field=field: self._apply_hotkey(field))
@@ -572,6 +595,7 @@ class SettingsDialog(QWidget):
         model_row = QHBoxLayout()
         model_row.setSpacing(8)
         self.voice_state = QLabel()
+        self.voice_state.setWordWrap(True)  # "未ダウンロード（通信量 …）" is longer than the row
         self.voice_download = _button(T.VOICE_DOWNLOAD, self._download_voice_model)
         self.voice_download.setProperty("kind", "primary")
         self.voice_cancel = _button(T.VOICE_CANCEL, self._cancel_voice_download)

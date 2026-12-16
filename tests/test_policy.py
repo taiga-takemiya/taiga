@@ -134,7 +134,7 @@ def test_open_empty_is_blocked():
 # Safety round 2 (findings S4, S5, S8, S12, S13, S14, S15 of the action-safety review)
 # ---------------------------------------------------------------------------------------------
 from hayate import strings as S  # noqa: E402
-from hayate.safety.policy import FOR_MODEL_PROTECTED, PREVIEW_LIMIT, is_paste_combo  # noqa: E402
+from hayate.safety.policy import FOR_MODEL_PROTECTED, PREVIEW_LIMIT, PROTECTED_POINT, is_paste_combo  # noqa: E402
 
 
 def term(app="cmd.exe", title="コマンド プロンプト", class_name=""):
@@ -523,11 +523,12 @@ def test_a_protected_window_is_named_for_the_user_but_not_for_the_model():
 
 def test_every_block_has_an_english_text_for_the_model():
     p = Policy(["KeePass"])
-    blocks = [p.check_key(key("win+l"), win()), p.check_key(key("ctrl+alt+delete"), win()), p.check_open(""), p.check_open("a\x00b"),
+    blocks = [PROTECTED_POINT, p.check_key(key("win+l"), win()), p.check_key(key("ctrl+alt+delete"), win()), p.check_open(""), p.check_open("a\x00b"),
               p.check_open("logoff"), p.check_open("KeePass"), p.check_window(win("KeePass", "KeePass.exe")),
               p.check_read_clipboard("x", private=True)]
     for v in blocks:
         assert v.kind == "block" and v.for_model and v.for_model.isascii(), v
+    assert PROTECTED_POINT.for_model == FOR_MODEL_PROTECTED and PROTECTED_POINT.title == S.BLOCK_PROTECTED_POINT
 
 
 @pytest.mark.parametrize(
@@ -558,3 +559,10 @@ def test_reading_the_clipboard():
     ask = p.check_read_clipboard("社外秘の議事録")
     assert (ask.kind, ask.title) == ("confirm", S.CONFIRM_READ_CLIPBOARD) and "社外秘の議事録" in ask.detail
     assert p.check_read_clipboard("secret", private=True, from_agent=True).kind == "block"
+
+
+def test_typed_text_for_a_terminal_is_shown_cut_and_cleaned():
+    v = Policy().check_type("echo hi\x1b[8m && del *" + "y" * 1000, term())
+    assert v.kind == "confirm" and "echo hi\ufffd[8m && del *" in v.detail
+    assert S.TEXT_CUT.format(n=1000 + 20) in v.detail and v.detail.count("y") < PREVIEW_LIMIT
+    assert "hunter2" not in Policy().check_type("hunter2", win(), PASSWORD).detail  # a password is never shown

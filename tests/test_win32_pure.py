@@ -424,7 +424,8 @@ def test_chromium_windows_are_recognised_by_their_class(class_name, chromium):
 def test_the_placeholder_roles_never_include_a_control_worth_checking():
     assert win_uia.CONTAINER_ROLES.isdisjoint(win_uia.ACTIONABLE_ROLES)
     assert win_uia.CONTAINER_ROLES - {""} <= set(win_uia.CONTROL_TYPE_ROLES.values())
-    assert win_uia.TREE_WAIT_S < 1.0  # the app's self-test reports a look-up of a second or more as slow
+    assert win_uia.PLACEHOLDER_PANE_NAMES == {"", "Chrome Legacy Window"}
+    assert 1.8 < win_uia.TREE_WAIT_S <= 2.0  # Edge took 1.8 s on a test machine; a fruitless wait costs this much
 
 
 # ------------------------------------------------------------------- off-Windows guard
@@ -661,7 +662,6 @@ class FakeWindows:
         self.clipboard_busy = 0  # OpenClipboard fails this many times first
         self.formats: dict[str, int] = {}
         self.refused_formats: set[int] = set()
-        self.clipboard_number = 1  # GetClipboardSequenceNumber: one more for every change
         self.clipboard_owner = 0  # the window that emptied the clipboard last; NULL for OpenClipboard(NULL)
         self.after_close: Callable[[], None] | None = None  # another program that writes right after us
         # shell
@@ -742,7 +742,6 @@ class FakeWindows:
             ctypes.memmove(ctypes.addressof(self.heap[block]), data, len(data))
             self.clipboard[number] = block
         self.clipboard_owner = owner
-        self.clipboard_number += 1 + len(items)
 
     def clipboard_bytes(self, clipboard_format: int) -> bytes:
         return bytes(self.heap[self.clipboard[clipboard_format]])
@@ -1053,11 +1052,7 @@ class FakeWindows:
             del self.heap[block]
         self.clipboard = {}
         self.clipboard_owner = 0  # opened without a window
-        self.clipboard_number += 1
         return 1
-
-    def GetClipboardSequenceNumber(self) -> int:
-        return self.clipboard_number
 
     def GetClipboardOwner(self) -> int:
         return self.clipboard_owner
@@ -1090,7 +1085,6 @@ class FakeWindows:
         if clipboard_format in self.refused_formats:
             return 0
         self.clipboard[clipboard_format] = memory
-        self.clipboard_number += 1
         return memory
 
     def RegisterClipboardFormatW(self, name: str) -> int:
@@ -2084,12 +2078,15 @@ def test_clipboard_round_trip(fake, backend):
 def test_clipboard_text_set_by_the_assistant_is_kept_out_of_history_and_cloud(fake, backend):
     backend.set_clipboard_text("secret-ish")
     formats = {name: fake.clipboard_bytes(number) for name, number in fake.formats.items()}
+    token = formats.pop("HayateClipboardContent")  # tells the backend's own content from anybody else's
     assert formats == {
         "ExcludeClipboardContentFromMonitorProcessing": b"\0\0\0\0",
         "CanIncludeInClipboardHistory": b"\0\0\0\0",
         "CanUploadToCloudClipboard": b"\0\0\0\0",
     }
-    assert len(fake.clipboard) == 4
+    assert len(fake.clipboard) == 5 and len(token) == 16
+    backend.set_clipboard_text("secret-ish")
+    assert fake.clipboard_bytes(fake.formats["HayateClipboardContent"]) != token  # a fresh one every time
 
 
 def test_clipboard_reads_text_of_other_programs_and_none_when_there_is_no_text(fake, backend):
@@ -2121,9 +2118,10 @@ def test_clipboard_is_closed_and_memory_freed_when_windows_refuses_the_data(fake
     with pytest.raises(BackendError, match="could not be changed"):
         backend.set_clipboard_text("x")
     assert not fake.clipboard_open and not fake.heap
-    fake.refused_formats = {0xC000, 0xC001, 0xC002}  # the privacy markers are best effort
+    fake.refused_formats = {0xC000, 0xC001, 0xC002, 0xC003}  # the privacy markers and the token are best effort
     backend.set_clipboard_text("x")
     assert backend.get_clipboard_text() == "x" and len(fake.heap) == 1
+    assert backend.clipboard_is_private() is False  # unmarked: nothing to tell it from anybody's text
 
 
 def _privacy_markers(fake: FakeWindows) -> dict[str, bytes]:
@@ -2147,7 +2145,7 @@ def test_a_saved_clipboard_comes_back_with_pictures_but_without_handles_or_links
     assert [fake.clipboard_bytes(number) for number in (win32.CF_DIB, png, html)] == [picture, b"\x89PNG\r\n\x1a\n...", b"Version:0.9\r\n<b>x</b>"]
     assert backend.get_clipboard_text() == "絵と文"
     assert _privacy_markers(fake) == dict.fromkeys(windows._CLIPBOARD_PRIVACY_FORMATS, b"\0\0\0\0")  # already in the history once
-    assert len(fake.clipboard) == 4 + 3
+    assert len(fake.clipboard) == 4 + 3 + 1  # and the backend's token
 
 
 def test_the_users_own_privacy_markers_are_replaced_not_doubled(fake, backend):
@@ -2155,7 +2153,7 @@ def test_the_users_own_privacy_markers_are_replaced_not_doubled(fake, backend):
     fake.put_formats({win32.CF_UNICODETEXT: "x\0".encode("utf-16-le"), allowed: b"\1\0\0\0"})
     saved = backend.save_clipboard()
     backend.restore_clipboard(saved)
-    assert _privacy_markers(fake)["CanIncludeInClipboardHistory"] == b"\0\0\0\0" and len(fake.clipboard) == 1 + 3
+    assert _privacy_markers(fake)["CanIncludeInClipboardHistory"] == b"\0\0\0\0" and len(fake.clipboard) == 1 + 3 + 1
 
 
 def test_a_clipboard_with_nothing_to_keep_saves_as_none_and_none_restores_nothing(fake, backend):
@@ -2205,9 +2203,16 @@ def test_the_assistants_own_text_is_not_private_although_it_carries_the_privacy_
     assert _privacy_markers(fake) and fake.clipboard_owner == 0
     assert backend.clipboard_is_private() is False
     assert backend.clipboard_is_private(lambda window: True) is False
-    calls = len(fake.calls)
-    backend.clipboard_is_private()
-    assert fake.calls[calls:] == ["GetClipboardSequenceNumber"]  # known content: the clipboard is not even opened
+    assert not fake.clipboard_open and not any(fake.locks.values())
+
+
+def test_a_copy_of_the_assistants_earlier_text_put_back_by_another_program_is_not_taken_for_its_own(fake, backend):
+    backend.set_clipboard_text("from the assistant")
+    earlier = {number: fake.clipboard_bytes(number) for number in fake.clipboard}  # a clipboard manager keeps it all
+    backend.set_clipboard_text("from the assistant, later")
+    fake.put_formats(earlier, owner=0)
+    assert backend.get_clipboard_text() == "from the assistant"
+    assert backend.clipboard_is_private() is True  # an old token: judged by its markers, which say private
 
 
 @pytest.mark.parametrize(
@@ -2260,7 +2265,10 @@ def test_restored_content_is_exactly_as_private_as_it_was_when_saved(fake, backe
     assert (marked.private, marked.owner, owned.private, owned.owner.app, ordinary.private, ordinary.owner) == (
         True, None, False, "KeePass.exe", False, None,  # 0x9999 is no window (any more)
     )  # fmt: skip
-    for saved, private, protected in ((marked, True, True), (owned, False, True), (ordinary, False, False)):
+    backend.set_clipboard_text("written by the assistant earlier")
+    own = backend.save_clipboard()
+    assert (own.private, own.owner) == (False, None)  # its markers do not make it private
+    for saved, private, protected in ((marked, True, True), (owned, False, True), (ordinary, False, False), (own, False, False)):
         backend.set_clipboard_text("the assistant's text")
         backend.restore_clipboard(saved)
         assert _privacy_markers(fake)  # the restored copy carries the markers in every case
@@ -2283,7 +2291,7 @@ def test_a_clipboard_that_cannot_be_examined_counts_as_private(fake, backend):
     assert backend.clipboard_is_private(broken) is True
 
 
-def test_a_change_by_another_program_right_after_the_assistants_is_not_taken_for_the_assistants(fake, backend, keepass):
+def test_a_change_by_another_program_right_after_the_assistants_is_not_taken_for_its_own(fake, backend, keepass):
     def keepass_copies() -> None:
         fake.after_close = None
         fake.put_text("copied from KeePass", owner=keepass.handle)
@@ -2775,6 +2783,7 @@ class FakeAutomation:
         self.focused: Any = None
         self.delay = 0.0
         self.delays: list[float] = []  # for the next answers, before ``delay`` applies again
+        self.answers: list[Any] = []  # the next answers (elements or exceptions), before the usual ones
         self.calls = 0
         self.child_queries = 0
         # Chromium: the first request starts building the accessibility tree, which exists
@@ -2793,7 +2802,9 @@ class FakeAutomation:
     def _answer(self, found: Any) -> Any:
         self.calls += 1
         self.clock.sleep(self.delays.pop(0) if self.delays else self.delay)
-        if self.build_time is not None:
+        if self.answers:
+            found = self.answers.pop(0)
+        elif self.build_time is not None:
             if self.built_at is None:
                 self.built_at = self.clock.now + self.build_time
             if self.clock.now < self.built_at:
@@ -2972,8 +2983,10 @@ def test_controls_in_a_list_entry_and_parts_of_entries_without_a_type_are_report
     assert (backend.element_at(2, 2).name, backend.element_at(2, 2).role) == ("削除する", "Text")
     uia.at_point[(3, 3)] = FakeElement(50020, "label", parent=FakeElement(50033, "panel", item_type="pane"))
     assert backend.element_at(3, 3).role == "Text"  # only list entries count
-    uia.at_point[(4, 4)] = FakeElement(50020, "own type", item_type="note", parent=typed)
-    assert (backend.element_at(4, 4).role, backend.element_at(4, 4).item_type) == ("Text", "note")
+    uia.at_point[(4, 4)] = FakeElement(50020, "a part with a type of its own", item_type="PDF ドキュメント", parent=typed)
+    assert (backend.element_at(4, 4).name, backend.element_at(4, 4).role) == ("report", "ListItem")
+    uia.at_point[(5, 5)] = FakeElement(50020, "a typed label outside any entry", item_type="note")
+    assert (backend.element_at(5, 5).role, backend.element_at(5, 5).item_type) == ("Text", "note")
 
 
 def test_focused_element(fake, backend, uia):
@@ -3117,16 +3130,46 @@ def test_a_chromium_window_that_builds_no_tree_is_waited_for_once_a_minute_at_mo
     uia.build_time = 1000.0
     started = fake.clock.now
     assert backend.element_at(1500, 300).role == "Document"  # the placeholder is all there is
-    assert 0.7 <= fake.clock.now - started < 0.8
+    assert win_uia.TREE_WAIT_S <= fake.clock.now - started < win_uia.TREE_WAIT_S + 0.1
     started = fake.clock.now
     assert backend.element_at(1500, 300).role == "Document"
     assert fake.clock.now == started  # not waited for again
     fake.clock.sleep(61)
     started = fake.clock.now
     backend.element_at(1500, 300)
-    assert fake.clock.now - started >= 0.7  # a minute later it gets another chance
+    assert fake.clock.now - started >= win_uia.TREE_WAIT_S  # a minute later it gets another chance
     assert [record.levelname for record in caplog.records if record.levelname != "DEBUG"] == ["INFO", "INFO"]
     assert "process 6000" in caplog.text and "送信" not in caplog.text
+
+
+@pytest.mark.parametrize("name", ["", "Chrome Legacy Window"])
+def test_a_pane_with_the_name_of_a_placeholder_is_one_even_with_children(fake, backend, uia, chrome, name):
+    """Chrome and Edge answered ('Pane', '') on the test machines before their tree was there."""
+    uia.placeholder = FakeElement(50033, name, child=FakeElement(50030, ""))
+    started = fake.clock.now
+    assert backend.element_at(1500, 300).name == "送信する"
+    assert fake.clock.now - started == pytest.approx(0.2)
+
+
+def test_a_named_pane_of_a_chromium_window_is_final(fake, backend, uia, chrome):
+    uia.build_time = None
+    uia.at_point[(1100, 500)] = FakeElement(50033, "サイドバー", child=FakeElement(50020, "メニュー"))
+    started = fake.clock.now
+    assert (backend.element_at(1100, 500).role, uia.calls, fake.clock.now) == ("Pane", 1, started)
+
+
+def test_look_ups_that_run_into_the_timeout_while_the_tree_is_built_do_not_end_the_wait(fake, backend, uia, chrome):
+    """Edge on a test machine: quick placeholders, a look-up that timed out, then the button after 1.8 s."""
+    uia.build_time = None
+    pane = FakeElement(50033, "", child=FakeElement(50030, ""))
+    uia.answers = [pane, pane, OSError("UIA_E_TIMEOUT"), OSError("UIA_E_TIMEOUT")]
+    uia.delays = [0.01, 0.01, 1.0, 0.6]
+    started = fake.clock.now
+    assert backend.element_at(1500, 300).name == "送信する"
+    assert fake.clock.now - started == pytest.approx(0.01 + 0.05 + 0.01 + 0.05 + 1.0 + 0.05 + 0.6 + 0.05)
+    uia.delays = [1.0]  # slow, but an answer: forgiven once ...
+    assert backend.element_at(1500, 300).name == "送信する"
+    assert backend.element_at(1500, 300).name == "送信する"  # ... as the slow look-ups while waiting were not counted
 
 
 def test_a_chromium_window_that_fails_at_first_is_asked_again(fake, backend, uia, chrome):

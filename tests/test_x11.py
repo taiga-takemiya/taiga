@@ -16,13 +16,16 @@ or need a display without a window manager start a private Xvfb for it.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import json
 import os
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,7 +40,7 @@ PATCH_COLOUR = (200, 30, 90)
 
 def _show_practice_windows() -> int:
     """Body of the helper process: JSON commands on stdin, one JSON answer per command on stdout."""
-    from PySide6.QtCore import QPoint, QSocketNotifier, Qt
+    from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, QSocketNotifier, Qt
     from PySide6.QtWidgets import QApplication, QFrame, QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QWidget
 
     buttons = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right", Qt.MouseButton.MiddleButton: "middle"}
@@ -98,7 +101,22 @@ def _show_practice_windows() -> int:
         def focusNextPrevChild(self, _forward: bool) -> bool:
             return False  # Tab is a key like any other here
 
+    class Deaf(QAbstractNativeEventFilter):
+        """Drops ``_NET_WM_PING``, like a client that advertises it but never answers."""
+
+        def __init__(self, ping: int) -> None:
+            super().__init__()
+            self.ping = ping
+
+        def nativeEventFilter(self, kind, message):
+            if bytes(kind) == b"xcb_generic_event_t":
+                event = ctypes.string_at(int(message), 16)  # an X event up to a client message's first data word
+                if event[0] & 0x7F == 33 and struct.unpack_from("=I", event, 12)[0] == self.ping:  # 33: ClientMessage
+                    return True, 0
+            return False, 0
+
     app = QApplication(sys.argv[:1])
+    deaf: list[Deaf] = []
     first = QWidget()
     first.setWindowTitle(TITLE_A)
     patch = QFrame(first)
@@ -178,6 +196,12 @@ def _show_practice_windows() -> int:
             return {"text": QApplication.clipboard().text()}
         elif do == "window":
             getattr(windows[command["name"]], command["call"])()  # showMinimized, showMaximized, showNormal
+        elif do == "deaf":  # stop answering pings, whose atom the command carries
+            deaf.append(Deaf(command["ping"]))
+            app.installNativeEventFilter(deaf[-1])
+        elif do == "hear":
+            while deaf:
+                app.removeNativeEventFilter(deaf.pop())
         elif do != "state":  # "sleep" is handled after answering
             raise ValueError(do)
         return state()
@@ -213,11 +237,12 @@ pytest.importorskip("Xlib", reason="the X11 backend needs python-xlib")
 if not os.environ.get("DISPLAY"):
     pytest.skip("needs an X display (DISPLAY is not set)", allow_module_level=True)
 
-from Xlib import X  # noqa: E402
+from Xlib import XK, X, Xatom  # noqa: E402
 from Xlib import display as xdisplay  # noqa: E402
 from Xlib import error as xerror  # noqa: E402
 from Xlib.ext import xinput  # noqa: E402
 
+from hayate.desktop import x11  # noqa: E402
 from hayate.desktop.base import BackendError, Rect, UserInput  # noqa: E402
 from hayate.desktop.keys import NAMED_KEYS  # noqa: E402
 from hayate.desktop.x11 import X11Backend  # noqa: E402
@@ -422,6 +447,20 @@ def press(backend: X11Backend, *keys: str) -> None:
     finally:
         for key in reversed(keys):
             backend.key_up(key)
+
+
+def on_worker(call, *args, timeout: float = 30.0):
+    """Run ``call`` on a thread of its own, as the application runs its backend, and return its result."""
+    outcome: concurrent.futures.Future = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(call(*args))
+        except BaseException as exc:  # noqa: BLE001 (raised again by result())
+            outcome.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()  # a daemon: a call that hangs fails the check, not the run
+    return outcome.result(timeout)
 
 
 def run_python(code: str, display: str, **kwargs) -> subprocess.Popen:
@@ -692,9 +731,31 @@ def test_typing_more_different_characters_than_there_are_spare_key_codes(backend
 def test_typing_into_a_busy_application(backend, bench):
     """Borrowed key codes must not get new symbols before the application has read the old keys."""
     focus(backend, bench, "line")
-    bench.ask("sleep", seconds=0.4)
+    bench.ask("sleep", seconds=1.5)  # over a second behind, as applications on a loaded machine can be
     backend.type_text(IROHA)
     bench.expect("line", IROHA)
+
+
+def test_typing_into_an_application_that_does_not_answer_pings(backend, bench, server, monkeypatch):
+    """A client that never answers gets its text all the same, and is trusted again once it answers."""
+    focus(backend, bench, "line")
+    window = bench.window("a")["id"]
+    backend.type_text(IROHA)  # every borrowed key code holds a character now
+    bench.expect("line", IROHA)
+    bench.ask("deaf", ping=server.d.get_atom("_NET_WM_PING"))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(x11, "_PING_TIMEOUT", 0.5)  # how long the first unanswered ping holds typing up
+            backend.type_text(IROHA[:8])  # one batch, on key codes whose last keys were read long ago
+        bench.expect("line", IROHA + IROHA[:8])
+        assert window in backend._keyboard._deaf
+    finally:
+        bench.ask("hear")
+    # A client that did not answer is asked again for as long as the rest lasts: plenty, also on a loaded machine.
+    monkeypatch.setattr(x11, "_SETTLE", 1.0)
+    backend.type_text(IROHA[8:] + IROHA[::-1])
+    bench.expect("line", IROHA * 2 + IROHA[::-1])
+    assert window not in backend._keyboard._deaf
 
 
 def test_repeated_characters_are_separate_key_presses(backend, bench):
@@ -908,7 +969,7 @@ def managed(server):
         pytest.skip("needs a window manager")
 
 
-def test_windows_are_listed_with_what_they_are(backend, bench, managed):
+def test_windows_are_listed_with_what_they_are(backend, bench, server, managed):
     state = bench.state()
     listed = {window.handle: window for window in backend.list_windows()}
     for name, title in (("a", TITLE_A), ("b", TITLE_B)):
@@ -917,9 +978,41 @@ def test_windows_are_listed_with_what_they_are(backend, bench, managed):
         assert window.title == title
         assert window.pid == state["pid"]
         assert window.app == os.path.basename(os.path.realpath(sys.executable))
+        assert window.class_name == "\0".join(server.d.create_resource_object("window", shown["id"]).get_wm_class())
         assert window.rect == Rect(*shown["frame"])
         assert window.rect.intersection(Rect(*shown["inner"])) == Rect(*shown["inner"])
         assert not window.minimized and not window.maximized
+
+
+def test_windows_without_ewmh_names_are_listed_but_docks_and_desktops_are_not(backend, server, managed):
+    """Panels and desktop backgrounds are no place to work; clients older than EWMH still get named."""
+    d = server.d
+
+    def show(properties: dict[int, tuple[int, int, object]]):
+        window = server.root.create_window(300, 300, 240, 120, 0, X.CopyFromParent)
+        for atom, (kind, form, value) in properties.items():
+            window.change_property(atom, kind, form, value)
+        window.map()
+        return window
+
+    kinds = d.get_atom("_NET_WM_WINDOW_TYPE")
+    dock = show({kinds: (Xatom.ATOM, 32, [d.get_atom("_NET_WM_WINDOW_TYPE_DOCK")])})
+    background = show({kinds: (Xatom.ATOM, 32, [d.get_atom("_NET_WM_WINDOW_TYPE_DESKTOP")])})
+    old = show({Xatom.WM_NAME: (Xatom.STRING, 8, b"Old-style caf\xe9"), Xatom.WM_CLASS: (Xatom.STRING, 8, b"old-app\0OldApp\0")})
+    clients = d.get_atom("_NET_CLIENT_LIST")
+    try:
+        wait_until(
+            lambda: {dock.id, background.id, old.id} <= set(server.root.get_full_property(clients, X.AnyPropertyType).value),
+            what="the window manager to take the windows on",
+        )
+        listed = {window.handle: window for window in backend.list_windows()}
+        assert dock.id not in listed and background.id not in listed
+        described = listed[old.id]
+        assert (described.title, described.app, described.pid, described.class_name) == ("Old-style café", "old-app", 0, "old-app\0OldApp")
+    finally:
+        for window in (dock, background, old):
+            window.destroy()
+        d.sync()
 
 
 def test_focus_window_brings_a_window_to_the_front(backend, bench, managed):
@@ -1072,6 +1165,7 @@ def test_open_target_opens_a_real_application(backend, bench, managed):
     )
     try:
         assert terminal.pid > 0
+        assert terminal.class_name == "xterm\0XTerm"  # what the safety policy recognises terminals by
     finally:
         os.kill(terminal.pid, signal.SIGTERM)
     wait_until(lambda: find_window(backend, terminal.handle) is None, timeout=10, what="the terminal to close")
@@ -1227,6 +1321,35 @@ def test_two_backends_do_not_take_each_others_key_codes(server, backend, bench):
     assert mine != keymap or backend._keyboard._spares  # the long-lived backend still holds its key codes
 
 
+def test_backends_follow_one_another_on_worker_threads(server, backend, bench):
+    """The application makes a backend on its desktop worker thread each time it starts, and tests
+    start it several times in one process: backends before, closed or not, must not hold up the next."""
+    focus(backend, bench, "line")
+    keymap, journal = server.keymap(), server.journal()
+    still_open: list[X11Backend] = []
+
+    def lifetime(number: int) -> None:
+        desktop = X11Backend()
+        desktop.type_text(f"{number}✓")
+        desktop.set_clipboard_text(f"{number} 番目")
+        assert desktop.get_clipboard_text() == f"{number} 番目"
+        assert desktop.capture(Rect(0, 0, 8, 8)).size == (8, 8)
+        assert desktop.poll_user_input().cursor == desktop.cursor_pos()
+        if number == 1:
+            still_open.append(desktop)  # like an application whose shutdown gave up waiting for its worker
+        else:
+            desktop.close()
+
+    try:
+        for number in range(4):
+            on_worker(lifetime, number)
+        bench.expect("line", "0✓1✓2✓3✓")
+    finally:
+        for desktop in still_open:
+            desktop.close()
+    assert server.keymap() == keymap and server.journal() == journal
+
+
 def test_a_refused_request_is_an_error_not_a_hang(backend):
     """python-xlib 0.33 cannot decode BadValue once RANDR is loaded and then spins forever."""
     with time_limit(10):
@@ -1338,6 +1461,28 @@ def test_typing_with_caps_lock_on_keeps_the_case(bare):
     finally:
         press(backend, "capslock")
     assert not server.mask() & X.LockMask
+
+
+def test_without_free_key_codes_typing_stops_with_an_error_and_no_key_down(bare):
+    server, bench, _ = bare_focus(bare)
+    taken = set((server.journal() or [])[1::2])  # the bare backend's borrowed key codes stay its own
+    filled = [code for code, row in enumerate(server.keymap(), server.first) if not any(row) and code not in taken]
+    for code in filled:
+        server.d.change_keyboard_mapping(code, [(XK.XK_F35, XK.XK_F35)])  # a key nobody presses here
+    server.d.sync()
+    desktop = X11Backend(server.name)
+    try:
+        with pytest.raises(BackendError, match="no free key codes"):
+            desktop.type_text("ab日本")
+        with pytest.raises(BackendError, match="no free key codes"):
+            desktop.key_down("鍵")  # not even on a key code the bare backend borrowed
+        assert server.keys_down() == []
+        bench.expect("line", "ab")  # what the layout has is typed up to the first character it lacks
+    finally:
+        desktop.close()
+        for code in filled:
+            server.d.change_keyboard_mapping(code, [(X.NoSymbol, X.NoSymbol)])
+        server.d.sync()
 
 
 def set_layout(server: Server, *arguments: str) -> None:

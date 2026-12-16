@@ -13,6 +13,7 @@ reachable through the tray icon.
 from __future__ import annotations
 
 import logging
+import unicodedata
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Protocol
@@ -75,9 +76,10 @@ def parse_hotkey(combo: str) -> Hotkey:
     At least one of Ctrl / Alt / Win is required: a bare key, or a key with only Shift,
     would take an ordinary typing key away from every application. A few universal
     shortcuts (copy, paste, close window, ...) are refused for the same reason.
+    Full-width text (typed with the Japanese input method on) is read as half-width.
     """
     try:
-        parsed = parse_combo(combo)
+        parsed = parse_combo(unicodedata.normalize("NFKC", combo))
     except KeyParseError as e:
         raise HotkeyError(str(e)) from None
     if not any(m != "shift" for m in parsed.modifiers):

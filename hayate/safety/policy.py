@@ -47,6 +47,10 @@ ALLOW = Verdict()
 
 #: What the model is told when a protected window or app is in the way (never its title).
 FOR_MODEL_PROTECTED = "a protected app"
+#: For a point that a screenshot blanks out as protected (``ScreenObserver.protected_at``): a
+#: click, scroll or drag there is refused even when no listed window there is protected (a
+#: protected app's dialog or pop-up).
+PROTECTED_POINT = Verdict("block", S.BLOCK_PROTECTED_POINT, for_model=FOR_MODEL_PROTECTED)
 _FOR_MODEL_LOCK = "locking the screen (Win+L) is not allowed"
 _FOR_MODEL_SAS = "Ctrl+Alt+Delete cannot be sent"
 _FOR_MODEL_EMPTY = "the target is empty"
@@ -264,7 +268,7 @@ def _classes(window: WindowInfo) -> set[str]:
 def _bad_characters(text: str) -> bool:
     """Control, line-separator and text-direction characters: never part of a real target, and
     they could make the question show something other than what is opened."""
-    return any(ch in _BIDI_CONTROLS or ch in "  " or unicodedata.category(ch) == "Cc" for ch in text)
+    return any(ch in _BIDI_CONTROLS or ch in "\u2028\u2029" or unicodedata.category(ch) == "Cc" for ch in text)
 
 
 def _clean_path(text: str) -> str:
@@ -304,10 +308,7 @@ def _two_separators(path: str) -> bool:
 
 
 def _session_command(path: str) -> bool:
-    name = _last_part(path).casefold()
-    if name.endswith(".exe"):
-        name = name[:-4]
-    return name in _SESSION_COMMANDS
+    return _last_part(path).casefold().removesuffix(".exe") in _SESSION_COMMANDS
 
 
 def _is_program_name(text: str) -> bool:
@@ -462,7 +463,9 @@ class Policy:
         if element is not None and element.is_password:
             return Verdict("confirm", S.CONFIRM_PASSWORD_FIELD, S.CONFIRM_PASSWORD_FIELD_DETAIL)
         if is_terminal(window):
-            return Verdict("confirm", S.CONFIRM_TERMINAL, S.CONFIRM_TERMINAL_DETAIL.format(window=_window_name(window), text=text))
+            return Verdict(
+                "confirm", S.CONFIRM_TERMINAL, S.CONFIRM_TERMINAL_DETAIL.format(window=_window_name(window), text=_preview(text))
+            )
         return ALLOW
 
     # -- pointer --------------------------------------------------------------

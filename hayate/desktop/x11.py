@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 
 _SPARE_LIMIT = 16  # key codes borrowed at most
 _SETTLE = 0.25  # s a borrowed key code rests before it is rebound, when the client cannot confirm
-_PING_TIMEOUT = 1.0  # s the focused client gets to confirm that it has caught up
+_PING_TIMEOUT = 5.0  # s the focused client gets to confirm that it has caught up; GNOME calls it frozen after as long
 _FOCUS_TIMEOUT = 0.5  # s a window manager gets to activate a window
 _REGRAB_TIMEOUT = 3.0  # s a window manager gets at most to take in keyboard map changes
 _CLICK_TIMEOUT = 0.3  # s a window manager gets to pass a click on to the application
@@ -237,7 +237,7 @@ class _Keyboard:
         self._held: dict[str, _HeldKey] = {}
         self._released_last = 0  # key code of the last key that went up
         self._ping_serial = int(time.time() * 1000) & 0x3FFFFFFF
-        self._deaf: set[int] = set()  # windows that advertise _NET_WM_PING but did not answer
+        self._deaf: set[int] = set()  # windows that advertise _NET_WM_PING but did not answer the last one
 
     # ------------------------------------------------------------------ keys
     def press(self, key: str) -> None:
@@ -545,10 +545,20 @@ class _Keyboard:
         return _read_property(self._d.create_resource_object("window", owner), self._d.get_atom(_JOURNAL)) is not None
 
     def _let_clients_catch_up(self, last_used: float) -> None:
-        """Wait until the focused application has read every key sent so far."""
-        if self._focused_client_answers():
-            return
-        rest = last_used + _SETTLE - time.monotonic()
+        """Wait until the focused application has read every key sent so far.
+
+        A busy application answers late, and rebinding before it has caught up changes what
+        the keys still in its queue mean, so it gets long to answer. One that did not answer
+        last time may never do so: it only gets as long as the rest that stands in for the
+        answer takes anyway, so that it costs no more and is trusted again once it answers.
+        """
+        settled = last_used + _SETTLE
+        target = self._ping_target()
+        if target is not None:
+            patience = settled - time.monotonic() if target.id in self._deaf else _PING_TIMEOUT
+            if patience > 0 and self._answers(target, patience):
+                return
+        rest = settled - time.monotonic()
         if rest > 0:
             time.sleep(rest)
 
@@ -576,15 +586,12 @@ class _Keyboard:
             time.monotonic() + min(_REGRAB_TIMEOUT, 0.1 + 0.05 * changes),
         )
 
-    def _focused_client_answers(self) -> bool:
-        """Ping the client that has the keyboard focus and wait for its answer.
+    def _answers(self, target: Any, patience: float) -> bool:
+        """Ping ``target`` and wait up to ``patience`` seconds for its answer.
 
         Toolkits answer ``_NET_WM_PING`` in the order they handle events, so the answer
         proves that every earlier key event has been translated.
         """
-        target = self._ping_target()
-        if target is None:
-            return False
         d, root = self._d, self._root
         protocols, ping = d.get_atom("WM_PROTOCOLS"), d.get_atom("_NET_WM_PING")
         self._ping_serial = self._ping_serial % 0x7FFFFFFF + 1
@@ -601,11 +608,13 @@ class _Keyboard:
                 lambda event: event.type == X.ClientMessage
                 and event.client_type == protocols
                 and tuple(event.data[1][:3]) == expected,
-                time.monotonic() + _PING_TIMEOUT,
+                time.monotonic() + patience,
             )
         finally:
             root.change_attributes(event_mask=X.NoEventMask)
-        if not answered:
+        if answered:
+            self._deaf.discard(target.id)
+        else:
             self._deaf.add(target.id)
         return answered
 
@@ -617,8 +626,6 @@ class _Keyboard:
         protocols, ping = self._d.get_atom("WM_PROTOCOLS"), self._d.get_atom("_NET_WM_PING")
         window = focus
         for _ in range(8):  # the focus may sit on a child of the top-level window
-            if window.id in self._deaf:
-                return None
             if ping in _cardinals(window, protocols):
                 return window
             try:
@@ -1334,10 +1341,11 @@ class X11Backend(DesktopBackend):
         left, right, top, bottom = (_cardinals(window, d.get_atom("_NET_FRAME_EXTENTS")) + [0] * 4)[:4]
         pid = (_cardinals(window, d.get_atom("_NET_WM_PID"))[:1] or [0])[0]
         title = _text(_read_property(window, d.get_atom("_NET_WM_NAME"))) or _text(_read_property(window, Xatom.WM_NAME))
+        classes = _text(_read_property(window, Xatom.WM_CLASS)).rstrip("\0")  # instance and class, "\0" between
         return WindowInfo(
             handle=handle,
             title=title.rstrip("\0"),
-            app=self._app_name(window, pid),
+            app=self._app_name(pid, classes),
             rect=Rect(origin.x - left, origin.y - top, geometry.width + left + right, geometry.height + top + bottom),
             # Not showing its content: iconified, shaded or on another desktop. focus_window brings it back.
             minimized=not viewable or elsewhere or d.get_atom("_NET_WM_STATE_HIDDEN") in state,
@@ -1345,15 +1353,15 @@ class X11Backend(DesktopBackend):
             and d.get_atom("_NET_WM_STATE_MAXIMIZED_HORZ") in state,
             foreground=handle == active,
             pid=pid,
+            class_name=classes,
         )
 
     @staticmethod
-    def _app_name(window: Any, pid: int) -> str:
+    def _app_name(pid: int, classes: str) -> str:
         if pid:
             with contextlib.suppress(OSError):
                 return os.path.basename(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)")
-        names = _text(_read_property(window, Xatom.WM_CLASS)).split("\0")  # instance, class
-        return next((name for name in names if name), "")
+        return next((name for name in classes.split("\0") if name), "")
 
     # ------------------------------------------------------------------- shell
     @_operation

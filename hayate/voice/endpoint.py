@@ -6,6 +6,10 @@ first 300 ms), speech is anything clearly above it for a moment, and a pause aft
 ends the recording. Taking the quietest stretch rather than only the first one keeps this
 working when the user starts talking at once, or when the click itself is in the recording.
 
+"For a moment" means loud frames filling most of a short window, not an unbroken run of
+them: soft speech dips below any threshold at its consonants, while a click or a key press
+is loud for a few frames only, however loud it is.
+
 Samples are mono float arrays in -1.0 .. 1.0 at any sample rate.
 """
 
@@ -16,8 +20,9 @@ import numpy as np
 FRAME_SECONDS = 0.03  # energy is measured in frames of this length
 FLOOR_SECONDS = 0.3  # length of the stretch that defines the noise floor
 SPEECH_FACTOR = 3.0  # speech is this many times louder than the noise floor ...
-MIN_SPEECH_RMS = 0.008  # ... and never quieter than this
-MIN_SPEECH_SECONDS = 0.2  # shorter bursts (a click, a key) are not speech
+MIN_SPEECH_RMS = 0.003  # ... and never quieter than this (-50 dBFS: soft speech into a quiet microphone)
+MIN_SPEECH_SECONDS = 0.2  # speech is loud for this long ...
+SPEECH_WINDOW_SECONDS = 0.3  # ... within this window; shorter bursts (a click, a key) are not speech
 END_SILENCE_SECONDS = 0.9  # a pause this long after speech ends the recording
 NO_SPEECH_SECONDS = 6.0  # nothing said for this long: give up
 MAX_SECONDS = 30.0  # nothing is recorded beyond this (the recogniser's limit)
@@ -58,7 +63,7 @@ def stop_reason(samples: np.ndarray, sample_rate: int) -> str | None:
     rms = frame_rms(samples, sample_rate)
     floor = noise_floor(rms)
     loud = rms > max(SPEECH_FACTOR * floor, MIN_SPEECH_RMS) if floor is not None else np.zeros(len(rms), dtype=bool)
-    if not _has_run(loud, _frames(MIN_SPEECH_SECONDS)):
+    if not _speech_in(loud):
         return NO_SPEECH if seconds >= NO_SPEECH_SECONDS else None
     quiet = len(loud) - 1 - int(np.flatnonzero(loud)[-1])  # frames since the last loud one
     return END_OF_SPEECH if quiet >= _frames(END_SILENCE_SECONDS) else None
@@ -72,15 +77,18 @@ def has_speech(samples: np.ndarray, sample_rate: int) -> bool:
     """
     if len(samples) < MIN_CLIP_SECONDS * sample_rate:
         return False
-    return _has_run(frame_rms(samples, sample_rate) > MIN_SPEECH_RMS, _frames(MIN_SPEECH_SECONDS))
+    return _speech_in(frame_rms(samples, sample_rate) > MIN_SPEECH_RMS)
 
 
 def _frames(seconds: float) -> int:
     return max(1, round(seconds / FRAME_SECONDS))
 
 
-def _has_run(flags: np.ndarray, length: int) -> bool:
-    """Are there ``length`` consecutive true values?"""
-    if len(flags) < length:
+def _speech_in(loud: np.ndarray) -> bool:
+    """Do loud frames make up ``MIN_SPEECH_SECONDS`` of some ``SPEECH_WINDOW_SECONDS``?"""
+    need = _frames(MIN_SPEECH_SECONDS)
+    window = min(_frames(SPEECH_WINDOW_SECONDS), len(loud))
+    if window < need:
         return False
-    return bool(np.any(np.convolve(flags.astype(np.int32), np.ones(length, dtype=np.int32), mode="valid") == length))
+    counts = np.convolve(loud.astype(np.int32), np.ones(window, dtype=np.int32), mode="valid")
+    return bool(counts.max() >= need)

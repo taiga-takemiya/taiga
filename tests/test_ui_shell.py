@@ -276,6 +276,10 @@ def test_real_hot_key_reaches_the_manager(qapp, qtbot):
         ("win+shift+f24", native.MOD_WIN | native.MOD_SHIFT, 0x87, "shift+win+f24", "Shift+Win+F24"),
         ("ctrl+shift+1", native.MOD_CONTROL | native.MOD_SHIFT, 0x31, "ctrl+shift+1", "Ctrl+Shift+1"),
         ("control+f9", native.MOD_CONTROL, 0x78, "ctrl+f9", "Ctrl+F9"),
+        # typed with the Japanese input method on: full-width letters, plus signs and spaces
+        ("Ｃｔｒｌ＋Ａｌｔ＋Ｖ", native.MOD_CONTROL | native.MOD_ALT, 0x56, "ctrl+alt+v", "Ctrl+Alt+V"),
+        ("ｃｔｒｌ　＋　ａｌｔ　＋　ｓｐａｃｅ", native.MOD_CONTROL | native.MOD_ALT, 0x20, "ctrl+alt+space", "Ctrl+Alt+Space"),
+        ("ctrl＋alt＋Ｆ１２", native.MOD_CONTROL | native.MOD_ALT, 0x7B, "ctrl+alt+f12", "Ctrl+Alt+F12"),
     ],
 )
 def test_parse_hotkey(text, modifiers, vk, canonical, label):
@@ -293,7 +297,7 @@ def test_unusable_hot_keys_are_refused(text):
     assert not refused.value.reserved
 
 
-@pytest.mark.parametrize("text", ["ctrl+c", "Ctrl+V", "alt+f4", "alt+tab", "ctrl+alt+del"])
+@pytest.mark.parametrize("text", ["ctrl+c", "Ctrl+V", "alt+f4", "alt+tab", "ctrl+alt+del", "ｃｔｒｌ＋ｖ"])
 def test_everyday_shortcuts_are_refused_as_hot_keys(text):
     with pytest.raises(HotkeyError) as refused:
         parse_hotkey(text)
@@ -580,6 +584,7 @@ class FakeHost:
         self.hotkey_requests: list[tuple[str, str]] = []
         self.hotkeys_usable = True
         self.supported = True
+        self.border_ok = True  # capture exclusion works
         self.voice: FakeVoice | None = None
         self.calls: list[str] = []
 
@@ -595,6 +600,9 @@ class FakeHost:
 
     def hotkeys_supported(self):
         return self.supported
+
+    def border_available(self):
+        return self.border_ok
 
     def open_login(self):
         self.calls.append("open_login")
@@ -700,6 +708,28 @@ def test_changes_apply_at_once(dialog, host, store):
     assert (settings.max_steps, settings.keep_context_minutes, settings.target_monitor) == (80, 0, "0")
 
 
+def test_the_border_is_offered_only_where_it_stays_out_of_screenshots(store, host, qtbot):
+    store.update(show_screen_border=True)  # chosen in a run where capture exclusion worked
+    host.border_ok = False
+    window = SettingsDialog(store, host)
+    qtbot.addWidget(window)
+    assert not window.show_border.isEnabled() and not window.show_border.isChecked()
+    assert shown(window.border_note) and window.border_note.text() == T.SHOW_BORDER_UNAVAILABLE
+    assert host.applied == [] and store.get().show_screen_border is True  # shown off, the choice is kept
+
+    host.border_ok = True  # the start-up probe proved capture exclusion
+    window.refresh_border()
+    assert window.show_border.isEnabled() and window.show_border.isChecked()
+    assert not shown(window.border_note)
+    window.show_border.click()
+    assert host.applied == [{"show_screen_border": False}]
+
+    host.border_ok = False  # Windows refused to exclude a window later on
+    window.refresh_border()
+    assert not window.show_border.isEnabled() and shown(window.border_note)
+    assert host.applied == [{"show_screen_border": False}]
+
+
 def test_choices_cover_what_the_settings_accept(dialog):
     from hayate import config
 
@@ -747,6 +777,17 @@ def test_hot_key_is_changed_through_the_host(dialog, host, store):
     edit.setText("Ctrl+Shift+K")  # unchanged: nothing to ask
     edit.returnPressed.emit()
     assert len(host.hotkey_requests) == 1
+
+
+def test_hot_keys_typed_full_width_are_understood(dialog, host, store):
+    edit, note = dialog.hotkey_edits["hotkey_talk"], dialog.hotkey_notes["hotkey_talk"]
+    # The fields take Latin letters only: the Japanese input method stays off there ...
+    assert not any(e.testAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled) for e in dialog.hotkey_edits.values())
+    edit.setText("Ｃｔｒｌ＋Ａｌｔ＋Ｔ")  # ... and full-width text pasted or typed anyway still works
+    edit.returnPressed.emit()
+    assert host.hotkey_requests == [("hotkey_talk", "ctrl+alt+t")]
+    assert edit.text() == "Ctrl+Alt+T" and note.text() == T.HOTKEY_OK
+    assert store.get().hotkey_talk == "ctrl+alt+t"
 
 
 def test_a_refused_hot_key_keeps_the_old_one(dialog, host, store):
@@ -820,6 +861,9 @@ def test_voice_tab_offers_download_progress_and_delete(store, host, qtbot, monke
     assert window.voice_enabled.isChecked()
     assert [window.voice_device.itemText(i) for i in range(window.voice_device.count())] == ["既定のマイク", "USB マイク"]
     assert shown(window.voice_download) and not shown(window.voice_cancel) and not shown(window.voice_delete)
+    # What the download costs: about 700 MB over the network, about 160 MB kept on disk.
+    assert "700MB" in window.voice_state.text() and "160MB" in window.voice_state.text()
+    assert window.voice_state.wordWrap()  # longer than its row in the fixed-size window
 
     window.voice_download.click()
     assert voice.calls == ["download_model"]

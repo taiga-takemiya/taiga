@@ -1,4 +1,12 @@
-"""Energy endpointing for click-to-talk, on synthetic signals (noise for a room, a tone for a voice)."""
+"""Energy endpointing for click-to-talk, on synthetic signals (noise for a room, a tone for a voice).
+
+The last test uses the recorded clips that come with the speech model, only when
+``HAYATE_VOICE_TEST_MODEL`` points at the extracted model directory.
+"""
+
+import os
+import wave
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +26,22 @@ def room(seconds: float, rms: float = ROOM, sr: int = SR, seed: int = 0) -> np.n
 def voice(seconds: float, rms: float = VOICE, sr: int = SR) -> np.ndarray:
     t = np.arange(int(seconds * sr)) / sr
     return (rms * np.sqrt(2.0) * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+
+
+def syllables(seconds: float, rms: float, sr: int = SR) -> np.ndarray:
+    """Soft speech: 150 ms of voice, then a 60 ms consonant gap at room level, over and over."""
+    out = []
+    while sum(len(p) for p in out) < seconds * sr:
+        out += [voice(0.15, rms=rms, sr=sr), room(0.06, sr=sr, seed=len(out))]
+    return np.concatenate(out)[: int(seconds * sr)]
+
+
+def typing(seconds: float, rms: float, sr: int = SR) -> np.ndarray:
+    """Key clicks of 30 ms, eight a second: loud, but never for long."""
+    out = []
+    while sum(len(p) for p in out) < seconds * sr:
+        out += [voice(0.03, rms=rms, sr=sr), room(0.095, sr=sr, seed=len(out))]
+    return np.concatenate(out)[: int(seconds * sr)]
 
 
 def silence(seconds: float, sr: int = SR) -> np.ndarray:
@@ -128,9 +152,21 @@ def test_threshold_follows_a_noisy_room():
 
 
 def test_very_quiet_sound_is_never_speech():
-    signal = join(room(0.5, rms=0.0002), voice(2.0, rms=0.006), room(5.0, rms=0.0002))  # 30x the room, but tiny
+    signal = join(room(0.5, rms=0.0002), voice(2.0, rms=0.0025), room(5.0, rms=0.0002))  # 12x the room, but tiny
     assert stop_time(signal) == (6.0, endpoint.NO_SPEECH)
-    assert stop_time(join(room(0.5, rms=0.0002), voice(2.0, rms=0.012), room(5.0, rms=0.0002)))[1] == endpoint.END_OF_SPEECH
+    assert stop_time(join(room(0.5, rms=0.0002), voice(2.0, rms=0.004), room(5.0, rms=0.0002)))[1] == endpoint.END_OF_SPEECH
+
+
+def test_soft_speech_that_dips_at_every_consonant_is_heard():
+    signal = join(room(0.5), syllables(3.0, rms=0.0056), room(3.0))  # -45 dBFS, never 210 ms loud in one go
+    when, reason = stop_time(signal)
+    assert reason == endpoint.END_OF_SPEECH and when == pytest.approx(0.5 + 3.0 + 0.9, abs=0.15)
+
+
+def test_typing_is_not_speech():
+    signal = join(room(0.5), typing(5.0, rms=0.3), room(1.0))
+    assert stop_time(signal) == (6.0, endpoint.NO_SPEECH)
+    assert not endpoint.has_speech(signal, SR)
 
 
 def test_other_sample_rates():
@@ -153,7 +189,8 @@ def test_has_speech_drops_short_and_quiet_clips():
     assert not endpoint.has_speech(room(3.0), SR)
     assert not endpoint.has_speech(silence(3.0), SR)
     assert not endpoint.has_speech(join(room(1.0), voice(0.09, rms=0.3), room(1.0)), SR)  # only a click
-    assert not endpoint.has_speech(join(room(1.0), voice(1.0, rms=0.006), room(1.0)), SR)  # too quiet
+    assert not endpoint.has_speech(join(room(1.0), voice(1.0, rms=0.0025), room(1.0)), SR)  # too quiet
+    assert not endpoint.has_speech(room(3.0, rms=0.001), SR)  # a quiet room (-60 dBFS)
 
 
 def test_has_speech_keeps_anything_that_may_hold_a_word():
@@ -162,11 +199,47 @@ def test_has_speech_keeps_anything_that_may_hold_a_word():
     # A held key: speech from the first sample to the last, nothing quiet to compare with.
     assert endpoint.has_speech(voice(1.2), SR)
     assert endpoint.has_speech(voice(1.2, sr=44100), 44100)
+    # Soft speech (-45 dBFS) that falls below the bar at every consonant.
+    assert endpoint.has_speech(syllables(1.0, rms=0.0056), SR)
+    assert endpoint.has_speech(join(room(1.0), syllables(0.45, rms=0.0056), room(1.0)), SR)
     # In doubt (a noisy room, nothing said) the recogniser decides.
     assert endpoint.has_speech(room(2.0, rms=0.02), SR)
 
 
 def test_constants_match_the_specification():
-    assert endpoint.FLOOR_SECONDS == 0.3 and endpoint.SPEECH_FACTOR == 3.0 and endpoint.MIN_SPEECH_RMS == 0.008
-    assert endpoint.MIN_SPEECH_SECONDS == 0.2 and endpoint.END_SILENCE_SECONDS == 0.9
+    # MIN_SPEECH_RMS is 0.003, not the 0.008 first specified: soft speech is often quieter.
+    assert endpoint.FLOOR_SECONDS == 0.3 and endpoint.SPEECH_FACTOR == 3.0 and endpoint.MIN_SPEECH_RMS == 0.003
+    assert endpoint.MIN_SPEECH_SECONDS == 0.2 and endpoint.SPEECH_WINDOW_SECONDS == 0.3
+    assert endpoint.END_SILENCE_SECONDS == 0.9
     assert endpoint.NO_SPEECH_SECONDS == 6.0 and endpoint.MAX_SECONDS == 30.0 and endpoint.MIN_CLIP_SECONDS == 0.3
+
+
+# ------------------------------------------------------- real, soft speech
+def _clip_at(path: Path, dbfs: float) -> tuple[np.ndarray, float]:
+    """A bundled clip scaled so that its speech is at ``dbfs``; also the end of its last loud frame."""
+    with wave.open(str(path)) as w:
+        assert w.getframerate() == SR
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    rms = endpoint.frame_rms(samples, SR)
+    speech = np.sqrt(np.mean(np.square(rms[rms > rms.max() * 0.01])))  # the frames that are not silence
+    last_loud = (np.flatnonzero(rms >= speech * 0.5)[-1] + 1) * endpoint.FRAME_SECONDS  # clearly a word
+    return samples * np.float32(10 ** (dbfs / 20) / speech), float(last_loud)
+
+
+@pytest.mark.skipif(not os.environ.get("HAYATE_VOICE_TEST_MODEL"), reason="set HAYATE_VOICE_TEST_MODEL to the extracted model directory")
+@pytest.mark.parametrize("name", ["1.wav", "2.wav", "3.wav", "4.wav", "5.wav"])
+def test_soft_recorded_speech_in_a_quiet_room_is_heard_to_the_end(name):
+    """Speech at -45 dBFS with -60 dBFS room noise: kept for decoding, and listening lasts to its end."""
+    clip, last_loud = _clip_at(Path(os.environ["HAYATE_VOICE_TEST_MODEL"]) / "test_wavs" / name, -45.0)
+    lead = 0.5  # the moment between the click and the first word
+    speech = join(room(lead, seed=1), clip + room(len(clip) / SR, seed=2)[: len(clip)])
+    assert endpoint.has_speech(speech, SR)
+    when, reason = stop_time(join(speech, room(3.0, seed=3)))
+    assert reason == endpoint.END_OF_SPEECH
+    if name == "5.wav":
+        # The speaker pauses for 1.2 s after 6.6 s; listening ends in that pause, as it should.
+        assert lead + 6.6 + 0.8 <= when <= lead + 7.9
+    else:
+        assert lead + last_loud + 0.5 <= when <= len(speech) / SR + 1.2
+    assert not endpoint.has_speech(room(len(speech) / SR, seed=4), SR)
+    assert stop_time(room(7.0, seed=5)) == (6.0, endpoint.NO_SPEECH)

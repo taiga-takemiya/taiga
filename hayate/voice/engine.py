@@ -41,6 +41,8 @@ class Recognizer:
         missing = [name for name, path in paths.items() if not path.is_file()]
         if missing:  # sherpa-onnx itself does not notice a missing token table
             raise FileNotFoundError(f"speech model files are missing: {', '.join(missing)}")
+        if not models.tokens_intact(folder):  # a malformed line would end the whole process, not raise
+            raise ValueError("the speech model's token table is damaged")
         self._lock = threading.Lock()
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
             encoder=str(paths[models.ENCODER.name]),

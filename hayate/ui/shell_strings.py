@@ -91,6 +91,7 @@ IMAGE_QUALITY = "画像の品質"
 QUALITY_CHOICES = (("auto", "自動"), ("saver", "節約（速く、利用枠を節約）"), ("max", "高精細（小さな文字向け）"))
 SHOW_POINTER = "クリックした位置を画面に表示する"
 SHOW_BORDER = "操作中の画面に枠を表示する"
+SHOW_BORDER_UNAVAILABLE = "このPCでは、枠が Claude に送る画像に写ってしまうため使えません。"
 COMPACT = "操作中はパネルを小さくする"
 BLOCKED_WINDOWS = "操作させないウィンドウ"
 BLOCKED_WINDOWS_NOTE = "タイトルの一部を1行に1つ書きます。該当するウィンドウは見えず、操作もされません。"
@@ -120,7 +121,7 @@ VOICE_DEFAULT_DEVICE = "既定のマイク"
 VOICE_MODEL = "音声モデル"
 VOICE_STATE = {
     "off": "停止中",
-    "needs_model": "未ダウンロード（約160MB）",
+    "needs_model": "未ダウンロード（通信量 約700MB・保存 約160MB）",
     "downloading": "ダウンロード中… {percent}%",
     "loading": "読み込み中…",
     "ready": "準備OK",
@@ -213,6 +214,8 @@ DETAIL_VOICE_MODEL_OK = "ダウンロード済み"
 DETAIL_VOICE_MODEL_MISSING = "未ダウンロード"
 DETAIL_MICROPHONE = "{count}個見つかりました"
 DETAIL_MICROPHONE_NONE = "見つかりません"
+DETAIL_MICROPHONE_VOICE_OFF = "音声入力がオフのため確認していません"
+DETAIL_MICROPHONE_NOT_STARTED = "音声入力の準備がまだのため確認していません"
 DETAIL_INPUT_OK = "ポインターを動かして元に戻せました"
 DETAIL_INPUT_FAILED = "ポインターが指示どおりに動きませんでした"
 DETAIL_NEEDS_BACKEND = "画面操作の準備ができなかったため確認していません"

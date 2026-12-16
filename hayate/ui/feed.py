@@ -14,7 +14,7 @@ from PySide6.QtGui import QFontMetricsF, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 
 from . import icons, strings as S, theme
-from .widgets import ElidedLabel, IconView, RoundBox, TextBlock, paint_spinner, refresh_layout
+from .widgets import ElidedLabel, IconView, RoundBox, TextBlock, paint_spinner, plain_tip, refresh_layout
 
 MAX_ROWS = 300
 
@@ -43,38 +43,47 @@ def first_line(text: str) -> str:
 
 
 class FeedModel(QObject):
-    """Rows of the feed. Events for requests it does not show are ignored."""
+    """Rows of the feed. Events for requests it does not show are ignored.
+
+    Text the model writes before a step, a confirmation or a question of the same request
+    is a working note ("Scrolled past it; go up a bit."), not the answer: its row goes
+    when that step or card arrives. What is still the last text when the request ends
+    is the answer. Text is shown without Markdown marks (``strings.strip_marks``).
+    """
 
     inserted = Signal(int)  # a row was added at this index
     changed = Signal(int)  # the row at this index has new content
     removed = Signal(int)  # this many rows were dropped from the top
+    removed_at = Signal(int)  # the row at this index was taken out
     cleared = Signal()
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self.rows: list[Row] = []
         self._tasks: set[int] = set()
+        self._newest: int | None = None  # the request started last
         self._streaming: Row | None = None  # the text row deltas are appended to
+        self._raw = ""  # what was streamed into it, marks included (they may be split across deltas)
 
     # ----------------------------------------------------------------- queries
     def knows(self, task_id: int) -> bool:
         return task_id in self._tasks
 
     def activity(self, task_id: int) -> str:
-        """One line about what is happening right now: the running step, else the reply so far."""
+        """What the agent is doing right now: the running step ("クリック 「送信」"), else "".
+
+        Never the model's text: that may be a working note, not something to show as news.
+        """
         last = next((row for row in reversed(self.rows) if row.task_id == task_id), None)
-        if last is None:
-            return ""
-        if last.kind == "step" and last.state == "running":
+        if last is not None and last.kind == "step" and last.state == "running":
             return f"{last.title} {last.detail}".strip()
-        if last.kind == "text":
-            return first_line(last.text)
         return ""
 
     # ------------------------------------------------------------------ events
     def clear(self) -> None:
         self.rows.clear()
         self._tasks.clear()
+        self._newest = None
         self._streaming = None
         self.cleared.emit()
 
@@ -87,19 +96,37 @@ class FeedModel(QObject):
                     row.state = "ended"
                 self.changed.emit(index)
         self._tasks.add(task_id)
+        self._newest = task_id
         self._append(Row("request", task_id, text=text))
 
     def step_started(self, task_id: int, step_id: int, kind: str, title: str, detail: str = "") -> None:
         if not self.knows(task_id):
             return
-        self._close_stream()
         index = self._step_index(task_id, step_id)
         if index is None:
+            self.drop_notes(task_id)
             self._append(Row("step", task_id, step_id=step_id, icon=kind, title=title, detail=detail, state="running"))
             return
+        self._close_stream()  # the same step with a better detail: not a new step
         row = self.rows[index]
         row.icon, row.title, row.detail = kind, title, detail
         self.changed.emit(index)
+
+    def drop_notes(self, task_id: int) -> None:
+        """A step or a card follows: the text since the last step (or the request) was a working note."""
+        if not self.knows(task_id):
+            return
+        start = next(
+            (i for i in range(len(self.rows) - 1, -1, -1)
+             if self.rows[i].task_id == task_id and self.rows[i].kind in ("request", "step")),
+            -1,
+        )
+        for index in range(len(self.rows) - 1, start, -1):
+            row = self.rows[index]
+            if row.task_id == task_id and row.kind == "text":
+                del self.rows[index]
+                self.removed_at.emit(index)
+        self._close_stream()
 
     def step_finished(self, task_id: int, step_id: int, ok: bool, note: str = "") -> None:
         index = self._step_index(task_id, step_id) if self.knows(task_id) else None
@@ -114,16 +141,19 @@ class FeedModel(QObject):
             return
         row = self._streaming
         if row is None or row.task_id != task_id:
-            self._streaming = Row("text", task_id, text=text, state="streaming")
+            self._raw = text
+            self._streaming = Row("text", task_id, text=S.strip_marks(text), state="streaming")
             self._append(self._streaming)
             return
-        row.text += text
+        self._raw += text
+        row.text = S.strip_marks(self._raw)
         self.changed.emit(self.rows.index(row))
 
     def assistant_text(self, task_id: int, text: str) -> None:
         """A finished block of text: replaces what was streamed for it."""
         if not self.knows(task_id) or not text.strip():
             return
+        text = S.strip_marks(text)
         row = self._streaming
         if row is not None and row.task_id == task_id:
             row.text, row.state = text, ""
@@ -136,7 +166,7 @@ class FeedModel(QObject):
         if not self.knows(task_id):
             return
         self.end_task(task_id)
-        summary = summary.strip()
+        summary = S.strip_marks(summary).strip()
         shown = self._last_text(task_id)
         if outcome == "done":
             if summary and summary != shown:
@@ -164,6 +194,11 @@ class FeedModel(QObject):
         extra = len(self.rows) - MAX_ROWS
         if extra > 0:
             del self.rows[:extra]
+            # A request whose rows are all gone is no longer shown: its late events are ignored,
+            # and the set stays as small as the feed in an app that runs for weeks.
+            self._tasks = {kept.task_id for kept in self.rows}
+            if self._newest is not None:
+                self._tasks.add(self._newest)
             self.removed.emit(extra)
 
     def _close_stream(self) -> None:
@@ -207,7 +242,7 @@ class _RequestRow(QWidget):
 
     def apply(self, row: Row) -> None:
         self.label.set_text(" ".join(row.text.split()))
-        self.setToolTip(row.text)
+        self.setToolTip(plain_tip(row.text))
 
 
 class _StepRow(QWidget):
@@ -229,7 +264,7 @@ class _StepRow(QWidget):
         failed_note = row.state == "failed" and bool(row.note)
         self.setFixedHeight(self.LINE + (self._note_height if failed_note else 0))
         tip = f"{row.title} {row.detail}".strip()
-        self.setToolTip(f"{tip}\n{row.note}" if row.note else tip)
+        self.setToolTip(plain_tip(f"{tip}\n{row.note}" if row.note else tip))
         self.update()
 
     def paintEvent(self, _event: object) -> None:
@@ -368,6 +403,7 @@ class FeedView(QScrollArea):
         model.inserted.connect(self._insert)
         model.changed.connect(self._update)
         model.removed.connect(self._remove)
+        model.removed_at.connect(self._remove_at)
         model.cleared.connect(self._clear)
         for index in range(len(model.rows)):
             self._insert(index)
@@ -386,6 +422,10 @@ class FeedView(QScrollArea):
     # --------------------------------------------------------------- model slots
     def _insert(self, index: int) -> None:
         row = self.model.rows[index]
+        if row.kind == "request":
+            # The user has just asked for something: show it and what follows, even if they had
+            # scrolled up to read an older answer.
+            self._follow = True
         widget = _ROW_WIDGETS[row.kind]()
         self._layout.insertWidget(index, widget)
         widget.show()  # at once, not on the next event-loop turn: the panel sizes itself right after this
@@ -400,12 +440,20 @@ class FeedView(QScrollArea):
 
     def _remove(self, count: int) -> None:
         for widget in self.widgets[:count]:
-            self._layout.removeWidget(widget)
-            widget.hide()
-            widget.deleteLater()
+            self._drop(widget)
         del self.widgets[:count]
         self._mark_first()
         self._sync_spinner()
+
+    def _remove_at(self, index: int) -> None:
+        self._drop(self.widgets.pop(index))
+        self._mark_first()
+        self._sync_spinner()
+
+    def _drop(self, widget: QWidget) -> None:
+        self._layout.removeWidget(widget)
+        widget.hide()
+        widget.deleteLater()
 
     def _clear(self) -> None:
         self._remove(len(self.widgets))

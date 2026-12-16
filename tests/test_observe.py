@@ -303,7 +303,7 @@ def test_a_protected_window_that_moves_during_the_capture_is_blanked_in_both_pla
         fb = FakeBackend(1000, 800)
         vault = fb.add_window("1Password", Rect(100, 100, 200, 200), "1Password.exe", color=RED)
         observer = ScreenObserver(fb, Policy(["1Password"]), quality="max")
-        fb.on_capture(lambda b: b.move_window(vault.handle, Rect(600, 400, 200, 200)), after=after)
+        fb.on_capture(lambda b, v=vault: b.move_window(v.handle, Rect(600, 400, 200, 200)), after=after)
         obs = observer.observe()
         assert obs.image.getpixel((200, 200)) == _MASK_COLOR, after  # where it was
         assert obs.image.getpixel((700, 500)) == _MASK_COLOR, after  # where it went

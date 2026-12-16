@@ -6,6 +6,7 @@ the caller; nothing in this module knows about the agent.
 
 from __future__ import annotations
 
+import html
 import math
 import weakref
 from typing import Callable
@@ -17,7 +18,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLayoutItem, QLineEdit, QMenu,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QToolTip, QVBoxLayout, QWidget,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStyle, QStyleOptionButton, QStylePainter,
+    QToolTip, QVBoxLayout, QWidget,
 )
 
 from . import icons, strings as S, theme
@@ -31,6 +33,16 @@ def set_tone(label: QWidget, tone: str) -> None:
         label.setProperty("tone", tone)
         label.style().unpolish(label)
         label.style().polish(label)
+
+
+def plain_tip(text: str) -> str:
+    """A tool tip that shows ``text`` as it is.
+
+    Qt renders a tool tip as rich text when it looks like markup, and the text of steps,
+    requests and options comes from the model or the user (untrusted): it is escaped and
+    wrapped so that it is never interpreted. Line breaks are kept.
+    """
+    return f"<p style='white-space:pre-wrap'>{html.escape(text)}</p>" if text else ""
 
 
 def button(text: str, kind: str = "", *, focusable: bool = True) -> QPushButton:
@@ -434,7 +446,7 @@ class ElidedLabel(QWidget):
     def event(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.ToolTip and not self.toolTip():
             if self._shown() != self._text:
-                QToolTip.showText(event.globalPos(), self._text, self)
+                QToolTip.showText(event.globalPos(), plain_tip(self._text), self)
             else:
                 QToolTip.hideText()
                 event.ignore()
@@ -780,6 +792,7 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
     height_changed = Signal()
 
     MAX_LINES = 4
+    MARGIN = 1  # around the text; outside the viewport, so a scrolled field shows no sliver of the line above
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -787,7 +800,10 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("QPlainTextEdit#RequestEdit { border: none; padding: 0; background: transparent; }")
         self.viewport().setAutoFillBackground(False)
-        self.document().setDocumentMargin(1)
+        # The text area is exactly a whole number of lines high and starts on a line boundary
+        # when it scrolls: a document margin would be drawn into by the line above it.
+        self.document().setDocumentMargin(0)
+        self.setViewportMargins(self.MARGIN, self.MARGIN, self.MARGIN, self.MARGIN)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -893,7 +909,7 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         self.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded if lines > limit else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        height = math.ceil(min(lines, limit) * self._line_height() + 2 * self.document().documentMargin())
+        height = math.ceil(min(lines, limit) * self._line_height()) + 2 * self.MARGIN
         if height != self.maximumHeight():
             self.setFixedHeight(height)
             if not quiet:
@@ -903,6 +919,34 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         super().resizeEvent(event)
         self._fit_height()
         self.ensureCursorVisible()  # a field that got lower keeps showing the line being typed
+
+    def background(self) -> str:
+        """The colour behind the text (the field box paints it; see ``RequestBox``)."""
+        p = theme.palette()
+        return p.field if self.isEnabled() else p.surface
+
+    def first_line_top(self) -> float:
+        """Where the first whole line starts in the viewport: 0, or a pixel lower while it scrolls."""
+        block = self.firstVisibleBlock()
+        if not block.isValid() or block.layout() is None:
+            return 0.0
+        top = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
+        layout = block.layout()
+        for index in range(layout.lineCount()):
+            y = top + layout.lineAt(index).y()
+            if y > -0.01:
+                return y
+        return 0.0
+
+    def paintEvent(self, event: object) -> None:
+        super().paintEvent(event)
+        # Scrolled into a wrapped line, Qt puts the top of the view at the natural bottom of
+        # the line above (glyph height, not the rounded line height): up to a pixel of that
+        # line's descenders would show above the first line. Cover it.
+        strip = self.first_line_top()
+        if 0.0 < strip < self._line_height():
+            painter = QPainter(self.viewport())
+            painter.fillRect(QRectF(0.0, 0.0, self.viewport().width(), strip), QColor(self.background()))
 
     # ------------------------------------------------------------------- input
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -933,7 +977,7 @@ class RequestBox(RoundBox):
     """The rounded field around ``RequestEdit``; shows the focus ring."""
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(lambda p: p.field if self.edit.isEnabled() else p.surface, self._border_color, parent)
+        super().__init__(lambda _p: self.edit.background(), self._border_color, parent)
         self.edit = RequestEdit()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 6, 4, 6)
@@ -1152,6 +1196,45 @@ class ConfirmCard(Card):
         self.answered.emit(self.request_id, approved)
 
 
+class OptionButton(QPushButton):
+    """One answer the model offers; clicking it sends exactly that text.
+
+    The text is the model's: an "&" is shown as it is (it never becomes a keyboard
+    shortcut that could answer the question), and a text too long for the card is cut
+    with "…" instead of making the card wider than the panel (all of it is in the tool tip).
+    """
+
+    MIN_WIDTH = 48
+
+    def __init__(self, option: str, parent: QWidget | None = None):
+        super().__init__(option.replace("&", "&&"), parent)
+        self.option = option
+        self.setProperty("kind", "")
+        self.setAutoDefault(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Preferred, not QPushButton's Minimum: layouts may make it narrower than its text.
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setToolTip(plain_tip(option))
+        self.setAccessibleName(option)
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), self.MIN_WIDTH), hint.height())
+
+    def shown_text(self) -> str:
+        """The label as drawn at the current width (without "&" escaping)."""
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        room = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self).width()
+        return self.fontMetrics().elidedText(self.option, Qt.TextElideMode.ElideRight, max(room, 0))
+
+    def paintEvent(self, _event: object) -> None:
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = self.shown_text().replace("&", "&&")
+        QStylePainter(self).drawControl(QStyle.ControlElement.CE_PushButton, option)
+
+
 class QuestionCard(Card):
     """A question from the model: pick an option, type an answer, or dismiss it."""
 
@@ -1172,12 +1255,11 @@ class QuestionCard(Card):
         self._body.addWidget(self.question)
         self._flex = self.question
 
-        self.option_buttons: list[QPushButton] = []
+        self.option_buttons: list[OptionButton] = []
         if options:
             flow = FlowLayout()
             for option in options:
-                choice = button(option)
-                choice.setToolTip(option)
+                choice = OptionButton(option)
                 choice.clicked.connect(lambda _checked=False, text=option: self._answer(text))
                 flow.addWidget(choice)
                 self.option_buttons.append(choice)

@@ -6,8 +6,10 @@ the sound on its own thread; that callback only stores the block and updates the
 
 PortAudio looks at the sound devices once, when it starts. It is asked to look again
 (which is only possible while no stream is open) when the devices are listed, when a
-chosen microphone is not found and when opening fails, so that a headset plugged in
-after the app started can be used without a restart.
+chosen microphone is not found and when opening fails for want of a device, so that a
+headset plugged in after the app started can be used without a restart. Looking again
+means restarting PortAudio, which is slow on Windows and happens on the GUI thread while
+the user waits to speak, so it is rationed.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ BLOCK_SECONDS = 0.1
 _LEVEL_FLOOR_DB = -50.0  # shown as 0.0
 _LEVEL_TOP_DB = -10.0  # shown as 1.0
 _LEVEL_DECAY = 0.6  # per block: the level falls slowly, so the display does not flicker
-_RESCAN_SECONDS = 2.0  # the devices are not looked at again more often than this
+_RESCAN_SECONDS = 2.0  # the devices are not listed afresh more often than this ...
+_RETRY_RESCAN_SECONDS = 10.0  # ... nor looked at again for a failed start more often than this
 
 # ---- text for the user ----------------------------------------------------------
 MSG_NO_MICROPHONE = "マイクが見つかりません。マイクを接続してから、もう一度お試しください。"
@@ -58,7 +61,7 @@ _MAPPER_MARKS = ("Sound Mapper", "サウンド マッパー")
 
 _portaudio = threading.RLock()  # PortAudio is not safe to enter from two threads at once
 _open_streams = 0
-_scanned_at = 0.0
+_scanned_at = -math.inf  # never (monotonic time may be small just after the PC starts)
 
 
 class RecorderError(Exception):
@@ -114,9 +117,10 @@ class Recorder:
         with _portaudio:
             try:
                 stream, rate = self._open(sd)
-            except RecorderError:
+            except RecorderError as e:
                 # The device list may be stale (unplugged or newly default device): look again, once.
-                if not _rescan(sd, force=True):
+                # A fresh list does not help when access is denied or the device is in use.
+                if e.kind in ("denied", "busy") or not _rescan(sd, retry=True):
                     raise
                 stream, rate = self._open(sd)
             self._stream, self._rate = stream, rate
@@ -207,8 +211,11 @@ def _sounddevice() -> Any:
     return sounddevice
 
 
-def _rescan(sd: Any, *, force: bool = False) -> bool:
-    """Make PortAudio look at the sound devices again; False when that is not possible now.
+def _rescan(sd: Any, *, retry: bool = False) -> bool:
+    """Make PortAudio look at the sound devices again; False when that is not possible or not due.
+
+    ``retry``: for a microphone that could not be found or opened. Each press of the talk
+    key would otherwise restart PortAudio while the microphone stays unplugged.
 
     Only on the main thread: PortAudio sets up COM for the thread that starts it, and a
     short-lived thread (the self-test) must not be the one the sound system hangs on.
@@ -216,7 +223,7 @@ def _rescan(sd: Any, *, force: bool = False) -> bool:
     global _scanned_at
     if _open_streams or threading.current_thread() is not threading.main_thread():
         return False
-    if not force and time.monotonic() - _scanned_at < _RESCAN_SECONDS:
+    if time.monotonic() - _scanned_at < (_RETRY_RESCAN_SECONDS if retry else _RESCAN_SECONDS):
         return False
     try:
         try:
@@ -249,7 +256,7 @@ def _find(sd: Any, name: str) -> int:
     try:
         if name:
             index = _inputs(sd).get(name)
-            if index is None and _rescan(sd, force=True):
+            if index is None and _rescan(sd, retry=True):
                 index = _inputs(sd).get(name)
             if index is not None:
                 return index
