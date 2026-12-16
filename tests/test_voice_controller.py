@@ -7,6 +7,7 @@ speech model, and only when ``HAYATE_VOICE_TEST_MODEL`` points at it.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -258,6 +259,16 @@ def test_load_failure_is_an_error_and_a_later_prepare_recovers(make, qtbot):
     rig.load_failure = None
     rig.voice.prepare()
     rig.wait_state("ready")
+
+
+def test_load_failure_does_not_log_the_path_of_the_model(make, qtbot, caplog, tmp_path):
+    """sherpa-onnx names the file it failed on, and the model folder holds the Windows account name."""
+    rig = make()
+    rig.load_failure = RuntimeError(f"Load model from {tmp_path}/encoder.int8.onnx failed:Protobuf parsing failed.")
+    with caplog.at_level("INFO", logger="hayate.voice"), qtbot.waitSignal(rig.voice.error, timeout=WAIT):
+        rig.voice.prepare()
+    assert "RuntimeError" in caplog.text
+    assert str(tmp_path) not in caplog.text and "Protobuf" not in caplog.text
 
 
 def test_download_then_load(make, qtbot):
@@ -1099,7 +1110,9 @@ def test_microphone_failures_are_explained(sd, failure, kind, message):
         mic.start()
     assert (error.value.kind, str(error.value)) == (kind, message)
     assert recorder._open_streams == 0 and sd.streams == []
-    assert sd.rescans == 1  # it looked at the devices again before giving up
+    # A device that may be missing from a stale list is looked for again before giving up;
+    # a fresh list does not help when access is denied or the device is in use.
+    assert sd.rescans == (0 if kind in ("denied", "busy") else 1)
     assert "プライバシーとセキュリティ" in recorder.MSG_DENIED and "プライバシーとセキュリティ" in recorder.MSG_FAILED
 
 
@@ -1136,6 +1149,39 @@ def test_stale_device_list_is_refreshed_once_when_opening_fails(sd):
     mic.start()  # worked at the second look
     assert sd.rescans == 1 and len(sd.attempts) >= 2
     mic.close()
+
+
+def test_an_unplugged_chosen_microphone_does_not_restart_portaudio_at_every_press(sd, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(recorder.time, "monotonic", lambda: clock[0])
+    for _ in range(10):  # ten presses of the talk key within ten seconds
+        mic = recorder.Recorder("もう無いマイク")
+        mic.start()
+        assert sd.attempts[-1]["device"] == 0  # the default one, each time
+        mic.close()
+        clock[0] += 0.9
+    assert sd.rescans == 1
+    clock[0] = 1000.0 + recorder._RETRY_RESCAN_SECONDS  # ten seconds after the last look
+    recorder.Recorder("もう無いマイク").start()
+    assert sd.rescans == 2
+
+
+def test_failing_starts_restart_portaudio_at_most_every_ten_seconds(sd, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(recorder.time, "monotonic", lambda: clock[0])
+    sd.refuse = lambda options: FakePortAudioError("Invalid device", -9996)
+    for _ in range(10):
+        with pytest.raises(recorder.RecorderError):
+            recorder.Recorder().start()
+        clock[0] += 0.5
+    assert sd.rescans == 1
+    sd.refuse = lambda options: host_error(1)  # access denied: no rescan at all
+    clock[0] += 60
+    for _ in range(10):
+        with pytest.raises(recorder.RecorderError) as error:
+            recorder.Recorder().start()
+        assert error.value.kind == "denied"
+    assert sd.rescans == 1
 
 
 def test_devices_are_not_rescanned_while_a_microphone_is_open(sd):
@@ -1226,10 +1272,15 @@ class FakeSherpa:
         stream.result.text = self.text
 
 
+TOKENS = "<blk>\t0\nあ\t1\nい\t2\n".encode()
+
+
 @pytest.fixture
-def model_folder(tmp_path):
+def model_folder(tmp_path, monkeypatch):
     for f in models.FILES:
         (tmp_path / f.name).write_bytes(b"x")
+    (tmp_path / models.TOKENS.name).write_bytes(TOKENS)
+    monkeypatch.setattr(models, "TOKENS", models.ModelFile(models.TOKENS.name, len(TOKENS), hashlib.sha256(TOKENS).hexdigest()))
     return tmp_path
 
 
@@ -1286,6 +1337,18 @@ def test_recognizer_refuses_an_incomplete_model(monkeypatch, model_folder):
     (model_folder / "tokens.txt").unlink()  # sherpa-onnx itself would not complain
     with pytest.raises(FileNotFoundError, match="tokens.txt"):
         engine.Recognizer(model_folder)
+
+
+def test_recognizer_refuses_a_damaged_token_table_before_sherpa_sees_it(monkeypatch, model_folder):
+    """On a malformed token line sherpa-onnx calls _Exit(-1): the app would die at every start."""
+    sherpa = FakeSherpa()
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa)
+    damaged = bytearray(TOKENS)
+    damaged[len(damaged) // 3] ^= 0xFF  # same size, one byte flipped
+    (model_folder / "tokens.txt").write_bytes(bytes(damaged))
+    with pytest.raises(ValueError):
+        engine.Recognizer(model_folder)
+    assert sherpa.options == {}  # never handed to sherpa-onnx
 
 
 def test_clean():

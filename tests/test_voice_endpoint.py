@@ -158,7 +158,7 @@ def test_very_quiet_sound_is_never_speech():
 
 
 def test_soft_speech_that_dips_at_every_consonant_is_heard():
-    signal = join(room(0.5), syllables(3.0, rms=0.0056), room(3.0))  # -45 dBFS, never 210 ms loud in one go
+    signal = join(room(0.5), syllables(3.0, rms=0.0056), room(3.0))  # -45 dBFS, loud for 180 ms at most in one go
     when, reason = stop_time(signal)
     assert reason == endpoint.END_OF_SPEECH and when == pytest.approx(0.5 + 3.0 + 0.9, abs=0.15)
 
@@ -237,7 +237,8 @@ def test_soft_recorded_speech_in_a_quiet_room_is_heard_to_the_end(name):
     when, reason = stop_time(join(speech, room(3.0, seed=3)))
     assert reason == endpoint.END_OF_SPEECH
     if name == "5.wav":
-        # The speaker pauses for 1.2 s after 6.6 s; listening ends in that pause, as it should.
+        # Between its two phrases (6.6 s to 7.9 s) this clip holds only its own background sound,
+        # which at this level is below the bar: a pause longer than 0.9 s, so listening ends there.
         assert lead + 6.6 + 0.8 <= when <= lead + 7.9
     else:
         assert lead + last_loud + 0.5 <= when <= len(speech) / SR + 1.2

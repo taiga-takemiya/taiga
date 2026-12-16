@@ -6,10 +6,10 @@ the sound on its own thread; that callback only stores the block and updates the
 
 PortAudio looks at the sound devices once, when it starts. It is asked to look again
 (which is only possible while no stream is open) when the devices are listed, when a
-chosen microphone is not found and when opening fails for want of a device, so that a
-headset plugged in after the app started can be used without a restart. Looking again
-means restarting PortAudio, which is slow on Windows and happens on the GUI thread while
-the user waits to speak, so it is rationed.
+chosen microphone is not found and when opening fails in a way a fresh list may cure,
+so that a headset plugged in after the app started can be used without a restart.
+Looking again means restarting PortAudio, which is slow on Windows and happens on the
+GUI thread while the user waits to speak, so it is rationed.
 """
 
 from __future__ import annotations

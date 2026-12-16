@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import math
+import unicodedata
 import weakref
 from typing import Callable
 
@@ -35,14 +36,40 @@ def set_tone(label: QWidget, tone: str) -> None:
         label.style().polish(label)
 
 
+_TIP_WIDTH = 80  # tool tip line length in half-width characters (a full-width one counts two): about 500 px
+
+
+def _width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
+
+
+def _tip_lines(line: str) -> list[str]:
+    """Break one long line for a tool tip, after a space when there is one in reach."""
+    lines: list[str] = []
+    start, space = 0, -1
+    for index, char in enumerate(line):
+        if char == " ":
+            space = index
+        if index > start and _width(line[start:index + 1]) > _TIP_WIDTH:
+            cut = space + 1 if space > start else index
+            lines.append(line[start:cut].rstrip())
+            start, space = cut, -1
+    lines.append(line[start:])
+    return lines
+
+
 def plain_tip(text: str) -> str:
     """A tool tip that shows ``text`` as it is.
 
     Qt renders a tool tip as rich text when it looks like markup, and the text of steps,
-    requests and options comes from the model or the user (untrusted): it is escaped and
-    wrapped so that it is never interpreted. Line breaks are kept.
+    requests and options comes from the model or the user (untrusted): it is escaped so
+    that it is never interpreted. Qt would also squeeze short rich text into a narrow box,
+    so the lines are laid out here (kept as they are, long ones broken) and not wrapped by Qt.
     """
-    return f"<p style='white-space:pre-wrap'>{html.escape(text)}</p>" if text else ""
+    if not text:
+        return ""
+    body = html.escape("\n".join(part for line in text.split("\n") for part in _tip_lines(line)))
+    return f"<p style='white-space:pre'>{body}</p>"
 
 
 def button(text: str, kind: str = "", *, focusable: bool = True) -> QPushButton:

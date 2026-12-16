@@ -731,7 +731,13 @@ def test_tool_tips_show_untrusted_text_as_it_is(make, qtbot):
     option = panel._card.option_buttons[0]
     assert option.toolTip() == plain_tip("<h1>大</h1> 選択肢") and "<h1>" not in option.toolTip()
     assert plain_tip("") == ""
-    assert plain_tip("a\nb & <c>") == "<p style='white-space:pre-wrap'>a\nb &amp; &lt;c&gt;</p>"
+    assert plain_tip("a\nb & <c>") == "<p style='white-space:pre'>a\nb &amp; &lt;c&gt;</p>"
+    # Qt does not wrap it (it would squeeze a short text into a narrow box): long lines are broken here,
+    # at about 80 half-width characters, after a space when there is one.
+    lines = plain_tip("予定" * 50 + "\n" + ("word " * 30).strip())[len("<p style='white-space:pre'>"):-len("</p>")].split("\n")
+    assert lines[:3] == ["予定" * 20, "予定" * 20, "予定" * 10]
+    assert all(len(line) <= 80 and not line.endswith(" ") for line in lines[3:]) and len(lines) == 5
+    assert " ".join(lines[3:]).split() == ["word"] * 30
 
     # A one-line label cut with "…" shows its whole text as a tool tip: escaped too.
     label = panel._bar.text
