@@ -27,15 +27,21 @@ TRAY_SHOW = "表示"
 TRAY_HIDE = "隠す"
 TRAY_NEW = "新しい会話"
 TRAY_SETTINGS = "設定…"
+TRAY_SETTINGS_BUSY = "設定…（操作中は開けません）"
 TRAY_SELFTEST = "動作チェック…"
+TRAY_SELFTEST_BUSY = "動作チェック…（操作中はできません）"
 TRAY_LOG = "ログを開く"
 TRAY_QUIT = "終了"
 
 # ---- start-up and notices -------------------------------------------------------------
 ALREADY_RUNNING = "ハヤテはすでに起動しています。"
-ALREADY_RUNNING_HINT = "画面右下の通知領域（タスクトレイ）のアイコンから開けます。"
+ALREADY_RUNNING_HINT = (
+    "{key} を押すと開けます。画面右下の通知領域（タスクトレイ）のアイコンからも開けます"
+    "（アイコンが見えないときは「^」を押してください）。"
+)
 START_FAILED = "ハヤテを起動できませんでした。"
 START_FAILED_HINT = "詳しくはログをご確認ください:\n{path}"
+LOCK_FAILED_HINT = "次のフォルダーに書き込めませんでした。ディスクの空き容量が足りているか確認して、もう一度お試しください。\n{path}"
 HOTKEY_FAILED = (
     "ショートカットキー（{keys}）を登録できませんでした。ほかのアプリが使っている可能性があります。"
     "設定の「操作」で変更できます。"

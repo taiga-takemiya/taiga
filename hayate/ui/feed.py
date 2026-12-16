@@ -56,6 +56,7 @@ class FeedModel(QObject):
     removed = Signal(int)  # this many rows were dropped from the top
     removed_at = Signal(int)  # the row at this index was taken out
     cleared = Signal()
+    answered = Signal(int)  # a request ended; its answer starts at this row
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -178,6 +179,9 @@ class FeedModel(QObject):
         meta = S.meta_text(outcome, duration_s, steps)
         if meta:
             self._append(Row("meta", task_id, text=meta, outcome=outcome))
+        start = self._answer_start(task_id)
+        if start is not None:
+            self.answered.emit(start)
 
     def end_task(self, task_id: int) -> None:
         """Nothing more will happen in this request: no step keeps spinning, no text keeps streaming."""
@@ -213,6 +217,19 @@ class FeedModel(QObject):
             if row.kind == "step" and row.task_id == task_id and row.step_id == step_id:
                 return index
         return None
+
+    def _answer_start(self, task_id: int) -> int | None:
+        """First row of what the request answered: its text after the last step, else its outcome."""
+        found = None
+        for index in range(len(self.rows) - 1, -1, -1):
+            row = self.rows[index]
+            if row.task_id != task_id:
+                continue
+            if row.kind in ("text", "outcome"):
+                found = index
+            elif row.kind in ("step", "request"):
+                break
+        return found
 
     def _last_text(self, task_id: int) -> str:
         for row in reversed(self.rows):
@@ -367,7 +384,11 @@ _ROW_WIDGETS = {"request": _RequestRow, "step": _StepRow, "text": _TextRow, "out
 
 # ================================================================================ view
 class FeedView(QScrollArea):
-    """Shows the model's rows; follows the newest row unless the user has scrolled up."""
+    """Shows the model's rows; follows the newest row unless the user has scrolled up.
+
+    When a request ends, its answer is shown from its first line: a long answer is not
+    opened at its end. The view stays there until the user scrolls or asks again.
+    """
 
     SPACING = 2
     RIGHT_GAP = 2  # between the rows and the scroll bar
@@ -392,6 +413,8 @@ class FeedView(QScrollArea):
         self.widgets: list[QWidget] = []  # one per model row, same order
 
         self._follow = True
+        self._anchor: QWidget | None = None  # the first row of the answer, kept in view from its top
+        self._scrolling = False  # the view moves itself (not the user)
         bar = self.verticalScrollBar()
         bar.valueChanged.connect(self._on_scrolled)
         bar.rangeChanged.connect(self._on_range_changed)
@@ -405,6 +428,7 @@ class FeedView(QScrollArea):
         model.removed.connect(self._remove)
         model.removed_at.connect(self._remove_at)
         model.cleared.connect(self._clear)
+        model.answered.connect(self._answered)
         for index in range(len(model.rows)):
             self._insert(index)
 
@@ -426,6 +450,7 @@ class FeedView(QScrollArea):
             # The user has just asked for something: show it and what follows, even if they had
             # scrolled up to read an older answer.
             self._follow = True
+            self._anchor = None
         widget = _ROW_WIDGETS[row.kind]()
         self._layout.insertWidget(index, widget)
         widget.show()  # at once, not on the next event-loop turn: the panel sizes itself right after this
@@ -451,6 +476,8 @@ class FeedView(QScrollArea):
         self._sync_spinner()
 
     def _drop(self, widget: QWidget) -> None:
+        if widget is self._anchor:
+            self._anchor = None
         self._layout.removeWidget(widget)
         widget.hide()
         widget.deleteLater()
@@ -458,6 +485,7 @@ class FeedView(QScrollArea):
     def _clear(self) -> None:
         self._remove(len(self.widgets))
         self._follow = True
+        self._anchor = None
 
     def _mark_first(self) -> None:
         for index, widget in enumerate(self.widgets):
@@ -465,11 +493,34 @@ class FeedView(QScrollArea):
                 widget.set_first(index == 0)
 
     # ---------------------------------------------------------------- scrolling
+    def _answered(self, index: int) -> None:
+        self._anchor = self.widgets[index] if 0 <= index < len(self.widgets) else None
+        self._show_anchor()
+        QTimer.singleShot(0, self._show_anchor)  # once the new rows have their places
+
+    def _show_anchor(self) -> None:
+        """The answer from its first line; when all of it fits, the end of the feed (which shows it whole)."""
+        anchor = self._anchor
+        if anchor is None:
+            return
+        self._layout.activate()
+        bar = self.verticalScrollBar()
+        self._scrolling = True
+        try:
+            bar.setValue(min(anchor.y(), bar.maximum()))
+        finally:
+            self._scrolling = False
+
     def _on_scrolled(self, value: int) -> None:
+        if self._scrolling:
+            return
+        self._anchor = None  # the user scrolls: the view is theirs
         self._follow = value >= self.verticalScrollBar().maximum() - 2
 
     def _on_range_changed(self, _minimum: int, maximum: int) -> None:
-        if self._follow:
+        if self._anchor is not None:
+            self._show_anchor()
+        elif self._follow:
             self.verticalScrollBar().setValue(maximum)
 
     # ----------------------------------------------------------------- spinners

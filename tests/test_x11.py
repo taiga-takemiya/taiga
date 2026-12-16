@@ -677,6 +677,69 @@ def test_two_quick_clicks_are_a_double_click(backend, bench):
     assert [e["type"] for e in state["mouse"]] == ["press", "release", "double", "release"]
 
 
+def xsettings_blob(settings: dict, order: str = "<") -> bytes:
+    """An _XSETTINGS_SETTINGS property as a settings manager writes it (XSETTINGS 0.5)."""
+    body = b""
+    for name, value in settings.items():
+        encoded = name.encode()
+        kind = 0 if isinstance(value, int) else 1
+        body += struct.pack(order + "BxH", kind, len(encoded)) + encoded + b"\0" * (-len(encoded) % 4) + struct.pack(order + "I", 3)
+        if kind == 0:
+            body += struct.pack(order + "i", value)
+        else:
+            data = value.encode()
+            body += struct.pack(order + "I", len(data)) + data + b"\0" * (-len(data) % 4)
+    return bytes([0 if order == "<" else 1, 0, 0, 0]) + struct.pack(order + "II", 7, len(settings)) + body
+
+
+def test_xsettings_are_read_in_either_byte_order_and_as_far_as_they_go():
+    settings = {"Net/DoubleClickTime": 250, "Net/ThemeName": "Adwaita-dark", "Xft/DPI": -1}
+    for order in "<>":
+        blob = xsettings_blob(settings, order)
+        assert x11._xsettings(blob) == settings
+        assert x11._xsettings(blob[:-2]) == {"Net/DoubleClickTime": 250, "Net/ThemeName": "Adwaita-dark"}  # cut short
+    colour = struct.pack("<BxH", 2, 9) + b"Net/Color\0\0\0" + struct.pack("<I4H", 0, 1, 2, 3, 4)
+    distance = struct.pack("<BxH", 0, 23) + b"Net/DoubleClickDistance\0" + struct.pack("<Ii", 0, 8)
+    unknown = struct.pack("<BxH", 9, 1) + b"x\0\0\0" + struct.pack("<Ii", 0, 1)
+    long_text = struct.pack("<BxH", 1, 4) + b"Name" + struct.pack("<II", 0, 1000) + b"short"  # longer than what follows
+    head = bytes([0, 0, 0, 0]) + struct.pack("<I", 1)
+    assert x11._xsettings(head + struct.pack("<I", 4) + colour + distance + unknown + distance) == {"Net/DoubleClickDistance": 8}
+    assert x11._xsettings(head + struct.pack("<I", 2) + distance + long_text) == {"Net/DoubleClickDistance": 8}
+    assert x11._xsettings(head + struct.pack("<I", 0xFFFFFFFF) + distance) == {"Net/DoubleClickDistance": 8}
+    assert x11._xsettings(b"") == {} and x11._xsettings(head) == {}
+
+
+def test_double_click_limits_follow_the_settings_manager(backend, server, monkeypatch):
+    """GTK and Qt applications take their double click from XSETTINGS; this display has no manager of its own."""
+    d = server.d
+    selection, settings = d.get_atom("_XSETTINGS_S0"), d.get_atom("_XSETTINGS_SETTINGS")
+    assert d.get_selection_owner(selection) == X.NONE
+    monkeypatch.setattr(x11, "_XSETTINGS_KEEP", 0.0)
+    backend._double_click = None  # whatever an earlier check left behind
+    assert backend.double_click_limits() == (0.5, 10, 10)
+    manager = server.root.create_window(-10, -10, 1, 1, 0, X.CopyFromParent)
+    try:
+        values = {"Net/ThemeName": "Adwaita", "Net/DoubleClickTime": 250, "Gtk/CursorThemeSize": 24, "Net/DoubleClickDistance": 3}
+        manager.change_property(settings, settings, 8, xsettings_blob(values))
+        manager.set_selection_owner(selection, X.CurrentTime)
+        d.sync()
+        assert backend.double_click_limits() == (0.25, 6, 6)
+        manager.change_property(settings, settings, 8, xsettings_blob({"Net/DoubleClickTime": 600}, order=">"))
+        d.sync()
+        assert backend.double_click_limits() == (0.6, 10, 10)  # what the manager leaves out keeps the fallback
+        monkeypatch.setattr(x11, "_XSETTINGS_KEEP", 60.0)
+        backend.double_click_limits()
+        manager.change_property(settings, settings, 8, xsettings_blob({"Net/DoubleClickTime": 900}))
+        d.sync()
+        assert backend.double_click_limits() == (0.6, 10, 10)  # kept for a while: three round trips saved per click
+        monkeypatch.setattr(x11, "_XSETTINGS_KEEP", 0.0)
+        backend._double_click = None
+    finally:
+        manager.destroy()
+        d.sync()
+    assert backend.double_click_limits() == (0.5, 10, 10)  # the manager is gone
+
+
 def test_a_held_button_drags(backend, bench):
     focus(backend, bench, "line")
     pad = bench.rect("pad")
@@ -1163,6 +1226,53 @@ def test_long_clipboard_text_is_transferred_in_pieces(backend, bench):
     assert backend.get_clipboard_text() == text[::-1]
 
 
+def test_clipboard_sequence_counts_every_copy(backend, bench, server):
+    """For telling whether a copy key really copied: every copy counts, also of the same text again."""
+    first = backend.clipboard_sequence()
+    assert isinstance(first, int) and first >= 1
+    assert backend.clipboard_sequence() == first  # nothing changed
+    backend.get_clipboard_text()
+    assert backend.clipboard_sequence() == first  # reading is no change
+    backend.set_clipboard_text("一回目")
+    second = backend.clipboard_sequence()
+    assert second > first
+    backend.set_clipboard_text("一回目")
+    third = backend.clipboard_sequence()
+    assert third > second
+    bench.ask("copy", text="アプリのコピー")
+    fourth = wait_until(lambda: (counted := backend.clipboard_sequence()) > third and counted, what="the copy to be counted")
+    other = xdisplay.Display(server.name)  # a program that copies and then quits
+    try:
+        window = other.screen().root.create_window(-10, -10, 1, 1, 0, X.CopyFromParent)
+        window.set_selection_owner(other.get_atom("CLIPBOARD"), X.CurrentTime)
+        other.sync()
+        fifth = backend.clipboard_sequence()
+        assert fifth > fourth
+    finally:
+        other.close()
+    wait_until(lambda: backend.clipboard_sequence() > fifth, what="the owner's departure to be counted")
+
+
+def test_clipboard_sequence_is_unknown_without_xfixes(server, monkeypatch):
+    desktop = X11Backend()
+    try:
+        monkeypatch.setattr(xdisplay.Display, "has_extension", lambda self, name: name != "XFIXES")
+        assert desktop.clipboard_sequence() is None
+        assert desktop.clipboard_sequence() is None  # and not tried again
+        monkeypatch.undo()
+        assert desktop.clipboard_sequence() is None
+    finally:
+        desktop.close()
+    desktop = X11Backend()
+    try:
+        assert desktop.clipboard_sequence() == 1
+        desktop._selection_watch._display.display.socket.close()  # the connection that counts fails
+        assert desktop.clipboard_sequence() is None
+        assert desktop.clipboard_sequence() is None
+    finally:
+        desktop.close()
+
+
 SAME_PROCESS = """
 import json, threading, time
 from PySide6.QtWidgets import QApplication
@@ -1252,6 +1362,42 @@ def test_windows_without_ewmh_names_are_listed_but_docks_and_desktops_are_not(ba
     finally:
         for window in (dock, background, old):
             window.destroy()
+        d.sync()
+
+
+def test_translucent_windows_are_reported_as_such(backend, server, managed):
+    """A compositor lets what is behind show through these, so they hide no protected window."""
+    d = server.d
+    opacity = d.get_atom("_NET_WM_WINDOW_OPACITY")
+    visual = next(depth for depth in d.screen().allowed_depths if depth.depth == 32).visuals[0].visual_id
+    colormap = server.root.create_colormap(visual, X.AllocNone)
+    windows = {
+        "plain": server.root.create_window(300, 300, 200, 100, 0, X.CopyFromParent),
+        "half": server.root.create_window(320, 320, 200, 100, 0, X.CopyFromParent),
+        "opaque": server.root.create_window(340, 340, 200, 100, 0, X.CopyFromParent),
+        "argb": server.root.create_window(
+            360, 360, 200, 100, 0, 32, X.InputOutput, visual, colormap=colormap, border_pixel=0, background_pixel=0
+        ),
+    }
+    windows["half"].change_property(opacity, Xatom.CARDINAL, 32, [0x7FFFFFFF])
+    windows["opaque"].change_property(opacity, Xatom.CARDINAL, 32, [0xFFFFFFFF])
+    for window in windows.values():
+        window.map()
+    clients = d.get_atom("_NET_CLIENT_LIST")
+    try:
+        wait_until(
+            lambda: {window.id for window in windows.values()} <= set(server.root.get_full_property(clients, X.AnyPropertyType).value),
+            what="the window manager to take the windows on",
+        )
+        seen = {name: find_all(backend, window.id).translucent for name, window in windows.items()}
+        assert seen == {"plain": False, "half": True, "opaque": False, "argb": True}
+        windows["opaque"].change_property(opacity, Xatom.CARDINAL, 32, [0xFFFFFFFE])  # just short of opaque
+        d.sync()
+        assert find_all(backend, windows["opaque"].id).translucent is True
+    finally:
+        for window in windows.values():
+            window.destroy()
+        colormap.free()
         d.sync()
 
 
@@ -1490,14 +1636,17 @@ def test_open_target_hands_files_and_links_to_xdg_open(backend, tmp_path, monkey
     dated.write_text("x")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
+    document, dated, folder = (os.path.realpath(path) for path in (document, dated, tmp_path))
     for target, handed in (
         ("https://example.com/a b?q=1&r=日本", "https://example.com/a b?q=1&r=日本"),
         ("mailto:someone@example.com", "mailto:someone@example.com"),
-        (str(document), str(document)),
-        ("報告 書.txt", str(document)),
-        ("~/報告 書.txt", str(document)),
-        ("memo:12月.txt", str(dated)),  # a file, although it reads like a link
-        (str(tmp_path), str(tmp_path)),
+        ("s" + "x" * 31 + ":thing", "s" + "x" * 31 + ":thing"),  # the longest scheme the safety policy knows
+        (str(document), document),
+        ("報告 書.txt", document),
+        ("~/報告 書.txt", document),
+        ("memo:12月.txt", "memo:12月.txt"),  # a link, as the safety policy reads it, although such a file exists
+        ("./memo:12月.txt", dated),  # written as a path, it is the file
+        (str(tmp_path), folder),
     ):
         report.unlink(missing_ok=True)
         backend.open_target(target)
@@ -1508,14 +1657,59 @@ def test_open_target_never_splits_or_interprets_the_target(backend, tmp_path, mo
     install(tmp_path, "xdg-open", tmp_path / "opened.json")
     install(tmp_path, "hayate-practice-app", tmp_path / "started.json")
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    not_programs = ("hayate-practice-app --flag", "hayate-practice-app; touch pwned", "$(hayate-practice-app)", "no-such-program", "")
+    not_programs = (
+        "hayate-practice-app --flag", "hayate-practice-app; touch pwned", "$(hayate-practice-app)", "no-such-program",
+        "s" + "x" * 32 + ":thing",  # no scheme for the safety policy, so no link here either
+    )  # fmt: skip
     for target in not_programs:
         with pytest.raises(BackendError, match="Could not find"):
             backend.open_target(target)
+    for target, reason in (("", "the target is empty"), ("  ", "the target is empty"), ("hayate-practice-app\0 x", "NUL character")):
+        with pytest.raises(BackendError, match=reason):
+            backend.open_target(target)
     script = tmp_path / "hayate-practice-app"
     backend.open_target(str(script))  # written as a path it is a file to open, not a program to run
-    assert read_report(tmp_path / "opened.json")["args"] == [str(script)]
+    assert read_report(tmp_path / "opened.json")["args"] == [os.path.realpath(script)]
     assert not (tmp_path / "started.json").exists()
+
+
+def test_open_target_opens_what_exists_at_a_path_and_never_a_program_of_its_name(backend, tmp_path, monkeypatch):
+    """The X11 side of the contract in ``DesktopBackend.open_target``."""
+    report = tmp_path / "opened.json"
+    install(tmp_path, "xdg-open", report)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    real = Path(os.path.realpath(tmp_path))
+    (tmp_path / "setup").mkdir()
+    for script in ("setup.sh", "setup.py", "tool.sh"):  # each would leave a report if it ran
+        install(tmp_path, script, tmp_path / "ran.json")
+    (tmp_path / "deep" / "inner").mkdir(parents=True)
+    (tmp_path / "deep" / "target.txt").write_text("the one the kernel finds")
+    (tmp_path / "target.txt").write_text("the one the spelling suggests")
+    (tmp_path / "link").symlink_to(tmp_path / "deep" / "inner")
+    for target, handed in (
+        (str(tmp_path / "setup"), real / "setup"),
+        (str(tmp_path / "setup") + "/", real / "setup"),
+        (str(tmp_path / "setup") + "/.", real / "setup"),
+        ("~/setup", real / "setup"),
+        ("~", real),
+        ("./setup", real / "setup"),
+        ("link/../target.txt", real / "deep" / "target.txt"),
+    ):
+        report.unlink(missing_ok=True)
+        backend.open_target(target)
+        assert read_report(report)["args"] == [str(handed)], target
+    report.unlink()
+    for target in (
+        str(tmp_path / "tool"), "./tool", "~/tool", "tool/", str(tmp_path / "setup.sh") + "/", "setup/missing", "link/../setup",
+        "~no-such-user-of-hayate",
+    ):
+        with pytest.raises(BackendError) as error:
+            backend.open_target(target)
+        assert str(error.value) == f"Nothing exists at {target!r}.", target
+    time.sleep(0.3)  # what xdg-open or a script would have written by now
+    assert not report.exists() and not (tmp_path / "ran.json").exists()
 
 
 def test_open_target_reports_what_xdg_open_cannot_do(backend, tmp_path, monkeypatch):
@@ -1536,6 +1730,7 @@ def test_close_is_final_and_can_be_repeated(server):
     desktop = X11Backend()
     assert desktop.name == "x11" and desktop.supports_capture_exclusion is False
     assert desktop.element_at(10, 10) is None and desktop.focused_element() is None
+    assert desktop.access_key_controls() == []  # no accessibility interface on X11
     desktop.set_clipboard_text("kept by the helper")
     helper = desktop._clipboard._process
     last = desktop.poll_user_input()

@@ -62,6 +62,7 @@ _MAPPER_MARKS = ("Sound Mapper", "サウンド マッパー")
 _portaudio = threading.RLock()  # PortAudio is not safe to enter from two threads at once
 _open_streams = 0
 _scanned_at = -math.inf  # never (monotonic time may be small just after the PC starts)
+_clock = time.monotonic  # when blocks arrive (replaced in tests)
 
 
 class RecorderError(Exception):
@@ -95,6 +96,7 @@ class Recorder:
         self._lock = threading.Lock()  # guards the fields the PortAudio callback writes
         self._blocks: list[np.ndarray] = []
         self._level = 0.0
+        self._last_block = _clock()  # when the last block arrived (or the microphone was opened)
         self._rate = SAMPLE_RATE
         self._stream: Any = None
 
@@ -104,9 +106,22 @@ class Recorder:
 
     @property
     def level(self) -> float:
-        """Current loudness for a level display, 0.0 .. 1.0 (peak with a slow fall)."""
+        """Current loudness for a level display, 0.0 .. 1.0 (peak with a slow fall).
+
+        Blocks that do not arrive count as silence, so the display does not freeze when
+        the microphone stops delivering.
+        """
         with self._lock:
-            return self._level
+            level, last = self._level, self._last_block
+        missing = (_clock() - last) / BLOCK_SECONDS - 1.0  # blocks overdue since the last one
+        return level * _LEVEL_DECAY ** missing if missing > 0 else level
+
+    @property
+    def seconds_since_block(self) -> float:
+        """Seconds since the microphone last delivered sound (since it was opened, before the first block)."""
+        with self._lock:
+            last = self._last_block
+        return max(0.0, _clock() - last)
 
     def start(self) -> None:
         """Open the microphone and begin recording. Raises ``RecorderError``."""
@@ -125,6 +140,9 @@ class Recorder:
                 stream, rate = self._open(sd)
             self._stream, self._rate = stream, rate
             _open_streams += 1
+        with self._lock:
+            if not self._blocks:
+                self._last_block = _clock()  # the wait for the first block starts now
 
     def snapshot(self) -> tuple[np.ndarray, int]:
         """A copy of everything recorded so far: (mono float32 samples, sample rate)."""
@@ -198,9 +216,11 @@ class Recorder:
         block = indata[:, 0].copy()
         peak = float(np.abs(block).max()) if frames else 0.0
         shown = _display_level(peak)
+        now = _clock()
         with self._lock:
             self._blocks.append(block)
             self._level = shown if shown > self._level else self._level * _LEVEL_DECAY
+            self._last_block = now
 
 
 def _sounddevice() -> Any:

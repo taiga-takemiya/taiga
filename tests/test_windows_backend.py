@@ -467,6 +467,15 @@ def test_left_right_middle_and_double_clicks(backend, worker, make_window, app):
         worker.call(backend.mouse_down, "side")
 
 
+def test_double_click_limits_are_the_systems(backend, worker, app):
+    seconds, width, height = worker.call(backend.double_click_limits)
+    assert seconds == app.doubleClickInterval() / 1000  # Qt asks GetDoubleClickTime too
+    box = worker.call(lambda: (win32.user32().GetSystemMetrics(36), win32.user32().GetSystemMetrics(37)))
+    assert (width, height) == box and 0.1 <= seconds <= 5 and 1 <= width <= 64 and 1 <= height <= 64
+    system_dpi = ctypes.WinDLL("user32").GetDpiForSystem()
+    note(f"Double click: {seconds} s, {width} x {height} px at the system DPI {system_dpi}")
+
+
 def test_the_wheel_scrolls_content_in_the_documented_directions(backend, worker, make_window):
     edit = QPlainTextEdit()
     edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -766,6 +775,21 @@ def test_the_clipboard_tells_protected_content_from_the_assistants_own(backend, 
     assert worker.call(backend.clipboard_is_private) is True  # put back exactly as private as it was
 
 
+def test_clipboard_sequence_changes_with_every_copy_and_only_then(backend, worker, app, keep_clipboard):
+    """For telling whether a copy key really copied."""
+    worker.call(backend.set_clipboard_text, "一回目")
+    first = worker.call(backend.clipboard_sequence)
+    assert isinstance(first, int) and first > 0
+    assert worker.call(backend.get_clipboard_text) == "一回目"
+    assert worker.call(backend.clipboard_sequence) == first  # reading is no change
+    worker.call(backend.set_clipboard_text, "一回目")
+    second = worker.call(backend.clipboard_sequence)
+    assert second != first  # the same text copied again is a copy too
+    app.clipboard().setText("Qtのコピー")
+    wait_until(lambda: worker.call(backend.clipboard_sequence) != second, "Qt's copy to change the number")
+    note(f"Clipboard sequence numbers: {first}, then {second} after the backend copied again")
+
+
 # ----------------------------------------------------------------------------- windows
 def test_windows_are_listed_described_and_brought_to_the_front(backend, worker, make_window):
     tag = uuid.uuid4().hex[:8]
@@ -836,6 +860,48 @@ def test_all_windows_also_lists_dialogs_and_tool_windows(backend, worker, make_w
         tool.deleteLater()
 
 
+def set_layered(handle: int, alpha: int, flags: int) -> None:
+    """Make a window layered with SetLayeredWindowAttributes, as a program that fades its window does."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetWindowLongW.argtypes, user32.GetWindowLongW.restype = (ctypes.c_void_p, ctypes.c_int), ctypes.c_long
+    user32.SetWindowLongW.argtypes, user32.SetWindowLongW.restype = (ctypes.c_void_p, ctypes.c_int, ctypes.c_long), ctypes.c_long
+    user32.SetLayeredWindowAttributes.argtypes = (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint32)
+    user32.SetLayeredWindowAttributes.restype = ctypes.c_int
+    user32.SetWindowLongW(handle, win32.GWL_EXSTYLE, user32.GetWindowLongW(handle, win32.GWL_EXSTYLE) | win32.WS_EX_LAYERED)
+    assert user32.SetLayeredWindowAttributes(handle, 0x00FF00FF, alpha, flags), ctypes.get_last_error()
+
+
+def test_translucent_windows_are_reported_as_such(backend, worker, make_window):
+    """A window that lets what is behind it show through hides no protected window behind it."""
+    faded, plain, opaque, keyed = (make_window(Recorder(), position=(40 + 60 * i, 40 + 40 * i)) for i in range(4))
+    faded.setWindowOpacity(0.5)  # Qt makes the window layered with an alpha of 128
+    set_layered(int(opaque.winId()), 255, win32.LWA_ALPHA)  # layered, but fully opaque
+    set_layered(int(keyed.winId()), 255, win32.LWA_ALPHA | win32.LWA_COLORKEY)  # magenta shows what is behind
+    # Frameless with a transparent background: Qt draws it with UpdateLayeredWindow, and then
+    # GetLayeredWindowAttributes cannot tell anything.
+    drawn = QWidget(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+    drawn.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    drawn.resize(200, 120)
+    drawn.move(400, 300)
+    drawn.show()
+    try:
+        wait_until(lambda: drawn.windowHandle() is not None and drawn.windowHandle().isExposed(), "the frameless window to appear")
+        windows = {"faded": faded, "plain": plain, "opaque": opaque, "keyed": keyed, "drawn": drawn}
+
+        def translucency() -> dict[str, bool | None]:
+            seen = {window.handle: window.translucent for window in worker.call(backend.all_windows)}
+            return {name: seen.get(int(window.winId())) for name, window in windows.items()}
+
+        wanted = {"faded": True, "plain": False, "opaque": False, "keyed": True, "drawn": True}
+        wait_until(lambda: translucency() == wanted, "the windows to be described as layered as they are", got=translucency)
+        faded.setWindowOpacity(1.0)  # Qt drops the layered style again
+        wait_until(lambda: translucency()["faded"] is False, "the faded window to count as opaque again", got=translucency)
+    finally:
+        drawn.close()
+        drawn.deleteLater()
+        pump(0.05)
+
+
 # ------------------------------------------------------------------------------- shell
 def test_open_target_starts_notepad(backend, worker, new_notepads):
     worker.call(backend.open_target, "notepad")
@@ -847,10 +913,56 @@ def test_open_target_rejects_what_does_not_exist(backend, worker):
     name = f"hayate-no-such-thing-{uuid.uuid4().hex[:8]}"
     with pytest.raises(BackendError, match="Could not find anything named"):
         worker.call(backend.open_target, name)
-    with pytest.raises(BackendError, match="Could not find anything named"):
+    with pytest.raises(BackendError, match="Nothing exists at"):
         worker.call(backend.open_target, f"C:\\{name}\\missing.txt")
     with pytest.raises(BackendError):
         worker.call(backend.open_target, "   ")
+
+
+def close_explorer_view(backend: Any, worker: Worker, window: WindowInfo, existing: set[int], showing: Callable[[Any], bool]) -> None:
+    """Close what Explorer opened: a window of its own, or the tab it added to a window that was open already."""
+    if window.handle not in existing:
+        close_window(window.handle)
+    elif worker.call(backend.focus_window, window.handle):  # the user's window: only the folder's tab goes
+        front = worker.call(backend.foreground_window)
+        if front is not None and front.handle == window.handle and showing(front):
+            tap(backend, worker, "ctrl", "w")
+
+
+def test_open_target_opens_a_folder_and_never_the_program_named_like_it(backend, worker, tmp_path):
+    """BYP-01 and V3-02 on a real shell: for C:\\x\\setup it would run C:\\x\\setup.bat, which lies next to the folder."""
+    name = f"hayate-setup-{uuid.uuid4().hex[:8]}"
+    folder = tmp_path / name
+    folder.mkdir()
+    markers = [tmp_path / "the-batch-file-ran.txt", tmp_path / "lonely" / "the-batch-file-ran.txt"]
+    for marker in markers:
+        marker.parent.mkdir(exist_ok=True)
+        (marker.parent / f"{name}.bat").write_text('@echo ran > "%~dp0the-batch-file-ran.txt"\r\n', encoding="ascii")
+    for target in (str(tmp_path / "lonely" / name), str(tmp_path / "lonely" / name) + "\\", str(tmp_path / "lonely" / name) + "\\."):
+        with pytest.raises(BackendError, match="Nothing exists at"):  # only the batch file is there
+            worker.call(backend.open_target, target)
+
+    def showing(found: Any) -> bool:  # Windows 11 adds " - File Explorer" to the folder name
+        return found is not None and (found.title == name or found.title.startswith(name + " - "))
+
+    def explorer() -> WindowInfo | None:
+        return next((window for window in worker.call(backend.list_windows) if showing(window)), None)
+
+    for target in (str(folder), str(folder) + "\\"):
+        existing = top_level_windows()
+        worker.call(backend.open_target, target)
+        window = wait_until(explorer, f"the Explorer window of {target}", timeout=30)
+        try:
+            pump(2.0)  # what the batch file would have written by now
+            assert not any(marker.exists() for marker in markers), f"{target} ran the batch file next to the folder"
+            note(f"open_target({target!r}) showed the folder as {window.title!r}" + (" in a new tab" if window.handle in existing else ""))
+        finally:
+            close_explorer_view(backend, worker, window, existing, showing)
+        try:
+            wait_until(lambda: explorer() is None, "the folder's window to close", timeout=10)
+        except AssertionError:
+            pass  # leaving a window behind is not worth failing a check that passed
+    assert not any(marker.exists() for marker in markers)
 
 
 def test_open_target_finds_a_start_menu_shortcut_by_its_japanese_name(backend, worker, new_notepads, tmp_path, monkeypatch):
@@ -911,7 +1023,128 @@ def test_ui_automation_reads_a_field_but_never_a_password(backend, worker, make_
     assert (focused.role, focused.name) == ("Edit", "宛先")
 
 
+def timed_access_key_search(backend: Any, worker: Worker, took: list[float]) -> list[tuple[str, str, str]]:
+    """(role, name, access key) of what ``access_key_controls`` reports; the time it took goes to ``took``."""
+    started = time.monotonic()
+    found = worker.call(backend.access_key_controls)
+    took.append(round(time.monotonic() - started, 3))
+    return [(control.role, control.name, control.access_key) for control in found]
+
+
+def let_access_key_searches_finish() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "hayate-access-keys":
+            thread.join(10)
+
+
+MESSAGE_BOX = "import ctypes, sys; ctypes.windll.user32.MessageBoxW(None, '変更を保存しますか?', sys.argv[1], 0x3 | 0x10000 | 0x40000)"
+
+
+def test_access_key_controls_of_a_dialog_come_in_time(backend, worker):
+    """The buttons that Alt+Y or Alt+N would press in a message box of another program (Yes, No, Cancel)."""
+    if worker.call(backend._uia_client) is None:
+        pytest.skip("UI Automation is unavailable on this machine")
+    title = f"hayate-keys-{uuid.uuid4().hex[:8]}"
+    child = subprocess.Popen([sys.executable, "-c", MESSAGE_BOX, title])  # MB_YESNOCANCEL, in front of everything
+    took: list[float] = []
+    box: WindowInfo | None = None
+    try:
+
+        def shown() -> WindowInfo | None:
+            return next((window for window in worker.call(backend.all_windows) if window.title == title), None)
+
+        box = wait_until(shown, "the message box", timeout=30)
+        assert worker.call(backend.focus_window, box.handle), "the message box did not come to the front"
+        controls: list[tuple[str, str, str]] = []
+        deadline = time.monotonic() + 10
+        while not any(key for _role, _name, key in controls) and time.monotonic() < deadline:
+            controls = timed_access_key_search(backend, worker, took)
+            pump(0.2)
+        note(f"Access keys of a message box: {controls}; the searches took {took} s")
+        keys = {key[-1:].casefold() for role, _name, key in controls if role == "Button" and key}
+        assert {"y", "n"} <= keys, controls  # "&Yes" and "&No", or はい(&Y) and いいえ(&N)
+        assert max(took) < 1.0  # the budget holds, whatever UI Automation does
+    finally:
+        if box is not None:
+            close_window(box.handle)  # the message box answers Cancel
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        let_access_key_searches_finish()
+
+
 BROWSERS = {"chrome": r"Google\Chrome\Application\chrome.exe", "edge": r"Microsoft\Edge\Application\msedge.exe"}
+BROWSER_FLAGS = (
+    "--no-first-run", "--no-default-browser-check", "--disable-search-engine-choice-screen",
+    "--disable-features=Translate,TranslateUI,PrivacySandboxSettings4,msEdgeWelcomePage", "--hide-crash-restore-bubble",
+    "--new-window", "--window-position=80,60", "--window-size=820,620",
+)  # fmt: skip
+
+
+def installed_browser(browser: str) -> str | None:
+    installed = [os.path.join(base, BROWSERS[browser]) for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")) if base]
+    return next((path for path in installed if os.path.exists(path)), None)
+
+
+ACCESS_KEY_PAGE = (
+    '<!doctype html><html lang="ja" translate="no"><head><meta charset="utf-8"><meta name="google" content="notranslate">'
+    "<title>{title}</title></head><body>"
+    '<button accesskey="s">保存</button> <button accesskey="n">保存しない</button> <button>キャンセル</button>'
+    '<label><input type="checkbox" accesskey="a">次回から確認しない</label><div>{filler}</div></body></html>'
+)
+
+
+@pytest.mark.parametrize("browser", sorted(BROWSERS))
+def test_access_key_controls_of_a_browser_page_come_in_time(backend, worker, tmp_path, browser):
+    """A page with a few buttons is searched within the budget; a page with thousands is given up on in time."""
+    if worker.call(backend._uia_client) is None:
+        pytest.skip("UI Automation is unavailable on this machine")
+    executable = installed_browser(browser)
+    if executable is None:
+        pytest.skip(f"{browser} is not installed")
+    tag = f"hayate-keys-{uuid.uuid4().hex[:8]}"
+    small, large = tmp_path / "small.html", tmp_path / "large.html"
+    small.write_text(ACCESS_KEY_PAGE.format(title=f"{tag}-small", filler=""), encoding="utf-8")
+    large.write_text(ACCESS_KEY_PAGE.format(title=f"{tag}-large", filler=" ".join(f"<button>ボタン {i}</button>" for i in range(3000))), encoding="utf-8")
+    flags = [f"--user-data-dir={tmp_path / 'profile'}", *BROWSER_FLAGS]
+    process = subprocess.Popen([executable, *flags, small.as_uri()])
+    second: subprocess.Popen | None = None
+    try:
+
+        def shown(prefix: str) -> WindowInfo | None:
+            return next((window for window in worker.call(backend.list_windows) if window.title.startswith(prefix)), None)
+
+        window = wait_until(lambda: shown(f"{tag}-small"), f"{browser} to show the small page", timeout=60)
+        worker.call(backend.focus_window, window.handle)
+        took: list[float] = []
+        controls: list[tuple[str, str, str]] = []
+        deadline = time.monotonic() + 20
+        while not any(name == "保存しない" for _role, name, _key in controls) and time.monotonic() < deadline:
+            controls = timed_access_key_search(backend, worker, took)  # the first look makes Chromium build its tree
+            pump(0.3)
+        note(f"{browser}, access keys of a small page: {controls}; the searches took {took} s")
+        assert {("Button", "保存"), ("Button", "保存しない"), ("Button", "キャンセル")} <= {(role, name) for role, name, _key in controls}
+        assert max(took) < 1.0
+
+        second = subprocess.Popen([executable, *flags, large.as_uri()])  # another window of the running browser
+        window = wait_until(lambda: shown(f"{tag}-large"), f"{browser} to show the large page", timeout=60)
+        worker.call(backend.focus_window, window.handle)
+        pump(1.0)
+        took, counts = [], []
+        for _ in range(8):
+            counts.append(len(timed_access_key_search(backend, worker, took)))
+            pump(0.5)
+        note(f"{browser}, a page with 3000 buttons: {counts} controls reported by searches that took {took} s")
+        assert max(took) < 1.0  # given up on after the budget, never waited for
+    finally:
+        for started in (process, second):
+            if started is not None:
+                subprocess.run(["taskkill", "/PID", str(started.pid), "/T", "/F"], capture_output=True)
+        let_access_key_searches_finish()
+
+
 BUTTON_PAGE = (
     '<!doctype html><html lang="ja" translate="no"><head><meta charset="utf-8"><meta name="google" content="notranslate">'
     "<title>{title}</title><style>html, body {{ margin: 0; height: 100%; }} "
@@ -929,18 +1162,13 @@ def test_the_first_look_at_a_freshly_opened_browser_page_finds_its_button(backen
     """
     if worker.call(backend._uia_client) is None:
         pytest.skip("UI Automation is unavailable on this machine")
-    installed = [os.path.join(base, BROWSERS[browser]) for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")) if base]
-    executable = next((path for path in installed if os.path.exists(path)), None)
+    executable = installed_browser(browser)
     if executable is None:
         pytest.skip(f"{browser} is not installed")
     title = f"hayate-uia-{uuid.uuid4().hex[:8]}"
     page = tmp_path / "page.html"
     page.write_text(BUTTON_PAGE.format(title=title), encoding="utf-8")
-    process = subprocess.Popen([
-        executable, f"--user-data-dir={tmp_path / 'profile'}", "--no-first-run", "--no-default-browser-check",
-        "--disable-search-engine-choice-screen", "--disable-features=Translate,TranslateUI,PrivacySandboxSettings4,msEdgeWelcomePage",
-        "--hide-crash-restore-bubble", "--new-window", "--window-position=80,60", "--window-size=820,620", page.as_uri(),
-    ])  # fmt: skip
+    process = subprocess.Popen([executable, f"--user-data-dir={tmp_path / 'profile'}", *BROWSER_FLAGS, page.as_uri()])
     try:
 
         def shown() -> WindowInfo | None:
@@ -1091,5 +1319,6 @@ def test_close_releases_held_keys_and_can_be_repeated(app, make_window):
         wait_until(lambda: not shift_down(), "Shift to be released by close()")
         own_worker.call(backend.close)
         assert own_worker.call(backend.element_at, 10, 10) is None
+        assert own_worker.call(backend.access_key_controls) == []
     finally:
         own_worker.close()

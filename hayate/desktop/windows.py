@@ -1028,6 +1028,8 @@ class WindowsBackend(DesktopBackend):
         target = target.strip()
         if not target:
             raise BackendError("Nothing to open: the target is empty.")
+        if "\0" in target:  # Windows would read the target only up to it: "C:\\x\\setup\\0.txt" names C:\\x\\setup
+            raise BackendError("Nothing to open: the target contains a NUL character.")
         if win32.target_kind(target) == "path":
             self._open_path(target)
             return
@@ -1168,7 +1170,8 @@ class WindowsBackend(DesktopBackend):
         Alt+letter can press now, with their access keys (see ``win_uia.UiaClient.access_key_controls``):
         those of the classic pop-up menu on the screen if there is one, else those of the menu
         that has the keyboard focus or of the foreground window. Returns within about
-        ``win_uia.ACCESS_KEY_BUDGET_S``, with what is known by then; [] without UI Automation.
+        ``win_uia.ACCESS_KEY_BUDGET_S``, all of them or [] (not known: no UI Automation, no
+        answer in time, too many controls), never a part that would pass for the whole.
         """
         client = self._uia_client()
         if client is None:

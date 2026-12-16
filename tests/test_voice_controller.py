@@ -647,6 +647,68 @@ def test_listening_never_lasts_longer_than_the_limit(make, monkeypatch):
     assert rig.voice.state == "ready" and not rig.mics.last.opened
 
 
+def test_a_recording_cut_at_the_limit_says_so(make, monkeypatch, qtbot):
+    """The talk key is still held when the time is up: the words so far arrive, marked as cut, with the reason."""
+    monkeypatch.setattr(endpoint, "MAX_SECONDS", 0.3)
+    rig = make().ready()
+    cut_at_final = []
+    rig.voice.final.connect(lambda _text: cut_at_final.append(rig.voice.cut_short))
+    rig.listen(speech(0.4))
+    assert rig.final() == "0.4秒"
+    qtbot.waitUntil(lambda: rig.seen.of("error") != [], timeout=WAIT)
+    assert cut_at_final == [True]  # the panel can tell: not sent while the key is still down
+    (message,) = rig.seen.of("error")
+    assert message == controller.MSG_CUT.format(seconds="0.3") and "区切りました" in message
+    kinds = [kind for kind, _value in rig.seen.events if kind in ("final", "error")]
+    assert kinds == ["final", "error"]  # the reason comes after the words (and is not replaced by them)
+
+    rig.listen(speech(0.2))  # the next recording starts afresh
+    assert rig.voice.cut_short is False
+    rig.voice.stop()
+    assert rig.final() == ""
+    assert rig.voice.cut_short is False and rig.seen.of("error") == [message]
+
+
+def test_the_limit_text_names_the_real_limit():
+    assert controller.MSG_CUT.format(seconds=f"{endpoint.MAX_SECONDS:g}").startswith("聞き取りは30秒まで")
+
+
+class StalledRecorder(FakeRecorder):
+    """A microphone that stops delivering sound (unplugged, gone to sleep) without an error."""
+
+    seconds_since_block = 0.0
+
+
+def test_a_microphone_that_stops_delivering_is_noticed(make, qtbot):
+    rig = make().ready()
+    mic = StalledRecorder("")
+    mic.feed(speech(1.0))
+    rig.voice._make_recorder = lambda device: mic
+    cut_at_final = []
+    rig.voice.final.connect(lambda _text: cut_at_final.append(rig.voice.cut_short))
+    rig.voice.start(auto_stop=True)
+    qtbot.wait(200)
+    assert rig.voice.state == "listening"  # blocks are late now and then: no reason to stop yet
+    mic.seconds_since_block = controller.STALL_SECONDS  # nothing has come for this long
+    assert rig.final() == "1.0秒"  # what was said before is kept
+    qtbot.waitUntil(lambda: rig.seen.of("error") != [], timeout=WAIT)
+    assert rig.seen.of("error") == [controller.MSG_NO_AUDIO] and cut_at_final == [True]
+    assert rig.voice.state == "ready" and not mic.opened
+
+
+def test_a_microphone_that_never_delivers_is_noticed(make, qtbot):
+    rig = make().ready()
+    mic = StalledRecorder("")
+    mic.seconds_since_block = controller.STALL_SECONDS  # opened, but not one block arrived
+    rig.voice._make_recorder = lambda device: mic
+    rig.voice.start(auto_stop=True)
+    assert rig.final() == ""
+    qtbot.waitUntil(lambda: rig.seen.of("error") != [], timeout=WAIT)
+    assert rig.seen.of("error") == [controller.MSG_NO_AUDIO]  # not the muted-microphone advice
+    assert controller.MSG_NO_AUDIO.startswith("マイクから音が届いていません。")
+    assert rig.recognizer.calls == [] and rig.voice.state == "ready"
+
+
 # ========================================================================= errors
 def test_no_microphone(make):
     rig = make().ready()
@@ -1017,6 +1079,28 @@ def test_level_rises_at_once_and_falls_slowly(sd):
     assert mic.level < 0.001
     stream.deliver(speech(0.1, rms=0.003))  # room noise barely shows
     assert mic.level < 0.15
+    mic.close()
+
+
+def test_a_microphone_that_goes_quiet_lets_the_level_fall_and_shows_the_wait(sd, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(recorder, "_clock", lambda: clock[0])
+    mic = recorder.Recorder()
+    mic.start()
+    assert mic.seconds_since_block == 0.0
+    clock[0] += 0.5
+    assert mic.seconds_since_block == pytest.approx(0.5)  # opened, nothing delivered yet
+    stream = sd.streams[-1]
+    stream.deliver(speech(0.1, rms=0.2))
+    top = mic.level
+    assert top > 0.8 and mic.seconds_since_block == 0.0
+    clock[0] += recorder.BLOCK_SECONDS  # the next block is due just now: the level holds
+    assert mic.level == pytest.approx(top)
+    clock[0] += 10 * recorder.BLOCK_SECONDS  # ten blocks that never came: the meter falls as for silence
+    assert mic.level == pytest.approx(top * 0.6**10)
+    assert mic.seconds_since_block == pytest.approx(11 * recorder.BLOCK_SECONDS)
+    stream.deliver(room(0.1))  # it is back
+    assert mic.seconds_since_block == 0.0
     mic.close()
 
 

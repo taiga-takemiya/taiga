@@ -11,6 +11,8 @@ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 from ..events import Phase, PhaseChanged
 from . import shell_strings as T
 
+MESSAGE_MS = 10_000  # how long a balloon stays (Windows may show it as a notification instead)
+
 
 class Tray(QObject):
     """Tray icon with the app menu. Without a system tray it does nothing (the signals stay usable)."""
@@ -21,6 +23,7 @@ class Tray(QObject):
     selftest_requested = Signal()
     open_log_requested = Signal()
     quit_requested = Signal()
+    message_clicked = Signal()  # the user clicked a balloon shown by show_message()
 
     def __init__(
         self,
@@ -53,6 +56,7 @@ class Tray(QObject):
             self._icon = QSystemTrayIcon(icon, self)
             self._icon.setContextMenu(self.menu)
             self._icon.activated.connect(self._on_activated)
+            self._icon.messageClicked.connect(self.message_clicked)
             self._icon.setToolTip(self.tooltip())
             self._icon.show()
 
@@ -63,6 +67,24 @@ class Tray(QObject):
 
     def tooltip(self) -> str:
         return T.TRAY_TOOLTIP.format(phase=T.PHASE_TEXT.get(self._phase, ""))
+
+    def show_message(self, level: str, text: str) -> bool:
+        """Show ``text`` in a balloon at the icon; False when this desktop cannot show one."""
+        icon = self._icon
+        if icon is None or not QSystemTrayIcon.supportsMessages():
+            return False
+        kind = QSystemTrayIcon.MessageIcon.Information if level == "info" else QSystemTrayIcon.MessageIcon.Warning
+        icon.showMessage(T.APP_TITLE, text, kind, MESSAGE_MS)
+        return True
+
+    def set_busy(self, busy: bool) -> None:
+        """While a request runs, the settings window cannot open: say so in the menu instead of failing quietly."""
+        for action, idle_text, busy_text in (
+            (self.settings_action, T.TRAY_SETTINGS, T.TRAY_SETTINGS_BUSY),
+            (self.selftest_action, T.TRAY_SELFTEST, T.TRAY_SELFTEST_BUSY),
+        ):
+            action.setEnabled(not busy)
+            action.setText(busy_text if busy else idle_text)
 
     def handle_event(self, event: object) -> None:
         if isinstance(event, PhaseChanged) and event.phase != self._phase:

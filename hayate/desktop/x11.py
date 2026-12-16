@@ -39,7 +39,7 @@ import mss
 from mss.exception import ScreenShotError
 from PIL import Image
 
-from .base import BackendError, DesktopBackend, Monitor, MouseButton, Rect, UserInput, WindowInfo
+from .base import BackendError, DesktopBackend, ElementInfo, Monitor, MouseButton, Rect, UserInput, WindowInfo
 
 try:
     from Xlib import XK, X, Xatom
@@ -70,9 +70,15 @@ _HELPER_TIMEOUT = 10.0  # s the clipboard child gets for one command
 _CLOSE_TIMEOUT = 2.0  # s close() waits for a call that is still running on another thread
 _WHOLE_PROPERTY = 0x1FFFFFFF  # GetProperty length (in 4-byte units) that always covers the value
 _ALL_DESKTOPS = 0xFFFFFFFF  # _NET_WM_DESKTOP of a window shown on every desktop
+_OPAQUE = 0xFFFFFFFF  # _NET_WM_WINDOW_OPACITY of a window that hides what is behind it
+_ARGB_DEPTH = 32  # a window of this depth has an alpha channel that a compositor blends
+_XSETTINGS_KEEP = 10.0  # s the double-click settings are kept before they are read again
+# The double click where no settings manager tells (Xvfb, a bare window manager): GTK and Qt
+# then use 400 ms and 5 px each way, which a 10 x 10 px box covers; 0.5 s is Windows' time.
+_DOUBLE_CLICK_FALLBACK = (0.5, 10, 10)
 _JOURNAL = "_HAYATE_SPARE_KEYCODES"
 _NO_SYMBOLS = (X.NoSymbol, X.NoSymbol)
-_URI = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")
+_URI = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{1,31}:")  # a scheme of 2 to 32 characters, as the safety policy reads one
 _FRAME = struct.Struct(">cI")  # clipboard child protocol: one-byte kind, payload length
 _IMPORT_ROOT = str(Path(__file__).resolve().parents[__name__.count(".")])
 
@@ -207,6 +213,41 @@ def _keycodes_for(display: Any, keysym: int) -> list[int]:
     setup = display.display.info
     rows = display.get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
     return [code for code, row in enumerate(rows, setup.min_keycode) if keysym in row]
+
+
+def _xsettings(data: bytes) -> dict[str, int | str]:
+    """The integer and string settings of an ``_XSETTINGS_SETTINGS`` property (XSETTINGS 0.5).
+
+    Colours are skipped. A property that ends early or has a setting of an unknown type keeps
+    what comes before: nothing after such a setting can be found.
+    """
+    settings: dict[str, int | str] = {}
+    if len(data) < 12:
+        return settings
+    order = "<" if data[0] == 0 else ">"  # LSBFirst is 0
+    (count,) = struct.unpack_from(order + "I", data, 8)
+    offset = 12
+    try:
+        for _ in range(min(count, 4096)):
+            kind, length = struct.unpack_from(order + "BxH", data, offset)
+            name = data[offset + 4 : offset + 4 + length].decode("utf-8", "replace")
+            offset += 4 + length + -length % 4 + 4  # name, padding, serial of the last change
+            if kind == 0:
+                (settings[name],) = struct.unpack_from(order + "i", data, offset)
+                offset += 4
+            elif kind == 1:
+                (size,) = struct.unpack_from(order + "I", data, offset)
+                if offset + 4 + size > len(data):
+                    break
+                settings[name] = data[offset + 4 : offset + 4 + size].decode("utf-8", "replace")
+                offset += 4 + size + -size % 4
+            elif kind == 2:
+                offset += 8
+            else:
+                break
+    except struct.error:
+        pass  # the property ends early
+    return settings
 
 
 # --------------------------------------------------------------------------- keyboard
@@ -1110,6 +1151,48 @@ def _serve_clipboard() -> None:
             reply(b"E", str(exc).encode())
 
 
+class _SelectionWatch:
+    """Counts the changes of the CLIPBOARD selection that XFixes reports, on a connection of its own.
+
+    XFixes sends an event whenever a program takes the selection, also when it already had
+    it (GTK and Qt applications and the clipboard child take it anew on every copy), and when
+    the owner's window or connection goes away. Nothing else is selected on this connection,
+    so the events wait in its queue until ``count`` takes them in: no thread is needed.
+    """
+
+    def __init__(self, display_name: str) -> None:
+        from Xlib.ext import xfixes  # loaded by python-xlib only for a server that has XFIXES
+
+        self._display = _open_display(display_name)
+        try:
+            if not self._display.has_extension("XFIXES"):
+                raise BackendError("The X server lacks the XFIXES extension.")
+            self._display.xfixes_query_version()  # announces the version this client speaks, as required first
+            self._clipboard = self._display.get_atom("CLIPBOARD")
+            changes = (
+                xfixes.XFixesSetSelectionOwnerNotifyMask
+                | xfixes.XFixesSelectionWindowDestroyNotifyMask
+                | xfixes.XFixesSelectionClientCloseNotifyMask
+            )
+            self._display.xfixes_select_selection_input(self._display.screen().root, self._clipboard, changes)
+            self._display.sync()
+        except BaseException:
+            _close_quietly(self._display)
+            raise
+        self._count = 1
+
+    def count(self) -> int:
+        """The number of changes so far, starting from 1."""
+        self._display.sync()  # every event the server sent before answering this is in the queue now
+        while self._display.pending_events():
+            if getattr(self._display.next_event(), "selection", None) == self._clipboard:
+                self._count += 1
+        return self._count
+
+    def close(self) -> None:
+        _close_quietly(self._display)
+
+
 # ---------------------------------------------------------------------- input methods
 class _InputMethods:
     """Switches the input method off while keys are sent, and back on afterwards (Fcitx 5, IBus).
@@ -1231,6 +1314,10 @@ class X11Backend(DesktopBackend):
         self._poll_lock = threading.Lock()
         self._poll_display: Any = None
         self._escape_codes: list[int] | None = None
+        self._selection_watch: _SelectionWatch | None = None
+        self._selection_watch_failed = False  # no XFIXES, or its connection failed: clipboard changes go uncounted
+        self._double_click: tuple[float, int, int] | None = None
+        self._double_click_until = 0.0
         try:
             if not self._display.has_extension("XTEST"):
                 raise BackendError("The X server lacks the XTEST extension that mouse and keyboard control needs.")
@@ -1406,6 +1493,37 @@ class X11Backend(DesktopBackend):
                 return physical
         raise BackendError(f"Mouse button {logical} is not available on this pointer.")
 
+    @_operation
+    def double_click_limits(self) -> tuple[float, int, int]:
+        """What the desktop's settings manager publishes through XSETTINGS (GNOME, Xfce, KDE and
+        xsettingsd do): ``Net/DoubleClickTime`` in ms, and ``Net/DoubleClickDistance``, the pixels
+        the second press may be off in each direction, so a box twice as wide and high. GTK and
+        Qt applications follow these. Without a settings manager, or for a value it leaves out,
+        ``_DOUBLE_CLICK_FALLBACK``: the toolkits' own defaults (400 ms, 5 px) fit inside it, and
+        the base default's 4 x 4 px box would be smaller than what they accept. Read again
+        after ``_XSETTINGS_KEEP`` s at most: three round trips, and the values rarely change.
+        """
+        now = time.monotonic()
+        if self._double_click is None or now >= self._double_click_until:
+            seconds, width, height = _DOUBLE_CLICK_FALLBACK
+            settings = self._xsettings()
+            interval, distance = settings.get("Net/DoubleClickTime"), settings.get("Net/DoubleClickDistance")
+            if isinstance(interval, int) and interval > 0:
+                seconds = interval / 1000
+            if isinstance(distance, int) and distance >= 0:
+                width = height = 2 * distance
+            self._double_click, self._double_click_until = (seconds, width, height), now + _XSETTINGS_KEEP
+        return self._double_click
+
+    def _xsettings(self) -> dict[str, int | str]:
+        """The settings an XSETTINGS manager publishes for this screen; {} without one."""
+        d = self._display
+        owner = d.get_selection_owner(d.get_atom(f"_XSETTINGS_S{d.get_default_screen()}"))
+        if not owner:  # X.NONE
+            return {}
+        reply = _read_property(owner, d.get_atom("_XSETTINGS_SETTINGS"))  # None if the manager has just gone
+        return _xsettings(bytes(reply.value)) if reply is not None and reply.format == 8 else {}
+
     # ---------------------------------------------------------------- keyboard
     @_operation
     def key_down(self, key: str) -> None:
@@ -1475,6 +1593,29 @@ class X11Backend(DesktopBackend):
         if self._clipboard is None or not self._clipboard.running:
             self._clipboard = _ClipboardProcess(self._display_name)
         return self._clipboard
+
+    @_operation
+    def clipboard_sequence(self) -> int | None:
+        """How often the clipboard (the CLIPBOARD selection) has changed since the first call,
+        which answers 1: see ``_SelectionWatch``. This backend's own copies count too. A program
+        that copies counts even when the text stays the same, as it does on Windows. None
+        without XFIXES, and from the moment its connection fails: a new count could not be
+        told from the old one."""
+        if self._selection_watch is None and not self._selection_watch_failed:
+            try:
+                self._selection_watch = _SelectionWatch(self._display_name)
+            except Exception:  # an old server or python-xlib: the caller cannot tell, as documented
+                log.debug("Clipboard changes cannot be counted", exc_info=True)
+                self._selection_watch_failed = True
+        if self._selection_watch is None:
+            return None
+        try:
+            return self._selection_watch.count()
+        except Exception:
+            log.debug("The connection that counts clipboard changes failed", exc_info=True)
+            self._selection_watch.close()
+            self._selection_watch, self._selection_watch_failed = None, True
+            return None
 
     # ----------------------------------------------------------------- windows
     @_operation
@@ -1680,6 +1821,9 @@ class X11Backend(DesktopBackend):
         pid = self._window_pid(window)
         title = _text(_read_property(window, d.get_atom("_NET_WM_NAME"))) or _text(_read_property(window, Xatom.WM_NAME))
         classes = _text(_read_property(window, Xatom.WM_CLASS)).rstrip("\0")  # instance and class, "\0" between
+        # A compositor lets what is behind show through a window that asks for less than full
+        # opacity, or that has an alpha channel (many draw shadows or rounded corners in one).
+        opacity = (_cardinals(window, d.get_atom("_NET_WM_WINDOW_OPACITY"))[:1] or [_OPAQUE])[0]
         return WindowInfo(
             handle=handle,
             title=title.rstrip("\0"),
@@ -1692,6 +1836,7 @@ class X11Backend(DesktopBackend):
             foreground=handle in desk.foreground,
             pid=pid,
             class_name=classes,
+            translucent=opacity < _OPAQUE or geometry.depth == _ARGB_DEPTH,
         )
 
     @staticmethod
@@ -1701,21 +1846,46 @@ class X11Backend(DesktopBackend):
                 return os.path.basename(os.readlink(f"/proc/{pid}/exe")).removesuffix(" (deleted)")
         return next((name for name in classes.split("\0") if name), "")
 
+    # ----------------------------------------------------------- accessibility
+    def access_key_controls(self) -> list[ElementInfo]:
+        """None known: this backend has no accessibility interface (AT-SPI would be needed), so
+        it cannot tell which controls a letter or Alt+letter would press."""
+        return []
+
     # ------------------------------------------------------------------- shell
     @_operation
     def open_target(self, target: str) -> None:
+        """See ``DesktopBackend.open_target``. "~" is expanded. A path must exist as the kernel
+        reads it as written ("file/" is no folder), and xdg-open gets what it resolves to
+        (``os.path.realpath``), so that "link/.." cannot point the check and the opener at
+        different places. What starts with a scheme is a link even where a file of that name
+        exists, since the safety policy judged it as one ("https:x.desktop" must not open a
+        local launcher); "./memo:12月.txt" opens such a file."""
         target = target.strip()
+        if not target:
+            raise BackendError("Nothing to open: the target is empty.")
+        if "\0" in target:  # no file name or URL holds one; what reads it as a C string would stop there
+            raise BackendError("Nothing to open: the target contains a NUL character.")
         path = os.path.expanduser(target)
-        if not _URI.match(target) or os.path.exists(path):  # a file name may contain a colon too
+        uri = bool(_URI.match(target))
+        if not uri and (os.sep in target or target.startswith("~")):  # written as a path: opened, never executed
+            if not os.path.exists(path):
+                raise BackendError(f"Nothing exists at {target!r}.")
+            self._xdg_open(os.path.realpath(path))
+            return
+        if not uri:
             # A bare word is an application name first, even if the working directory happens to
-            # hold a file of that name. Anything written as a path is opened, never executed.
-            program = shutil.which(target) if target and os.sep not in target and not target.startswith("~") else None
+            # hold a file of that name.
+            program = shutil.which(target)
             if program is not None:
                 self._launch([program])
                 return
-            if not target or not os.path.exists(path):
+            if not os.path.exists(path):
                 raise BackendError(f"Could not find '{target}' to open.")
             target = os.path.abspath(path)
+        self._xdg_open(target)
+
+    def _xdg_open(self, target: str) -> None:
         opener = shutil.which("xdg-open")
         if opener is None:
             raise BackendError("xdg-open is not installed, so files and links cannot be opened.")
@@ -1764,6 +1934,9 @@ class X11Backend(DesktopBackend):
                     self._poll_lock.release()
             if locked:  # otherwise another thread is still inside a call on these
                 self._close_screenshots()
+                if self._selection_watch is not None:
+                    self._selection_watch.close()
+                    self._selection_watch = None
                 _close_quietly(self._display)
         finally:
             if locked:

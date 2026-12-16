@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import Any
 
 from . import APP_NAME
+
+log = logging.getLogger("hayate.config")
 
 MODELS = ("haiku", "sonnet", "opus")
 CONFIRM_MODES = ("standard", "every_step")
@@ -45,7 +49,7 @@ class Settings:
     keep_context_minutes: int = 5  # a follow-up within this window continues the conversation
     # --- screen
     image_quality: str = "auto"
-    target_monitor: str = "auto"  # "auto" = monitor under the mouse when the request starts, else index
+    target_monitor: str = "auto"  # "auto" = the active window's monitor when the request starts, else its number
     blocked_windows: list[str] = field(default_factory=lambda: list(DEFAULT_BLOCKED_WINDOWS))
     show_pointer_effects: bool = True
     show_screen_border: bool = False  # thin frame around the monitor being operated
@@ -63,42 +67,67 @@ class Settings:
     first_run_done: bool = False
 
     def validated(self) -> "Settings":
-        """Return a copy with out-of-range values replaced by defaults."""
+        """Return a copy in which every value of the wrong type or out of range is replaced by its default.
+
+        The file may have been edited by hand or written by another version: one bad field
+        must never stop the app or the settings window. The names of the replaced fields
+        are logged, never their values.
+        """
         d = Settings()
         out = Settings(**asdict(self))
-        if out.model not in MODELS:
-            out.model = d.model
-        if out.effort not in EFFORTS:
-            out.effort = d.effort
-        if out.confirm_mode not in CONFIRM_MODES:
-            out.confirm_mode = d.confirm_mode
-        if out.image_quality not in IMAGE_QUALITIES:
-            out.image_quality = d.image_quality
-        if not isinstance(out.max_steps, int) or not 5 <= out.max_steps <= 300:
-            out.max_steps = d.max_steps
-        if not isinstance(out.keep_context_minutes, int) or not 0 <= out.keep_context_minutes <= 120:
-            out.keep_context_minutes = d.keep_context_minutes
-        if out.panel_anchor not in PANEL_ANCHORS:
-            out.panel_anchor = d.panel_anchor
-        if out.target_monitor != "auto" and not str(out.target_monitor).isdigit():
-            out.target_monitor = "auto"
-        if not isinstance(out.blocked_windows, list) or not all(isinstance(s, str) for s in out.blocked_windows):
-            out.blocked_windows = list(d.blocked_windows)
-        out.blocked_windows = [s.strip() for s in out.blocked_windows if s.strip()]
-        if out.panel_pos is not None and not (
-            isinstance(out.panel_pos, list) and len(out.panel_pos) == 2 and all(isinstance(v, int) for v in out.panel_pos)
-        ):
-            out.panel_pos = None
-        for name in ("hotkey_summon", "hotkey_talk", "voice_device"):
-            if not isinstance(getattr(out, name), str):
+        replaced: list[str] = []
+
+        def check(name: str, valid: bool) -> None:
+            if not valid:
                 setattr(out, name, getattr(d, name))
+                replaced.append(name)
+
+        for name, choices in (
+            ("model", MODELS), ("effort", EFFORTS), ("confirm_mode", CONFIRM_MODES),
+            ("image_quality", IMAGE_QUALITIES), ("panel_anchor", PANEL_ANCHORS),
+        ):
+            value = getattr(out, name)
+            check(name, isinstance(value, str) and value in choices)
+        check("max_steps", _is_int(out.max_steps) and 5 <= out.max_steps <= 300)
+        check("keep_context_minutes", _is_int(out.keep_context_minutes) and 0 <= out.keep_context_minutes <= 120)
+        monitor = _monitor_value(out.target_monitor)
+        check("target_monitor", monitor is not None)
+        if monitor is not None:
+            out.target_monitor = monitor  # a number written as 1 instead of "1" is still understood
+        check("blocked_windows", isinstance(out.blocked_windows, list) and all(isinstance(s, str) for s in out.blocked_windows))
+        out.blocked_windows = [s.strip() for s in out.blocked_windows if s.strip()]
+        check("panel_pos", out.panel_pos is None or (
+            isinstance(out.panel_pos, list) and len(out.panel_pos) == 2 and all(_is_int(v) for v in out.panel_pos)
+        ))
+        for name in ("hotkey_summon", "hotkey_talk", "voice_device"):
+            check(name, isinstance(getattr(out, name), str))
         for name in (
             "plan_only", "show_pointer_effects", "show_screen_border", "voice_enabled", "voice_auto_send",
             "compact_while_working", "first_run_done",
         ):
-            if not isinstance(getattr(out, name), bool):
-                setattr(out, name, getattr(d, name))
+            check(name, isinstance(getattr(out, name), bool))
+        if replaced:
+            log.warning("settings: not valid, the default is used for %s", ", ".join(replaced))
         return out
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)  # JSON's true is no number
+
+
+def _monitor_value(value: Any) -> str | None:
+    """``target_monitor`` as "auto" or plain ASCII digits; None when it is neither.
+
+    ``"²".isdigit()`` and ``"１".isdigit()`` are true as well, but ``int()`` of the first
+    fails: only ASCII decimal digits count.
+    """
+    if isinstance(value, str):
+        if value == "auto":
+            return value
+        return str(int(value)) if value.isascii() and value.isdecimal() else None
+    if _is_int(value) and value >= 0:
+        return str(value)
+    return None
 
 
 class SettingsStore:

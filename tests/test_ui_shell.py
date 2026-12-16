@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -50,6 +51,7 @@ def test_native_is_harmless_off_windows():
     assert native.key_is_down(0x20) is False
     assert native.register_hotkey(1, native.MOD_CONTROL, 0x41) is False
     assert native.unregister_hotkey(1) is None
+    assert native.allow_set_foreground() is None
 
 
 class FakeApi:
@@ -69,6 +71,7 @@ class FakeApi:
             GetForegroundWindow=lambda: self.foreground[0], GetWindowThreadProcessId=self._thread_process,
             GetAsyncKeyState=lambda vk: 0x8000 if vk in self.keys_down else 0,
             RegisterHotKey=self._register, UnregisterHotKey=lambda hwnd, hotkey_id: self.calls.append(("unregister", hotkey_id)) or 1,
+            AllowSetForegroundWindow=lambda process_id: self.calls.append(("allow_foreground", process_id)) or 1,
         )
         self.dwmapi = SimpleNamespace(
             DwmSetWindowAttribute=self._set_attribute, DwmGetWindowAttribute=self._get_attribute, DwmFlush=self._flush,
@@ -191,6 +194,9 @@ def test_key_state_and_hot_key_calls(api):
 
     native.set_app_id("Hayate.Assistant")
     assert api.calls[-1] == ("app_id", "Hayate.Assistant")
+
+    native.allow_set_foreground()  # a second start hands its foreground right to the running Hayate
+    assert api.calls[-1] == ("allow_foreground", 0xFFFFFFFF)
 
 
 def test_dwm_flush_never_blocks_for_long(api):
@@ -487,6 +493,61 @@ def test_tray_tooltip_follows_the_phase(qapp):
     finally:
         tray.close()
         tray.close()  # closing twice is fine
+
+
+class BalloonIcon:
+    def __init__(self):
+        self.shown: list[tuple] = []
+
+    def showMessage(self, *args):  # noqa: N802 (Qt name)
+        self.shown.append(args)
+
+    def hide(self):
+        pass
+
+
+def test_tray_balloons(qapp, monkeypatch):
+    tray = Tray()
+    try:
+        tray._icon = None  # no notification area: the caller must find another way
+        assert tray.show_message("warn", "x") is False
+
+        icon = BalloonIcon()
+        tray._icon = icon
+        monkeypatch.setattr(QSystemTrayIcon, "supportsMessages", staticmethod(lambda: False))
+        assert tray.show_message("warn", "x") is False and icon.shown == []
+
+        monkeypatch.setattr(QSystemTrayIcon, "supportsMessages", staticmethod(lambda: True))
+        assert tray.show_message("warn", "ショートカットキーを登録できませんでした。") is True
+        assert tray.show_message("info", "お知らせ") is True
+        assert tray.show_message("error", "エラー") is True
+        assert [(title, text, kind) for title, text, kind, _ms in icon.shown] == [
+            ("ハヤテ", "ショートカットキーを登録できませんでした。", QSystemTrayIcon.MessageIcon.Warning),
+            ("ハヤテ", "お知らせ", QSystemTrayIcon.MessageIcon.Information),
+            ("ハヤテ", "エラー", QSystemTrayIcon.MessageIcon.Warning),
+        ]
+        clicked = []
+        tray.message_clicked.connect(lambda: clicked.append(1))
+        tray.message_clicked.emit()
+        assert clicked == [1]
+    finally:
+        tray.close()
+
+
+def test_tray_items_that_cannot_work_during_a_request_say_so(qapp):
+    tray = Tray()
+    try:
+        tray.set_busy(True)
+        assert [(a.text(), a.isEnabled()) for a in (tray.settings_action, tray.selftest_action)] == [
+            ("設定…（操作中は開けません）", False), ("動作チェック…（操作中はできません）", False),
+        ]
+        assert all(a.isEnabled() for a in (tray.toggle_action, tray.new_action, tray.log_action, tray.quit_action))
+        tray.set_busy(False)
+        assert [(a.text(), a.isEnabled()) for a in (tray.settings_action, tray.selftest_action)] == [
+            ("設定…", True), ("動作チェック…", True),
+        ]
+    finally:
+        tray.close()
 
 
 # =================================================================== autostart
@@ -1030,3 +1091,61 @@ def test_logging_can_be_set_up_again(log_home):
     assert read_log(log_home).count("once") == 1
     logsetup.close_logging()
     assert (len(root.handlers), root.level) == before
+
+
+_CRASHING_CHILD = """
+import ctypes, logging, sys
+sys.stdout = sys.stderr = None  # as under pythonw / the GUI launcher: no console to print a trace to
+from hayate import logsetup
+logsetup.setup_logging()
+logging.getLogger("hayate.test").info("decoding speech now")
+ctypes.string_at(0)  # a crash inside a native library (Qt, PortAudio, sherpa-onnx)
+"""
+
+_NEXT_START = """
+from hayate import logsetup
+logsetup.setup_logging()
+logsetup.close_logging()
+"""
+
+
+def _run_child(code: str, home) -> subprocess.CompletedProcess:
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONFAULTHANDLER"}
+    env["HAYATE_HOME"] = str(home)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return subprocess.run([sys.executable, "-c", code], env=env, cwd=root, capture_output=True, timeout=120)
+
+
+def test_a_native_crash_leaves_a_trace_next_to_the_log(tmp_path):
+    crashed = _run_child(_CRASHING_CHILD, tmp_path)
+    assert crashed.returncode != 0
+    logs = tmp_path / "logs"
+    trace = (logs / logsetup.CRASH_NAME).read_text(encoding="utf-8", errors="replace")
+    assert "Fatal Python error" in trace or "Windows fatal exception" in trace
+    assert "<string>" in trace  # where it happened: the stack of the crashing thread
+    assert trace.splitlines()[0].startswith("Hayate ")  # which run it was
+
+    # The next start puts the trace into the log, which is what a user sends along with a report.
+    restarted = _run_child(_NEXT_START, tmp_path)
+    assert restarted.returncode == 0, restarted.stderr
+    log_text = (logs / logsetup.LOG_NAME).read_text(encoding="utf-8", errors="replace")
+    assert "previous run stopped with a crash" in log_text and "<string>" in log_text
+    assert (logs / (logsetup.CRASH_NAME + ".1")).exists()
+    fresh = (logs / logsetup.CRASH_NAME).read_text(encoding="utf-8")
+    assert len(fresh.splitlines()) == 1  # only the new run's header: nothing crashed since
+
+    again = _run_child(_NEXT_START, tmp_path)  # a clean run is not reported as a crash
+    assert again.returncode == 0
+    assert (logs / logsetup.LOG_NAME).read_text(encoding="utf-8", errors="replace").count("previous run stopped") == 1
+
+
+def test_the_crash_trace_is_given_back_on_close(log_home):
+    import faulthandler
+
+    was_enabled = faulthandler.is_enabled()
+    logsetup.setup_logging()
+    assert faulthandler.is_enabled()
+    logsetup.setup_logging()  # set up twice: still one crash file, opened once
+    logsetup.close_logging()
+    assert faulthandler.is_enabled() == was_enabled  # pytest's own crash reporting is back
+    (log_home / "logs" / logsetup.CRASH_NAME).unlink()  # closed: Windows would refuse to delete an open file

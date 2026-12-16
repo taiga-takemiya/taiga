@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -299,6 +300,7 @@ def test_a_layered_window_is_translucent_unless_it_is_fully_opaque_without_a_col
     ("cmd /c del x", "path"), ("1:x", "name"),
     ("notepad", "name"), ("電卓", "name"), ("report.docx", "name"), ("setup.", "name"), ("Paint.NET", "name"),
     ("notepad secret.txt", "name"), ("a", "name"),
+    ("s" + "x" * 31 + ":thing", "uri"), ("s" + "x" * 32 + ":thing", "name"),  # schemes as long as the safety policy reads
 ])  # fmt: skip
 def test_target_kind_tells_paths_from_names_and_uris(target, kind):
     assert win32.target_kind(target) == kind
@@ -2908,6 +2910,9 @@ def test_open_target_opens_an_existing_folder_by_its_item_id_list_never_as_a_pro
     for target in targets:
         backend.open_target(target)
     assert [item.rstrip("\\").casefold() for item in fake.opened_items] == [r"c:\x\setup"] * len(targets)
+    fake.add_file(r"C:\x\v1.2", folder=True)  # what looks like an extension to the shell does not make it a file
+    backend.open_target(r"C:\x\v1.2")
+    assert fake.opened_items[-1] == r"C:\x\v1.2"
     assert fake.opened == [] and powershell.calls == []
     assert not fake.pidls  # every item ID list was freed again
 
@@ -2981,6 +2986,12 @@ def test_open_target_gives_up_on_a_path_the_file_system_does_not_answer_for(fake
         if thread.name == "hayate-path":
             thread.join(5)
     assert "ShellExecuteExW" not in fake.calls
+
+
+def test_open_target_refuses_a_path_longer_than_windows_can_name(fake, backend, powershell):
+    with pytest.raises(BackendError, match="Nothing exists at"):
+        backend.open_target("C:\\" + "x" * 40000)
+    assert "GetFileAttributesW" not in fake.calls and fake.opened == fake.opened_items == []
 
 
 def test_open_target_never_splits_a_command_line(fake, backend, start_menu, powershell):
@@ -3173,6 +3184,7 @@ class FakeElement:
         self.value = properties.get("value")
         self.item_type: Any = properties.get("item_type", "")  # an exception: reading it fails
         self.automation_id: Any = properties.get("automation_id", "")  # likewise
+        self.access_key: Any = properties.get("access_key", "")  # likewise, from the cache
         self.parent: FakeElement | None = properties.get("parent")
         self.first_child: FakeElement | None = properties.get("child")
         self.next_sibling: FakeElement | None = properties.get("next")
@@ -3196,6 +3208,104 @@ class FakeElement:
         return self.value
 
 
+def tree(root: FakeElement, *children: FakeElement) -> FakeElement:
+    """``root`` with ``children`` below it, in this order."""
+    root.first_child = children[0] if children else None
+    for child, following in zip(children, children[1:] + (None,)):
+        child.parent, child.next_sibling = root, following
+    return root
+
+
+def descendants(root: FakeElement) -> Iterator[FakeElement]:
+    child = root.first_child
+    while child is not None:
+        yield child
+        yield from descendants(child)
+        child = child.next_sibling
+
+
+#: The properties a cache request can ask for here: UIA property id -> (what it reads of a
+#: FakeElement, the name of the property that gives the cached value).
+CACHEABLE = {
+    30001: ("CurrentBoundingRectangle", "CachedBoundingRectangle"),
+    30003: ("CurrentControlType", "CachedControlType"),
+    30005: ("CurrentName", "CachedName"),
+    30007: ("access_key", "CachedAccessKey"),
+    30010: ("CurrentIsEnabled", "CachedIsEnabled"),
+}
+CACHED_NAMES = {cached: property_id for property_id, (_attribute, cached) in CACHEABLE.items()}
+
+
+class FakeCacheRequest:
+    def __init__(self) -> None:
+        self.properties: list[int] = []
+        self.AutomationElementMode = 1  # AutomationElementMode_Full
+
+    def AddProperty(self, property_id: int) -> None:
+        assert property_id in CACHEABLE, property_id
+        self.properties.append(property_id)
+
+
+class FakeCondition:
+    def __init__(self, kind: str, *parts: Any) -> None:
+        self.kind, self.parts = kind, parts
+
+    def matches(self, element: FakeElement) -> bool:
+        if self.kind == "or":
+            return any(part.matches(element) for part in self.parts)
+        if self.kind == "and":
+            return all(part.matches(element) for part in self.parts)
+        property_id, value = self.parts
+        actual = getattr(element, CACHEABLE[property_id][0])
+        return bool(actual) is value if isinstance(value, bool) else actual == value
+
+    def control_types(self) -> set[int]:
+        if self.kind == "property":
+            return {self.parts[1]} if self.parts[0] == 30003 else set()
+        return set().union(*(part.control_types() for part in self.parts))
+
+
+class FakeCached:
+    """An element as a ...BuildCache call returns it: the properties the request asked for, read at
+    that moment, and a live reference to the program only if the request did not turn it off."""
+
+    def __init__(self, element: FakeElement, request: FakeCacheRequest, automation: "FakeAutomation") -> None:
+        self.element = element
+        self._cached = {property_id: getattr(element, CACHEABLE[property_id][0]) for property_id in request.properties}
+        self._live = request.AutomationElementMode != 0
+        self._automation = automation
+
+    def __getattr__(self, name: str) -> Any:
+        if name in CACHED_NAMES:
+            if CACHED_NAMES[name] not in self._cached:
+                raise OSError(f"{name} is not in the cache")  # UIA_E_PROPERTYNOTCACHED
+            value = self._cached[CACHED_NAMES[name]]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        if not self._live:
+            raise OSError(f"{name}: the element has no live reference")  # UIA_E_NOTSUPPORTED
+        return getattr(self.element, name)
+
+    def FindAllBuildCache(self, scope: int, condition: FakeCondition, request: FakeCacheRequest) -> Any:
+        if not self._live:
+            raise OSError("the element has no live reference")
+        return self._automation.find_all(self.element, scope, condition, request)
+
+
+class FakeElementArray:
+    def __init__(self, elements: list[FakeCached], automation: "FakeAutomation") -> None:
+        self._elements = elements
+        self._automation = automation
+        self.Length = len(elements)
+
+    def GetElement(self, index: int) -> FakeCached:
+        gate = self._automation.element_gate
+        if gate is not None and index >= gate[0]:
+            gate[1].wait(10)  # real time: the caller stops waiting meanwhile
+        return self._elements[index]
+
+
 class FakeAutomation:
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
@@ -3212,10 +3322,19 @@ class FakeAutomation:
         self.build_time: float | None = None
         self.built_at: float | None = None
         self.placeholder: Any = FakeElement(50030, "", box=(1000, 80, 1900, 600))  # an empty document
+        # the search for access keys
+        self.by_handle: dict[int, Any] = {}  # window -> its element (or an exception)
+        self.from_handle: list[int] = []
+        self.focus_queries = 0
+        self.searches: list[SimpleNamespace] = []
+        self.search_result: Any = None  # an exception, or "null" for no array at all, instead of the matches
+        self.find_gate: threading.Event | None = None  # the search waits for it, in real time
+        self.element_gate: tuple[int, threading.Event] | None = None  # reading the element at this index and later waits
         self.ControlViewWalker = SimpleNamespace(
             GetParentElement=lambda element: element.parent,
             GetFirstChildElement=self._first_child,
             GetNextSiblingElement=self._next_sibling,
+            GetParentElementBuildCache=self._parent_cached,
         )
 
     def _first_child(self, element: FakeElement) -> Any:
@@ -3247,6 +3366,50 @@ class FakeAutomation:
 
     def GetFocusedElement(self) -> Any:
         return self._answer(self.focused)
+
+    # ------------------------------------------------------------ the search for access keys
+    def CreateCacheRequest(self) -> FakeCacheRequest:
+        return FakeCacheRequest()
+
+    def CreatePropertyCondition(self, property_id: int, value: Any) -> FakeCondition:
+        # comtypes makes a VARIANT of the Python value: an int is VT_I4 and matches no VT_BOOL property
+        expected = {30003: int, 30010: bool}[property_id]
+        assert type(value) is expected, (property_id, value)
+        return FakeCondition("property", property_id, value)
+
+    def CreateOrCondition(self, first: FakeCondition, second: FakeCondition) -> FakeCondition:
+        return FakeCondition("or", first, second)
+
+    def CreateAndCondition(self, first: FakeCondition, second: FakeCondition) -> FakeCondition:
+        return FakeCondition("and", first, second)
+
+    def ElementFromHandle(self, window: int) -> Any:
+        self.from_handle.append(window)
+        found = self.by_handle.get(window)
+        if isinstance(found, Exception):
+            raise found
+        return FakeCached(found, FakeCacheRequest(), self) if found is not None else None
+
+    def GetFocusedElementBuildCache(self, request: FakeCacheRequest) -> Any:
+        self.focus_queries += 1
+        if isinstance(self.focused, Exception):
+            raise self.focused
+        return FakeCached(self.focused, request, self) if self.focused is not None else None
+
+    def _parent_cached(self, element: FakeCached, request: FakeCacheRequest) -> Any:
+        parent = element.element.parent
+        return FakeCached(parent, request, self) if parent is not None else None
+
+    def find_all(self, root: FakeElement, scope: int, condition: FakeCondition, request: FakeCacheRequest) -> Any:
+        assert scope == 4  # TreeScope_Descendants
+        self.searches.append(SimpleNamespace(root=root, condition=condition, properties=list(request.properties), mode=request.AutomationElementMode))
+        if self.find_gate is not None:
+            self.find_gate.wait(10)  # real time: the caller stops waiting meanwhile
+        if isinstance(self.search_result, Exception):
+            raise self.search_result
+        if self.search_result == "null":
+            return None
+        return FakeElementArray([FakeCached(element, request, self) for element in descendants(root) if condition.matches(element)], self)
 
 
 COMTYPES_CLIENT = '''
@@ -3332,8 +3495,10 @@ def test_uia_falls_back_to_the_first_automation_class(fake, backend, uia):
 def test_uia_is_unavailable_on_a_single_threaded_apartment_thread(fake, backend, uia):
     fake.apartments[threading.get_ident()] = win32.COINIT_APARTMENTTHREADED  # e.g. a GUI thread
     uia.at_point[(1, 1)] = FakeElement(50000, "OK")
+    uia.by_handle[0x100] = save_dialog()
     assert backend.element_at(1, 1) is None
     assert backend.focused_element() is None
+    assert backend.access_key_controls() == []
     assert fake.calls.count("CoInitializeEx") == 1  # not tried again on every click
     assert "comtypes.client" not in sys.modules
 
@@ -3343,6 +3508,7 @@ def test_uia_is_unavailable_without_comtypes(fake, backend, monkeypatch):
     with _as_windows():
         assert backend.element_at(1, 1) is None
         assert backend.focused_element() is None
+        assert backend.access_key_controls() == []
     fake.apartments.clear()
 
 
@@ -3747,6 +3913,210 @@ def test_a_slow_first_answer_from_chromium_is_followed_up_and_forgiven(fake, bac
     assert backend.element_at(1500, 300).name == "送信する"
 
 
+# ------------------------------------------------------------------------- access keys
+def save_dialog() -> FakeElement:
+    """「変更を保存しますか?」 with buttons that have access keys, one without, a disabled one, a
+    check box and a split button, and controls whose access key presses nothing (it moves the
+    focus, or the control type is not one of the four)."""
+    return tree(
+        FakeElement(50032, "メモ帳"),
+        FakeElement(50020, "変更を保存しますか?"),
+        tree(
+            FakeElement(50033, ""),  # a pane around the buttons: the search goes all the way down
+            FakeElement(50000, "保存する(S)", access_key="Alt+S", box=(100, 300, 180, 330)),
+            FakeElement(50000, "保存しない(N)", access_key=" Alt+N ", box=(190, 300, 270, 330)),
+            FakeElement(50000, "キャンセル", box=(280, 300, 360, 330)),
+            FakeElement(50000, "詳細(D)", access_key="Alt+D", enabled=0),
+        ),
+        FakeElement(50002, "次回から確認しない(A)", access_key="Alt+A", box=(100, 340, 300, 360)),
+        FakeElement(50004, "ファイル名(F)", access_key="Alt+F"),
+        FakeElement(50031, "送信", access_key="Alt+O", box=(370, 300, 450, 330)),
+        FakeElement(50013, "すべて(L)", access_key="Alt+L"),  # a radio button
+    )
+
+
+SAVE_DIALOG_CONTROLS = [
+    ("保存する(S)", "Button", "Alt+S", Rect(100, 300, 80, 30)),
+    ("保存しない(N)", "Button", "Alt+N", Rect(190, 300, 80, 30)),
+    ("キャンセル", "Button", "", Rect(280, 300, 80, 30)),
+    ("次回から確認しない(A)", "CheckBox", "Alt+A", Rect(100, 340, 200, 20)),
+    ("送信", "SplitButton", "Alt+O", Rect(370, 300, 80, 30)),
+]
+
+
+def _seen(controls: list[ElementInfo]) -> list[tuple[str, str, str, Rect | None]]:
+    assert all(control.enabled for control in controls)
+    return [(control.name, control.role, control.access_key, control.rect) for control in controls]
+
+
+def _join_access_key_searches() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "hayate-access-keys":
+            thread.join(5)
+
+
+def test_access_keys_come_from_one_cached_search_of_the_foreground_window(fake, backend, uia):
+    window = uia.by_handle[0x100] = save_dialog()
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
+    (search,) = uia.searches
+    assert search.root is window and uia.from_handle == [0x100]
+    assert search.condition.control_types() == set(win_uia.ACCESS_KEY_CONTROL_TYPES) == {50000, 50031, 50002, 50011}
+    assert sorted(search.properties) == [30001, 30003, 30005, 30007, 30010]
+    assert search.mode == 0  # cached properties only: the fake answers no Current... of what was found
+    assert (uia.calls, uia.child_queries, uia.sibling_queries) == (0, 0, 0)  # no look-up beyond the search
+    assert list(fake.apartments) == [threading.get_ident()]  # the search's thread left its apartment
+
+
+def test_access_keys_of_an_open_classic_menu_take_the_place_of_the_window(fake, backend, uia):
+    uia.by_handle[0x100] = save_dialog()
+    fake.add_window(0x300, class_name="#32768", visible=False)  # Windows keeps one around, hidden
+    fake.add_window(0x310, class_name="#32768")
+    uia.by_handle[0x310] = tree(
+        FakeElement(50009, "コンテキスト"),
+        FakeElement(50011, "元に戻す(U)", access_key="U", box=(500, 100, 600, 120)),
+        FakeElement(50011, "切り取り(T)", access_key="T", enabled=0),
+        FakeElement(50038, ""),
+        FakeElement(50011, "貼り付け(P)", access_key="P", box=(500, 140, 600, 160)),
+    )
+    assert _seen(backend.access_key_controls()) == [
+        ("元に戻す(U)", "MenuItem", "U", Rect(500, 100, 100, 20)),
+        ("貼り付け(P)", "MenuItem", "P", Rect(500, 140, 100, 20)),
+    ]
+    assert uia.from_handle == [0x310] and uia.focus_queries == 0  # the menu is known: the focus is not asked
+    fake.windows[0x310].visible = False  # closed
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
+
+
+def test_access_keys_of_a_menu_that_has_the_focus_take_the_place_of_the_window(fake, backend, uia):
+    """The menus of WinUI, Chromium and Office are no "#32768" windows; neither is a menu bar after Alt."""
+    uia.by_handle[0x100] = save_dialog()
+    popup = tree(
+        FakeElement(50009, "メニュー"),
+        FakeElement(50011, "新しいタブ(T)", access_key="T", box=(500, 100, 700, 130)),
+        FakeElement(50011, "新しいウィンドウ(N)", access_key="N", box=(500, 130, 700, 160)),
+    )
+    for focused in (popup.first_child.next_sibling, popup):  # an item of the menu, or the menu itself
+        uia.focused = focused
+        assert [control.name for control in backend.access_key_controls()] == ["新しいタブ(T)", "新しいウィンドウ(N)"]
+        assert uia.searches[-1].root is popup and uia.from_handle == []
+    zoom = tree(FakeElement(50009, "設定など"), FakeElement(50000, "拡大"), FakeElement(50011, "印刷(P)", access_key="P"))
+    uia.focused = zoom.first_child  # Edge has buttons in its menu: the letters still go to the menu
+    assert [control.name for control in backend.access_key_controls()] == ["拡大", "印刷(P)"]
+    bar = tree(
+        FakeElement(50010, "アプリケーション"), FakeElement(50011, "ファイル(F)", access_key="Alt+F"), FakeElement(50011, "編集(E)", access_key="Alt+E")
+    )
+    uia.focused = bar.first_child
+    assert [control.access_key for control in backend.access_key_controls()] == ["Alt+F", "Alt+E"]
+    for focused in (
+        tree(FakeElement(50021, "ツールバー"), FakeElement(50011, "表示")).first_child,  # a menu item outside a menu
+        FakeElement(50011, "どこにも属さない"),
+        tree(FakeElement(50032, "メモ帳"), FakeElement(50000, "保存する(S)")).first_child,
+        None,
+        OSError("no element has the focus"),
+    ):
+        uia.focused = focused
+        assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS, focused
+    assert uia.from_handle == [0x100] * 5
+
+
+def test_access_keys_are_given_up_on_after_the_budget_and_searches_do_not_pile_up(fake, backend, uia, caplog):
+    """A browser with thousands of elements: the caller is about to press a key and does not wait."""
+    caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
+    uia.by_handle[0x100] = save_dialog()
+    uia.find_gate = threading.Event()
+    try:
+        started = time.monotonic()
+        assert backend.access_key_controls() == []
+        assert win_uia.ACCESS_KEY_BUDGET_S - 0.01 <= time.monotonic() - started < 2.0
+        started = time.monotonic()
+        assert backend.access_key_controls() == []  # the first search still runs: no second one beside it
+        assert time.monotonic() - started < win_uia.ACCESS_KEY_BUDGET_S and len(uia.searches) == 1
+    finally:
+        uia.find_gate.set()
+    _join_access_key_searches()
+    uia.find_gate = None
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS  # one that ends in time answers again
+    assert len(uia.searches) == 2 and list(fake.apartments) == [threading.get_ident()]
+    infos = [record.getMessage() for record in caplog.records if record.levelname == "INFO"]
+    assert len(infos) == 2 and "longer than 0.15 s" in infos[0] and "still running" in infos[1]
+    assert "process 4000" in caplog.text and "保存" not in caplog.text
+
+
+def test_access_keys_are_all_or_none_when_the_budget_runs_out_while_they_are_read(fake, backend, uia, caplog):
+    """A part would pass for the whole: a letter of a control not read yet would seem to press nothing."""
+    caplog.set_level(logging.INFO, logger="hayate.desktop.win_uia")
+    uia.by_handle[0x100] = save_dialog()
+    gate = threading.Event()
+    uia.element_gate = (2, gate)  # reading the third element takes long
+    try:
+        controls = backend.access_key_controls()
+    finally:
+        gate.set()
+    _join_access_key_searches()
+    assert controls == [] and "longer than 0.15 s; reporting none" in caplog.text
+    uia.element_gate = None
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
+
+
+def test_access_keys_are_not_asked_of_a_process_that_ui_automation_skips(fake, backend, uia):
+    uia.by_handle[0x100] = save_dialog()
+    uia.focused = OSError("timeout")
+    uia.delay = 1.5
+    assert backend.focused_element() is None
+    assert backend.focused_element() is None  # timed out twice in a row: left alone for a minute
+    assert backend.access_key_controls() == []
+    assert (uia.searches, uia.from_handle, uia.focus_queries) == ([], [], 0)
+    fake.clock.sleep(61)
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
+
+
+def test_access_keys_are_none_when_ui_automation_fails(fake, backend, uia, caplog):
+    caplog.set_level(logging.DEBUG, logger="hayate.desktop.win_uia")
+    for failure in (OSError("element not available"), None):  # the window closed meanwhile
+        uia.by_handle[0x100] = failure
+        assert backend.access_key_controls() == []
+    window = uia.by_handle[0x100] = save_dialog()
+    for failure in (OSError("UIA_E_TIMEOUT"), RuntimeError("COM error"), "null"):  # "null": no matches, no array
+        uia.search_result = failure
+        assert backend.access_key_controls() == []
+    uia.search_result = None
+    window.first_child.next_sibling.first_child.access_key = OSError("property not supported")  # 保存する(S)
+    assert backend.access_key_controls() == []  # the others alone would pass for all of them
+    assert {record.levelname for record in caplog.records} == {"DEBUG"}
+    assert list(fake.apartments) == [threading.get_ident()]
+    window.first_child.next_sibling.first_child.access_key = "Alt+S"
+    assert _seen(backend.access_key_controls()) == SAVE_DIALOG_CONTROLS
+
+
+def test_access_keys_and_names_are_trimmed_and_cut(fake, backend, uia, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="hayate.desktop.win_uia")
+    uia.by_handle[0x100] = tree(
+        FakeElement(50032, "App"),
+        FakeElement(50000, "n" * 300, access_key="  Alt+" + "K" * 50),
+        FakeElement(50000, None, access_key=None, box=(5, 5, 5, 40)),  # no name, no key, no size
+        FakeElement(50011, "Item", access_key=7),
+    )
+    assert _seen(backend.access_key_controls()) == [
+        ("n" * 200, "Button", ("Alt+" + "K" * 50)[:32], Rect(10, 20, 100, 30)),
+        ("", "Button", "", None),
+        ("Item", "MenuItem", "", Rect(10, 20, 100, 30)),
+    ]
+    uia.by_handle[0x100] = tree(FakeElement(50032, "長いページ"), *(FakeElement(50000, f"ボタン {i}") for i in range(300)))
+    assert len(backend.access_key_controls()) == 300
+    monkeypatch.setattr(win_uia, "ACCESS_KEY_LIMIT", 300)
+    assert [control.name for control in backend.access_key_controls()][-1] == "ボタン 299"
+    assert "reporting none" not in caplog.text
+    monkeypatch.setattr(win_uia, "ACCESS_KEY_LIMIT", 299)  # more than are read: all or none, so none
+    assert backend.access_key_controls() == []
+    assert "process 4000 has more than 299 such controls; reporting none" in caplog.text
+
+
+def test_access_keys_need_a_window(fake, backend, uia):
+    uia.by_handle[0x100] = save_dialog()
+    fake.foreground = 0  # e.g. while the lock screen is up
+    assert backend.access_key_controls() == [] and uia.searches == []
+
+
 # -------------------------------------------------------------------------- lifecycle
 def test_close_releases_keys_and_resources_and_can_be_repeated(fake, backend, grabber, uia):
     backend.capture(Rect(0, 0, 2, 2))
@@ -3758,6 +4128,7 @@ def test_close_releases_keys_and_resources_and_can_be_repeated(fake, backend, gr
     backend.close()
     assert not fake.injected_down and grabbed.closed
     assert backend.element_at(1, 1) is None
+    assert backend.access_key_controls() == []
     events = len(fake.timeline)
     backend.close()
     assert len(fake.timeline) == events

@@ -10,8 +10,8 @@ import importlib.util
 import sys
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
-from PySide6.QtCore import QMargins, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QPainter, QPaintEvent
+from PySide6.QtCore import QMargins, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFocusEvent, QGuiApplication, QKeyEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -36,6 +36,7 @@ from ..events import Phase, PhaseChanged, SessionReady, TaskStarted
 from ..selftest import VOICE_PACKAGES
 from . import autostart
 from . import shell_strings as T
+from . import strings as S
 from .hotkeys import HotkeyError, parse_hotkey
 
 if TYPE_CHECKING:
@@ -53,6 +54,102 @@ _HOTKEY_FIELDS = (
 )
 
 
+_MODIFIER_KEYS = frozenset(
+    int(key.value) for key in (
+        Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_Shift, Qt.Key.Key_Meta, Qt.Key.Key_AltGr,
+        Qt.Key.Key_Super_L, Qt.Key.Key_Super_R, Qt.Key.Key_CapsLock, Qt.Key.Key_NumLock, Qt.Key.Key_ScrollLock,
+        Qt.Key.Key_unknown,
+    )
+)
+_QT_KEY_NAMES = {
+    int(key.value): name for key, name in (
+        (Qt.Key.Key_Space, "space"), (Qt.Key.Key_Return, "enter"), (Qt.Key.Key_Enter, "enter"),
+        (Qt.Key.Key_Tab, "tab"), (Qt.Key.Key_Backtab, "tab"), (Qt.Key.Key_Backspace, "backspace"),
+        (Qt.Key.Key_Delete, "delete"), (Qt.Key.Key_Insert, "insert"), (Qt.Key.Key_Home, "home"),
+        (Qt.Key.Key_End, "end"), (Qt.Key.Key_PageUp, "pageup"), (Qt.Key.Key_PageDown, "pagedown"),
+        (Qt.Key.Key_Up, "up"), (Qt.Key.Key_Down, "down"), (Qt.Key.Key_Left, "left"), (Qt.Key.Key_Right, "right"),
+        (Qt.Key.Key_Escape, "esc"), (Qt.Key.Key_Print, "printscreen"), (Qt.Key.Key_Pause, "pause"),
+        (Qt.Key.Key_Menu, "menu"), (Qt.Key.Key_Zenkaku_Hankaku, "hankaku_zenkaku"), (Qt.Key.Key_Henkan, "henkan"),
+        (Qt.Key.Key_Muhenkan, "muhenkan"), (Qt.Key.Key_Hiragana_Katakana, "kana"),
+    )
+}
+#: Windows virtual-key codes of the named keys (what the key is, whatever the keyboard layout makes of it)
+_VK_NAMES = {
+    0x20: "space", 0x0D: "enter", 0x09: "tab", 0x08: "backspace", 0x2E: "delete", 0x2D: "insert", 0x24: "home",
+    0x23: "end", 0x21: "pageup", 0x22: "pagedown", 0x26: "up", 0x28: "down", 0x25: "left", 0x27: "right",
+    0x1B: "esc", 0x2C: "printscreen", 0x13: "pause", 0x5D: "menu", 0xF3: "hankaku_zenkaku", 0xF4: "hankaku_zenkaku",
+    0x19: "hankaku_zenkaku", 0x1C: "henkan", 0x1D: "muhenkan", 0x15: "kana",
+}
+
+
+def _key_name(event: QKeyEvent) -> str | None:
+    """The name of the main key of a key press ("k", "f5", "space"), or None for a modifier alone."""
+    key = event.key()
+    if key in _MODIFIER_KEYS:
+        return None
+    if sys.platform == "win32":  # Shift+1 is "!" to Qt; the virtual key is still the 1 key
+        vk = event.nativeVirtualKey()
+        if 0x41 <= vk <= 0x5A or 0x30 <= vk <= 0x39:
+            return chr(vk).lower()
+        if 0x70 <= vk <= 0x87:
+            return f"f{vk - 0x6F}"
+        if vk in _VK_NAMES:
+            return _VK_NAMES[vk]
+    if int(Qt.Key.Key_A.value) <= key <= int(Qt.Key.Key_Z.value) or int(Qt.Key.Key_0.value) <= key <= int(Qt.Key.Key_9.value):
+        return chr(key).lower()
+    if int(Qt.Key.Key_F1.value) <= key <= int(Qt.Key.Key_F24.value):
+        return f"f{key - int(Qt.Key.Key_F1.value) + 1}"
+    return _QT_KEY_NAMES.get(key)
+
+
+def pressed_combo(event: QKeyEvent) -> str | None:
+    """"ctrl+alt+k" for a key pressed together with Ctrl, Alt or Win; None for anything else."""
+    held = event.modifiers()
+    modifiers = [
+        name for flag, name in (
+            (Qt.KeyboardModifier.ControlModifier, "ctrl"), (Qt.KeyboardModifier.AltModifier, "alt"),
+            (Qt.KeyboardModifier.ShiftModifier, "shift"), (Qt.KeyboardModifier.MetaModifier, "win"),
+        ) if held & flag
+    ]
+    if not any(name != "shift" for name in modifiers):
+        return None  # plain typing (the name of a key, for those who prefer to type it)
+    key = _key_name(event)
+    return "+".join([*modifiers, key]) if key else None
+
+
+class HotkeyField(QLineEdit):
+    """A hot key is set by pressing it; typing its name and pressing Enter works as well."""
+
+    captured = Signal()  # a combination was pressed: it is the text now
+    capture_started = Signal()  # the field has the keyboard and waits for a combination
+    capture_ended = Signal()
+
+    def __init__(self, text: str = "", parent: QWidget | None = None):
+        super().__init__(text, parent)
+        # Key names are typed in Latin letters: with the Japanese input method on they
+        # would come out full-width or as kana.
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
+        self.setPlaceholderText(S.HOTKEY_CAPTURE)
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        super().focusInEvent(event)
+        self.clear()  # "キーを押してください" shows; leaving without a key brings the old one back
+        self.capture_started.emit()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        super().focusOutEvent(event)
+        self.capture_ended.emit()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        combo = pressed_combo(event)
+        if combo is None:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+        self.setText(combo)
+        self.captured.emit()
+
+
 class SettingsHost(Protocol):
     """What the settings window needs from the app shell."""
 
@@ -63,6 +160,10 @@ class SettingsHost(Protocol):
         """Re-register a hot key and store it; False (nothing changed) when it cannot be used."""
 
     def hotkeys_supported(self) -> bool: ...
+
+    # Optional (looked up with getattr): ``hotkey_registered(field) -> bool``, is that hot key
+    # held by the app right now; ``voice_problem() -> str``, why the voice input could not be
+    # created although its packages are installed.
 
     def border_available(self) -> bool:
         """Can the screen border be shown? (Only when it stays out of Claude's screenshots.)"""
@@ -298,7 +399,10 @@ class SettingsDialog(QWidget):
         settings = self._store.get()
         missing = missing_voice_packages()
         self.voice_missing.setVisible(bool(missing))
-        self.voice_command.setVisible(bool(missing))
+        self.voice_command.setVisible(bool(missing) and bool(self.voice_command.text()))
+        problem = self._voice_problem(settings.voice_enabled, missing)
+        self.voice_problem.setText(problem)
+        self.voice_problem.setVisible(bool(problem))
         self.voice_enabled.setEnabled(not missing)
         self.voice_enabled.setChecked(settings.voice_enabled and not missing)
         self.voice_auto_send.setEnabled(voice is not None)
@@ -358,7 +462,7 @@ class SettingsDialog(QWidget):
             else:
                 tone, text = "warn", T.ACCOUNT_NOT_PLAN
             template = T.ACCOUNT_DETAILS_CLI if session.cli_version else T.ACCOUNT_DETAILS
-            details = template.format(model=session.model, version=session.cli_version)
+            details = template.format(model=S.model_name(session.model), version=session.cli_version)
         self.account_dot.set_tone(tone)
         self.account_state.setText(text)
         _set_tone(self.account_state, "warn" if tone == "warn" else "")
@@ -478,18 +582,19 @@ class SettingsDialog(QWidget):
     def _controls_tab(self, settings: Settings) -> QWidget:
         page, layout = _page()
         supported = self._host.hotkeys_supported()
-        self.hotkey_edits: dict[str, QLineEdit] = {}
+        self.hotkey_edits: dict[str, HotkeyField] = {}
         self.hotkey_notes: dict[str, QLabel] = {}
+        self._hotkey_note_texts: dict[str, str] = {}
         for field, title, note in _HOTKEY_FIELDS:
             layout.addWidget(QLabel(title))
             row = QHBoxLayout()
             row.setSpacing(8)
-            edit = QLineEdit(self._hotkey_label(getattr(settings, field)))
-            # Key names are typed in Latin letters: with the Japanese input method on they
-            # would come out full-width or as kana.
-            edit.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
+            edit = HotkeyField(self._hotkey_label(getattr(settings, field)))
             edit.setEnabled(supported)
             edit.returnPressed.connect(lambda field=field: self._apply_hotkey(field))
+            edit.captured.connect(lambda field=field: self._apply_hotkey(field))
+            edit.capture_started.connect(lambda field=field: self._capture_started(field))
+            edit.capture_ended.connect(lambda field=field: self._capture_ended(field))
             button = _button(T.HOTKEY_APPLY, lambda field=field: self._apply_hotkey(field))
             button.setEnabled(supported)
             row.addWidget(edit, 1)
@@ -497,6 +602,7 @@ class SettingsDialog(QWidget):
             layout.addLayout(row)
             self.hotkey_edits[field] = edit
             self.hotkey_notes[field] = _note(note)
+            self._hotkey_note_texts[field] = note
             layout.addWidget(self.hotkey_notes[field])
             layout.addSpacing(4)
         if not supported:
@@ -529,6 +635,33 @@ class SettingsDialog(QWidget):
             return parse_hotkey(combo).text
         except HotkeyError:
             return ""
+
+    def _hotkey_registered(self, field: str) -> bool:
+        """Is this hot key held by the app now? Then pressing it reaches the app, not the field."""
+        ask = getattr(self._host, "hotkey_registered", None)
+        if callable(ask):
+            return bool(ask(field))
+        if not self._host.hotkeys_supported():
+            return False
+        return field != "hotkey_talk" or self._host.current_voice() is not None
+
+    def _capture_started(self, field: str) -> None:
+        note = self.hotkey_notes[field]
+        if self._hotkey_registered(field):
+            label = self._hotkey_label(getattr(self._store.get(), field))
+            note.setText(S.HOTKEY_CAPTURE_REGISTERED.format(keys=label))
+        else:
+            note.setText(S.HOTKEY_CAPTURE_NOTE)
+        _set_tone(note, "")
+
+    def _capture_ended(self, field: str) -> None:
+        edit, note = self.hotkey_edits[field], self.hotkey_notes[field]
+        if not edit.text().strip():
+            edit.setText(self._hotkey_label(getattr(self._store.get(), field)))  # left without a key: unchanged
+        if note.text() in (S.HOTKEY_CAPTURE_NOTE, S.HOTKEY_CAPTURE_REGISTERED.format(
+                keys=self._hotkey_label(getattr(self._store.get(), field)))):
+            note.setText(self._hotkey_note_texts[field])
+            _set_tone(note, "")
 
     def _apply_hotkey(self, field: str) -> None:
         edit, note = self.hotkey_edits[field], self.hotkey_notes[field]
@@ -573,10 +706,13 @@ class SettingsDialog(QWidget):
     def _voice_tab(self, settings: Settings) -> QWidget:
         page, layout = _page()
         self.voice_missing = _note(T.VOICE_MISSING)
-        self.voice_command = QLineEdit(T.VOICE_INSTALL_COMMAND)
+        self.voice_command = QLineEdit(getattr(T, "VOICE_INSTALL_COMMAND", ""))
         self.voice_command.setReadOnly(True)  # selectable, so the command can be copied
         layout.addWidget(self.voice_missing)
         layout.addWidget(self.voice_command)
+        self.voice_problem = _note()  # installed, but it would not load
+        _set_tone(self.voice_problem, "warn")
+        layout.addWidget(self.voice_problem)
 
         self.voice_enabled = QCheckBox(T.VOICE_ENABLED)
         self.voice_enabled.clicked.connect(self._apply_voice_enabled)
@@ -616,6 +752,14 @@ class SettingsDialog(QWidget):
         layout.addStretch(1)
         layout.addWidget(_note(T.VOICE_PRIVACY))
         return page
+
+    def _voice_problem(self, enabled: bool, missing: list[str]) -> str:
+        """Plain words for voice input that is switched on and installed, but could not be started."""
+        if not enabled or missing or self._voice is not None:
+            return ""
+        ask = getattr(self._host, "voice_problem", None)
+        reason = ask() if callable(ask) else ""
+        return reason or S.VOICE_CANNOT_LOAD
 
     def _voice_connections(self, voice: "VoiceInput") -> list[tuple[Any, Callable[..., None]]]:
         return [
@@ -667,7 +811,8 @@ class SettingsDialog(QWidget):
         voice = self._voice
         state = voice.state if voice is not None else "off"
         if voice is None:
-            self.voice_state.setText(T.VOICE_OFF_NOTE)
+            enabled = self._store.get().voice_enabled and not missing_voice_packages()
+            self.voice_state.setText(S.VOICE_NOT_LOADED if enabled else T.VOICE_OFF_NOTE)
         else:
             self.voice_state.setText(T.VOICE_STATE.get(state, state).format(percent=self._voice_percent))
         self.voice_state.setEnabled(voice is not None)

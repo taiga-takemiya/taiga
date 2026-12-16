@@ -96,6 +96,16 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(ARCHIVE[: len(ARCHIVE) // 2])
             self.wfile.flush()
             self.connection.shutdown(socket.SHUT_RDWR)
+        elif self.path == "/flaky":  # hangs up halfway while flaky_left > 0, then serves the archive
+            server.flaky_left -= 1
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(ARCHIVE)))
+            self.end_headers()
+            self.wfile.write(ARCHIVE if server.flaky_left < 0 else ARCHIVE[: len(ARCHIVE) // 2])
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+        elif self.path in ("/busy", "/proxy-auth"):
+            self.send_error(503 if self.path == "/busy" else 407)
         elif self.path == "/stalled":  # sends a little and then nothing
             self.send_response(200)
             self.send_header("Content-Length", str(len(ARCHIVE)))
@@ -135,6 +145,7 @@ class _Server(ThreadingHTTPServer):
         self.requests: list[str] = []
         self.agents: list[str] = []
         self.release = threading.Event()
+        self.flaky_left = 0
         self.pages: dict[str, bytes] = {
             "/model.tar.bz2": ARCHIVE,
             "/incomplete.tar.bz2": build_archive(leave_out="decoder-epoch-99-avg-1.int8.onnx"),
@@ -161,6 +172,7 @@ def server():
 def small_model(monkeypatch):
     monkeypatch.setattr(models, "FILES", SMALL_FILES)
     monkeypatch.setattr(models, "TOKENS", SMALL_FILES[3])
+    monkeypatch.setattr(models, "RETRY_PAUSES", (0.0, 0.0))  # the retries without their waits
 
 
 @pytest.fixture
@@ -293,6 +305,125 @@ def test_stalled_connection_times_out(server, dest):
     assert failure.value.kind == "network"
     assert time.monotonic() - started < 5
     assert_nothing_left(dest)
+
+
+def test_a_dropped_connection_is_retried(server, dest):
+    """A Wi-Fi drop at 90 % of a 713 MB download: it starts over by itself instead of failing."""
+    server.flaky_left = 2  # two attempts break off, the third one succeeds
+    before = server.requests.count("/flaky")
+    seen = fetch(server, dest, "/flaky")
+    assert models.is_installed(dest)
+    assert server.requests.count("/flaky") - before == 3
+    assert seen[-1] == 1.0 and seen.count(0.0) == 2  # the progress started over for each new attempt
+
+
+def test_retries_end_after_two_more_attempts(server, dest):
+    server.flaky_left = 10
+    before = server.requests.count("/flaky")
+    with pytest.raises(ModelError) as failure:
+        fetch(server, dest, "/flaky")
+    assert failure.value.kind == "network" and str(failure.value) == models.MSG_INTERRUPTED
+    assert server.requests.count("/flaky") - before == 3
+    assert_nothing_left(dest)
+
+
+def test_a_busy_server_is_retried_but_a_missing_file_is_not(server, dest):
+    before = list(server.requests)
+    with pytest.raises(ModelError) as failure:
+        fetch(server, dest, "/busy")
+    assert failure.value.kind == "http" and "503" in str(failure.value)
+    with pytest.raises(ModelError):
+        fetch(server, dest, "/gone")
+    with pytest.raises(ModelError):
+        fetch(server, dest, "/portal")  # damaged data comes again the same way
+    added = server.requests[len(before):]
+    assert (added.count("/busy"), added.count("/gone"), added.count("/portal")) == (3, 1, 1)
+
+
+def test_the_pause_before_a_retry_ends_at_once_on_cancel(server, dest, monkeypatch):
+    monkeypatch.setattr(models, "RETRY_PAUSES", (30.0, 30.0))
+    server.flaky_left = 1
+    cancel = threading.Event()
+    seen: list[float] = []
+
+    def progress(fraction: float) -> None:
+        seen.append(fraction)
+
+    timer = threading.Timer(0.5, cancel.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(ModelError) as failure:
+            models.download(progress, cancel.is_set, url=server.url("/flaky"), dest=dest)
+    finally:
+        timer.cancel()
+    assert failure.value.kind == "cancelled"
+    assert time.monotonic() - started < 5  # not the 30 s pause
+    assert_nothing_left(dest)
+
+
+def test_a_proxy_that_wants_a_password_is_named(server, dest):
+    before = server.requests.count("/proxy-auth")
+    with pytest.raises(ModelError) as failure:
+        fetch(server, dest, "/proxy-auth")
+    assert failure.value.kind == "proxy" and str(failure.value) == models.MSG_PROXY
+    assert server.requests.count("/proxy-auth") - before == 1  # waiting will not help: no retry
+
+
+def test_a_proxy_that_wants_a_password_for_https_is_named(dest, monkeypatch):
+    """The real archive is https: the proxy refuses the tunnel (CONNECT), which urllib reports as URLError."""
+    import urllib.request
+
+    seen: list[bytes] = []
+    proxy = socket.socket()
+    proxy.bind(("127.0.0.1", 0))
+    proxy.listen(5)
+
+    def answer() -> None:
+        while True:
+            try:
+                conn, _ = proxy.accept()
+            except OSError:
+                return
+            with conn:
+                data = b""
+                while b"\r\n\r\n" not in data and (chunk := conn.recv(4096)):
+                    data += chunk
+                seen.append(data.split(b"\r\n", 1)[0])
+                conn.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=answer, daemon=True).start()
+    address = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+    # Only this local fake proxy is used: nothing leaves the machine.
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({"https": address, "http": address})))
+    try:
+        with pytest.raises(ModelError) as failure:
+            models.download(lambda _f: None, never, url="https://example.invalid/model.tar.bz2", dest=dest, timeout=5)
+    finally:
+        proxy.close()
+    assert failure.value.kind == "proxy" and str(failure.value) == models.MSG_PROXY
+    assert seen == [b"CONNECT example.invalid:443 HTTP/1.1"]  # asked once, not retried
+    assert_nothing_left(dest)
+
+
+def test_the_pc_is_kept_awake_while_downloading(server, dest, monkeypatch):
+    calls: list[int] = []
+    monkeypatch.setattr(models, "_set_execution_state", lambda flags: calls.append(flags) or True)
+    fetch(server, dest)
+    assert calls == [models.ES_CONTINUOUS | models.ES_SYSTEM_REQUIRED, models.ES_CONTINUOUS]  # and given back after
+    calls.clear()
+    with pytest.raises(ModelError):
+        fetch(server, dest / "other", "/gone")
+    assert calls == [models.ES_CONTINUOUS | models.ES_SYSTEM_REQUIRED, models.ES_CONTINUOUS]  # also after a failure
+    calls.clear()
+    fetch(server, dest)  # already there: nothing to keep awake for
+    assert calls == []
+
+
+def test_keeping_awake_is_harmless_off_windows():
+    if os.name == "nt":
+        pytest.skip("off Windows only")
+    assert models._set_execution_state(models.ES_CONTINUOUS) is False
 
 
 def test_no_network(dest):

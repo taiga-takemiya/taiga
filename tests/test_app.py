@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 
 import hayate.__main__ as cli
 from hayate import __version__, logsetup
 from hayate import app as app_module
 from hayate.app import HayateApp, Parts, instance_lock
-from hayate.config import SettingsStore
+from hayate.config import Settings, SettingsStore
 from hayate.desktop.fake import FakeBackend
 from hayate.events import (
     AssistantText,
@@ -32,7 +35,7 @@ from hayate.ui import native
 from hayate.ui import settings_dialog as sd
 from hayate.ui import shell_strings as T
 from hayate.ui.bridge import ExclusionProbe
-from hayate.ui.hotkeys import HotkeyManager
+from hayate.ui.hotkeys import HotkeyManager, parse_hotkey
 
 on_windows = sys.platform == "win32"
 
@@ -244,6 +247,35 @@ def notices(panel: FakePanel) -> list[Notice]:
     return [event for event in panel.events if isinstance(event, Notice)]
 
 
+def take_hotkey(system: FakeSystem, combo: str) -> None:
+    """Another program holds ``combo``."""
+    hotkey = parse_hotkey(combo)
+    system.registered[1000 + len(system.registered)] = (hotkey.modifiers, hotkey.vk)
+
+
+class FakeTrayIcon:
+    """Stands in for the QSystemTrayIcon of a desktop with a notification area: records the balloons."""
+
+    def __init__(self):
+        self.messages: list[tuple[str, str, object]] = []
+
+    def showMessage(self, title, text, icon, msecs):  # noqa: N802 (Qt name)
+        self.messages.append((title, text, icon))
+
+    def setToolTip(self, text):  # noqa: N802 (Qt name)
+        pass
+
+    def hide(self):
+        pass
+
+
+def with_tray_icon(shell: HayateApp, monkeypatch) -> FakeTrayIcon:
+    icon = FakeTrayIcon()
+    shell.tray._icon = icon
+    monkeypatch.setattr(QSystemTrayIcon, "supportsMessages", staticmethod(lambda: True))
+    return icon
+
+
 def in_background(qtbot, fn):
     result = {}
 
@@ -413,6 +445,68 @@ def test_a_taken_hot_key_is_announced_once_at_start(world):
     assert "Ctrl+Alt+Space" in notice.message and "Ctrl+Alt+V" in notice.message
 
 
+def test_a_taken_hot_key_at_a_hidden_start_is_told_by_the_tray(world, monkeypatch):
+    """Started with Windows (--hidden): the panel stays away, so the warning comes as a tray balloon."""
+    world.system.refuse_all = True
+    shell = world.build(hidden=True, first_run_done=True)
+    icon = with_tray_icon(shell, monkeypatch)
+    shell.start()
+    assert not shell.panel.isVisible()  # the tray icon is the way in
+    ((title, text, kind),) = icon.messages
+    assert title == T.APP_TITLE and kind == QSystemTrayIcon.MessageIcon.Warning
+    assert "Ctrl+Alt+Space" in text and "Ctrl+Alt+V" in text
+    assert [n.message for n in notices(shell.panel)] == [text]  # it also waits in the panel
+    shell.tray.message_clicked.emit()  # a click on the balloon opens the panel
+    assert shell.panel.isVisible() and shell.panel.calls[-1] == "summon"
+
+
+def test_no_balloon_while_the_panel_is_in_sight(world, monkeypatch):
+    world.system.refuse_all = True
+    shell = world.build(first_run_done=True)
+    icon = with_tray_icon(shell, monkeypatch)
+    shell.start()
+    assert shell.panel.isVisible()
+    assert icon.messages == [] and len(notices(shell.panel)) == 1
+
+
+def test_agent_warnings_reach_the_user_while_the_panel_is_hidden(world, monkeypatch):
+    shell = world.build(hidden=True, first_run_done=True)
+    icon = with_tray_icon(shell, monkeypatch)
+    shell.start()
+    shell.bridge(Notice("info", "サインイン画面を開きました。"))
+    assert icon.messages == []  # information can wait in the panel
+    shell.bridge(Notice("warn", "サインインの有効期限まであと2日です。"))
+    assert [text for _title, text, _kind in icon.messages] == ["サインインの有効期限まであと2日です。"]
+    assert not shell.panel.isVisible()
+
+
+def test_without_a_tray_a_warning_shows_the_hidden_panel(world, monkeypatch):
+    take_hotkey(world.system, "ctrl+alt+v")  # the summon key works, so the panel starts hidden
+    shell = world.build(hidden=True, first_run_done=True)
+    monkeypatch.setattr(shell.tray, "_icon", None)  # a desktop without a notification area
+    shell.start()
+    assert shell.hotkeys.registered("summon") is not None and shell.hotkeys.registered("talk") is None
+    (notice,) = notices(shell.panel)
+    assert "Ctrl+Alt+V" in notice.message
+    assert shell.panel.isVisible()  # shown so that the warning is seen ...
+    assert "summon" not in shell.panel.calls  # ... without taking the keyboard
+
+
+def test_turning_voice_on_tells_when_the_talk_key_is_taken(world):
+    shell = world.started(voice_enabled=False, first_run_done=True)
+    shell.apply_settings(voice_enabled=True)
+    assert shell.hotkeys.registered("talk") == "ctrl+alt+v"
+    assert notices(shell.panel) == []  # free: nothing to say
+    shell.apply_settings(voice_enabled=False)
+
+    take_hotkey(world.system, "ctrl+alt+v")
+    shell.apply_settings(voice_enabled=True)
+    assert shell.voice is not None and shell.hotkeys.registered("talk") is None
+    (notice,) = notices(shell.panel)
+    assert notice.level == "warn"
+    assert "Ctrl+Alt+V" in notice.message and "Ctrl+Alt+Space" not in notice.message
+
+
 def test_changing_a_hot_key_registers_and_stores_it(world):
     shell = world.started()
     assert shell.hotkeys_supported()
@@ -504,10 +598,112 @@ def test_the_app_works_without_the_voice_packages(world):
     assert other.voice is None
 
 
+class TalkMic:
+    """A microphone that has heard 0.4 s of speech."""
+
+    def __init__(self, device):
+        np = pytest.importorskip("numpy")
+        t = np.arange(int(0.4 * 16000)) / 16000
+        self.audio = (0.14 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+        self.level = 0.3
+        self.seconds_since_block = 0.0
+
+    def start(self):
+        pass
+
+    def snapshot(self):
+        return self.audio, 16000
+
+    def stop(self):
+        return self.snapshot()
+
+    def close(self):
+        pass
+
+
+class SaysDelete:
+    def transcribe(self, samples, rate):
+        return "フォルダーの古いファイルを全部削除して"
+
+
+class ModelThere:
+    @staticmethod
+    def is_installed():
+        return True
+
+
+def test_holding_the_talk_key_past_the_limit_sends_nothing(world, qtbot, monkeypatch):
+    """With the real panel and voice input: cut at the time limit while the key is held, the words wait."""
+    from hayate.voice import endpoint
+    from hayate.voice.controller import MSG_CUT, VoiceInput
+
+    monkeypatch.setattr(endpoint, "MAX_SECONDS", 0.3)  # instead of 30 s
+    world.parts_panel = app_module._make_panel
+    world._voice = lambda store, parent: VoiceInput(
+        store, parent, recorder_factory=TalkMic, recognizer_factory=SaysDelete, model_files=ModelThere(),
+    )
+    shell = world.started(first_run_done=True)
+    voice, panel = shell.voice, shell.panel
+    qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
+    shell._on_hotkey_pressed("talk")
+    assert voice.state == "listening"
+    qtbot.waitUntil(lambda: panel._notice.message() == MSG_CUT.format(seconds="0.3"), timeout=5000)
+    assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"  # in the field ...
+    assert not any(call[0] == "submit" for call in shell.controller.calls if isinstance(call, tuple))  # ... not sent
+    shell._on_hotkey_released("talk")  # the key comes up later: still nothing is sent
+    qtbot.wait(100)
+    assert not any(call[0] == "submit" for call in shell.controller.calls if isinstance(call, tuple))
+    assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"
+
+
 def test_voice_is_not_created_when_switched_off(world):
     shell = world.started(voice_enabled=False)
     assert world.voices == [] and shell.voice is None
     assert shell.hotkeys.registered("talk") is None
+
+
+# ============================================================== settings file
+def write_settings(path: Path, **raw) -> None:
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+
+def test_wrong_types_in_the_settings_file_fall_back_field_by_field(tmp_path, caplog):
+    """A hand edit or another version wrote values of the wrong type: each such field gets its default."""
+    path = tmp_path / "settings.json"
+    write_settings(
+        path, model="opus", max_steps="80", keep_context_minutes=True, voice_enabled="yes", blocked_windows="銀行",
+        panel_pos=[True, 5], hotkey_summon=7, compact_while_working=None,
+    )
+    with caplog.at_level(logging.INFO, logger="hayate.config"):
+        settings = SettingsStore(path).get()
+    assert settings.model == "opus"  # what is valid stays
+    defaults = Settings()
+    for name in ("max_steps", "keep_context_minutes", "voice_enabled", "blocked_windows", "panel_pos", "hotkey_summon",
+                 "compact_while_working"):
+        assert getattr(settings, name) == getattr(defaults, name), name
+        assert name in caplog.text, name  # each fallback is logged by name ...
+    assert "銀行" not in caplog.text and "yes" not in caplog.text  # ... never with the value
+    assert "model" not in caplog.text
+
+
+@pytest.mark.parametrize(("stored", "loaded"), [
+    (1, "1"), (0, "0"), ("2", "2"), ("02", "2"), ("auto", "auto"),
+    (-1, "auto"), (True, "auto"), (1.0, "auto"), ("²", "auto"), ("１", "auto"), ("x", "auto"), ([1], "auto"), (None, "auto"),
+])
+def test_the_monitor_setting_is_always_auto_or_a_plain_number(tmp_path, stored, loaded):
+    path = tmp_path / "settings.json"
+    write_settings(path, target_monitor=stored)
+    assert SettingsStore(path).get().target_monitor == loaded
+
+
+def test_the_settings_window_opens_with_a_number_as_the_monitor(world):
+    write_settings(world.store.path, target_monitor=1, first_run_done=True)  # e.g. edited by hand
+    world.store = SettingsStore(world.store.path)
+    shell = world.started()
+    shell.open_settings()
+    dialog = shell.settings_dialog
+    assert dialog is not None and dialog.isVisible()
+    assert dialog.target_monitor.currentData() == "1"
 
 
 # ========================================================== tray, panel, windows
@@ -608,6 +804,23 @@ def test_settings_stay_closed_while_a_request_runs(world):
     shell.open_selftest()
     assert shell.settings_dialog is None
     assert [n.message for n in notices(shell.panel)] == [T.SETTINGS_WHILE_BUSY] * 2
+
+
+def test_the_tray_menu_says_why_settings_cannot_open_during_a_request(world):
+    """The answer appears where the user clicked: the tray items are greyed out with the reason."""
+    shell = world.started(first_run_done=True)
+    tray = shell.tray
+    shell.panel.is_busy = True
+    tray.menu.aboutToShow.emit()
+    assert not tray.settings_action.isEnabled() and not tray.selftest_action.isEnabled()
+    assert tray.settings_action.text() == T.TRAY_SETTINGS_BUSY
+    assert tray.selftest_action.text() == T.TRAY_SELFTEST_BUSY
+    assert tray.quit_action.isEnabled() and tray.toggle_action.isEnabled()
+
+    shell.panel.is_busy = False
+    tray.menu.aboutToShow.emit()
+    assert tray.settings_action.isEnabled() and tray.settings_action.text() == T.TRAY_SETTINGS
+    assert tray.selftest_action.isEnabled() and tray.selftest_action.text() == T.TRAY_SELFTEST
 
 
 def test_the_settings_window_changes_things_through_the_app(world):
@@ -839,6 +1052,19 @@ def test_quit_shuts_everything_down(world, qtbot, monkeypatch):
     assert not shell.settings_dialog.isVisible()
 
 
+def test_quitting_stops_the_agent_before_anything_else(world, monkeypatch):
+    """The agent must not go on clicking while the panel is gone and the voice input still shuts down."""
+    monkeypatch.setattr(QApplication.instance(), "quit", lambda: None, raising=False)
+    shell = world.started()
+    timeline: list[str] = []
+    shell.controller.stop = lambda: timeline.append("agent stopped")
+    shell.controller.shutdown = lambda: timeline.append("agent joined")
+    world.voices[0].shutdown = lambda: timeline.append("voice shut down")
+    shell.panel.hide = lambda: timeline.append("panel hidden")
+    shell.tray.quit_requested.emit()
+    assert timeline == ["agent stopped", "panel hidden", "voice shut down", "agent joined"]
+
+
 def test_panel_quit_request_and_application_exit_both_shut_down(world, monkeypatch):
     monkeypatch.setattr(QApplication.instance(), "quit", lambda: None, raising=False)
     first = world.started()
@@ -913,15 +1139,134 @@ def test_main_runs_and_can_run_again(main_world):
     assert log_text.count("started") == 2 and "shutting down" in log_text
 
 
-def test_main_refuses_a_second_instance(main_world):
-    held = instance_lock()
-    assert held is not None
+def nearly_full_log(home: Path) -> Path:
+    """The running Hayate's log, one record away from being rotated."""
+    path = home / "logs" / "hayate.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x" * (logsetup.MAX_BYTES - 10), encoding="utf-8")
+    return path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+#: A second start of Hayate in its own process, as from the Start menu; a message box is printed instead.
+SECOND_START = (
+    "import sys\n"
+    "from hayate import app\n"
+    "app._message_box = lambda text, detail='': print('BOX', text, detail, flush=True)\n"
+    "sys.exit(app.main(sys.argv[1:]))\n"
+)
+
+
+def start_again(home: Path, *args: str) -> subprocess.Popen:
+    env = {**os.environ, "HAYATE_HOME": str(home), "QT_QPA_PLATFORM": "offscreen"}
+    return subprocess.Popen(
+        [sys.executable, "-c", SECOND_START, *args], cwd=ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+    )
+
+
+def test_a_second_start_brings_the_running_panel_forward(world, qtbot):
+    """Started again (Start menu, desktop icon) while Hayate runs in the tray: its panel comes forward, no box."""
+    held = instance_lock()  # the running Hayate ...
+    server = app_module.InstanceServer(app_module.instance_name())  # ... and its summon channel
+    summoned = []
+    server.summoned.connect(lambda: summoned.append(threading.get_ident()))
+    log_file = nearly_full_log(world.home)
     try:
+        assert server.listening
+        child = start_again(world.home)
+        qtbot.waitUntil(lambda: child.poll() is not None, timeout=60000)
+    finally:
+        server.close()
+        held.unlock()
+    out, err = child.communicate()
+    assert child.returncode == 0, err
+    assert "BOX" not in out  # no box
+    assert summoned == [threading.get_ident()]  # handled on the running one's GUI thread
+    # The second process never touched the running one's log: not rotated, nothing written, no crash file.
+    assert sorted(path.name for path in log_file.parent.iterdir()) == ["hayate.log"]
+    assert log_file.read_text(encoding="utf-8") == "x" * (logsetup.MAX_BYTES - 10)
+
+
+def test_a_second_start_explains_itself_when_the_running_one_does_not_answer(main_world):
+    held = instance_lock()  # e.g. a Hayate of an older version, without the summon channel
+    log_file = nearly_full_log(main_world.home)
+    try:
+        assert app_module.main(["--hidden"]) == 0  # started with Windows while it runs: nothing to say
+        assert main_world.messages == []
         assert app_module.main([]) == 0
     finally:
         held.unlock()
-    assert main_world.made == []  # nothing was built
-    assert main_world.messages == [(T.ALREADY_RUNNING, T.ALREADY_RUNNING_HINT)]
+    assert main_world.made == []
+    ((text, detail),) = main_world.messages
+    assert text == T.ALREADY_RUNNING
+    assert "Ctrl+Alt+Space" in detail and "^" in detail  # the summon key, and where Windows 11 hides the icon
+    assert sorted(path.name for path in log_file.parent.iterdir()) == ["hayate.log"]
+
+
+def test_the_running_app_answers_a_second_start(main_world, monkeypatch):
+    """End to end: main() listens for a second start and brings its panel forward."""
+    main_world.store.update(first_run_done=True)  # so that start() itself does not summon
+    children: list[subprocess.Popen] = []
+    # Started (the channel is open by then): start Hayate again, and keep running until that one has ended.
+    monkeypatch.setattr(FakeController, "start", lambda self: children.append(start_again(main_world.home)))
+    started = time.monotonic()
+
+    def check():
+        if children and (children[0].poll() is not None or time.monotonic() - started > 60):
+            main_world.made[0].quit()
+
+    poll = QTimer()
+    poll.setInterval(20)
+    poll.timeout.connect(check)
+    poll.start()
+    try:
+        assert app_module.main([]) == 0
+    finally:
+        poll.stop()
+    assert time.monotonic() - started < 60
+    out, err = children[0].communicate()
+    assert children[0].returncode == 0, err
+    assert "BOX" not in out
+    (shell,) = main_world.made
+    assert shell.panel.calls.count("summon") == 1
+
+
+def test_a_lock_that_cannot_be_written_is_not_called_already_running(main_world, monkeypatch):
+    """A full disk or a folder without write permission: say what it is, and leave cleanly."""
+    blocker = main_world.home / "blocker"
+    blocker.write_text("a file where a folder should be", encoding="utf-8")
+    monkeypatch.setattr(app_module, "LOCK_NAME", "blocker/hayate.lock")  # writing the lock fails, as on a full disk
+    assert app_module.main([]) == 1
+    assert main_world.made == []
+    ((text, detail),) = main_world.messages
+    assert text == T.START_FAILED and detail == T.LOCK_FAILED_HINT.format(path=blocker)
+    assert not (main_world.home / "logs").exists()  # nothing was written there either
+
+
+def test_the_lock_tells_a_running_hayate_from_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(app_module.InstanceLockError) as failed:
+        instance_lock(blocker / "hayate.lock")
+    assert failed.value.folder == blocker
+    monkeypatch.setenv("HAYATE_HOME", str(blocker / "home"))  # the app folder itself cannot be made
+    with pytest.raises(app_module.InstanceLockError):
+        instance_lock()
+
+
+def test_main_leaves_cleanly_when_the_log_cannot_be_closed(main_world, monkeypatch):
+    real = app_module.close_logging
+
+    def full_disk():
+        real()
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(app_module, "close_logging", full_disk)
+    assert app_module.main([]) == 0
+    lock = instance_lock()
+    assert lock is not None
+    lock.unlock()
 
 
 def test_main_reports_a_start_failure(main_world, monkeypatch):

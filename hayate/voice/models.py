@@ -6,29 +6,40 @@ streamed: only the four int8 files below are written and the archive is never st
 A marker file written last is what "the model is present" means, so a download that was
 interrupted at any point never looks like a model.
 
+Because the archive is not stored, a broken connection cannot be resumed: the download
+starts over by itself (``RETRY_PAUSES``) when the network failed, and keeps Windows from
+going to sleep while it runs.
+
 Nothing here needs the optional voice packages (standard library only).
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import http.client
 import json
+import logging
 import math
 import os
 import posixpath
+import re
 import shutil
+import sys
 import tarfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Callable
+from typing import IO, Callable, Iterator
 
 from .. import APP_NAME, __version__
 from ..config import app_dir
+
+log = logging.getLogger("hayate.voice")
 
 ARCHIVE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
@@ -38,6 +49,10 @@ ARCHIVE_BYTES = 713_097_333  # scales the progress when the server does not send
 MARKER = "ok.json"
 PART = ".part"
 TIMEOUT = 30.0  # seconds without a byte before a connection counts as lost
+RETRY_PAUSES = (5.0, 20.0)  # after a network failure: wait this long, then try again (twice)
+_TRANSIENT_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504})  # "try again later" answers
+ES_CONTINUOUS = 0x80000000  # SetThreadExecutionState: the state lasts until it is changed again
+ES_SYSTEM_REQUIRED = 0x00000001  # ... and the PC must not go to sleep (the display may turn off)
 _CHUNK = 1 << 16
 _PROGRESS_STEP = 0.002  # progress is reported in steps of this size, not once per chunk
 _SPARE_BYTES = 16 << 20  # free space asked for beyond the files themselves
@@ -47,6 +62,10 @@ _one_download = threading.Lock()  # see download()
 MSG_NETWORK = "ネットワークに接続できませんでした。接続を確認して、もう一度お試しください。"
 MSG_INTERRUPTED = "ダウンロードが途中で切れました。接続を確認して、もう一度お試しください。"
 MSG_HTTP = "ダウンロードできませんでした（HTTP {code}）。時間をおいて、もう一度お試しください。"
+MSG_PROXY = (
+    "ネットワークの中継サーバー（プロキシ）がサインインを求めているため、ダウンロードできませんでした。"
+    "別のネットワークでお試しいただくか、ネットワークの管理者にご相談ください。"
+)
 MSG_DISK_FULL = "ディスクの空き容量が足りません。約{megabytes}MBの空きを用意してから、もう一度お試しください。"
 MSG_WRITE_FAILED = "音声モデルを保存できませんでした。保存先に書き込めるか確認してください。"
 MSG_CHECKSUM = "ダウンロードしたデータが正しくありませんでした。もう一度お試しください。"
@@ -77,9 +96,11 @@ FILES: tuple[ModelFile, ...] = (ENCODER, DECODER, JOINER, TOKENS)
 class ModelError(Exception):
     """The model could not be downloaded or removed; ``str()`` is a Japanese sentence for the user."""
 
-    def __init__(self, kind: str, message: str):
+    def __init__(self, kind: str, message: str, *, transient: bool | None = None):
         super().__init__(message)
-        self.kind = kind  # "network" | "http" | "disk" | "checksum" | "cancelled"
+        self.kind = kind  # "network" | "http" | "proxy" | "disk" | "checksum" | "cancelled"
+        #: Worth trying again by itself: the network failed, or the server said "later".
+        self.transient = kind == "network" if transient is None else transient
 
 
 def model_dir() -> Path:
@@ -134,6 +155,7 @@ def download(
 
     ``progress`` receives 0.0 .. 1.0 (by compressed bytes read) and ``cancelled`` is asked
     before every read. Raises ``ModelError``; after a failure nothing is left in ``dest``.
+    A network failure is retried after each of ``RETRY_PAUSES`` (the progress starts over).
 
     One download at a time per process: a cancelled run can stay stuck in a read for up to
     ``timeout`` (a stalled connection outlives the voice input that started it), and when it
@@ -141,13 +163,28 @@ def download(
     """
     folder = Path(dest) if dest is not None else model_dir()
     with _one_download:
-        _download(folder, url, progress, cancelled, timeout)
+        if is_installed(folder):
+            progress(1.0)
+            return
+        with _kept_awake():
+            for attempt, pause in enumerate((*RETRY_PAUSES, None), start=1):
+                try:
+                    _download(folder, url, progress, cancelled, timeout)
+                    return
+                except ModelError as e:
+                    if pause is None or not e.transient or cancelled():
+                        raise
+                    cause = type(e.__cause__).__name__ if e.__cause__ is not None else "-"
+                    log.warning(
+                        "speech model download failed (%s, %s) in attempt %d; trying again in %.0f s",
+                        e.kind, cause, attempt, pause,
+                    )
+                _wait(pause, cancelled)
+                progress(0.0)  # it starts over: the archive is never stored, so nothing can be resumed
 
 
 def _download(folder: Path, url: str, progress: Callable[[float], None], cancelled: Callable[[], bool], timeout: float) -> None:
-    if is_installed(folder):
-        progress(1.0)
-        return
+    """One attempt."""
     try:
         folder.mkdir(parents=True, exist_ok=True)
         _clear(folder, keep_folder=True)  # leftovers of a run that was killed
@@ -211,8 +248,15 @@ def _fetch(url: str, folder: Path, progress: Callable[[float], None], cancelled:
         # The default opener follows the system proxy settings and trusts the system certificates.
         response = urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as e:
-        raise ModelError("http", MSG_HTTP.format(code=e.code)) from e
-    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError
+        if e.code == 407:  # a plain-http proxy that wants a password
+            raise ModelError("proxy", MSG_PROXY) from e
+        raise ModelError("http", MSG_HTTP.format(code=e.code), transient=e.code in _TRANSIENT_HTTP) from e
+    except urllib.error.URLError as e:
+        # For https the proxy refuses the tunnel instead: "Tunnel connection failed: 407 ...".
+        if re.search(r"\b407\b", str(e.reason)):
+            raise ModelError("proxy", MSG_PROXY) from e
+        raise ModelError("network", MSG_NETWORK) from e
+    except (OSError, http.client.HTTPException) as e:
         raise ModelError("network", MSG_NETWORK) from e
     with response:
         announced = response.headers.get("Content-Length", "")
@@ -273,6 +317,45 @@ def _clear(folder: Path, *, keep_folder: bool = False) -> None:
             folder.rmdir()
         except OSError:
             pass  # absent, or it holds something that is not ours
+
+
+def _wait(seconds: float, cancelled: Callable[[], bool]) -> None:
+    """Sleep before a retry; a cancel ends the wait (and the download) at once."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancelled():
+            raise ModelError("cancelled", MSG_CANCELLED)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(0.1, left))
+
+
+@contextlib.contextmanager
+def _kept_awake() -> Iterator[None]:
+    """Keep Windows from going to sleep during the long download (the display may still turn off)."""
+    held = _set_execution_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+    try:
+        yield
+    finally:
+        if held:
+            _set_execution_state(ES_CONTINUOUS)  # back to normal
+
+
+def _set_execution_state(flags: int) -> bool:
+    """SetThreadExecutionState for the calling thread; False off Windows or when it fails."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        function = ctypes.WinDLL("kernel32").SetThreadExecutionState
+        function.restype = ctypes.c_uint32
+        function.argtypes = [ctypes.c_uint32]
+        return bool(function(flags))
+    except Exception as e:
+        log.debug("SetThreadExecutionState failed: %s", type(e).__name__)
+        return False
 
 
 def _space_needed() -> int:

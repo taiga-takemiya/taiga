@@ -9,14 +9,18 @@ start Claude.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
+import os
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QLockFile, QObject, QRect, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_NAME, __version__
@@ -34,6 +38,8 @@ log = logging.getLogger("hayate.app")
 
 APP_ID = "Hayate.Assistant"  # groups the app's windows and notifications on the task bar
 LOCK_NAME = "hayate.lock"
+SUMMON_MESSAGE, SUMMON_ANSWER = b"show", b"ok"  # a second start asks the running one for its panel
+SUMMON_TIMEOUT_MS = 3000
 FOCUS_POLL_MS = 300
 SUMMON, TALK = "summon", "talk"  # hot key names
 _HOTKEY_NAMES = {"hotkey_summon": SUMMON, "hotkey_talk": TALK}
@@ -220,6 +226,8 @@ class HayateApp(QObject):
         self.tray.selftest_requested.connect(self.open_selftest)
         self.tray.open_log_requested.connect(self.open_log)
         self.tray.quit_requested.connect(self.quit)
+        self.tray.message_clicked.connect(self._on_message_clicked)
+        self.tray.menu.aboutToShow.connect(self._update_tray_menu)
         self.panel.settings_requested.connect(self.open_settings)
         self.panel.quit_requested.connect(self.quit)
         self._selftest_done.connect(self._on_selftest_done)
@@ -235,7 +243,7 @@ class HayateApp(QObject):
         if self._started or self._closed:
             return
         self._started = True
-        self._register_hotkeys(announce=True)
+        failed = self._register_hotkeys()
         self.controller.start()
         self._focus_timer.start()
         settings = self.store.get()
@@ -246,6 +254,8 @@ class HayateApp(QObject):
             self.panel.show()  # without activating: the user's own work keeps the keyboard
         else:
             self.panel.summon()
+        # Told once the panel is (or is not) on screen: a hidden start gets a tray balloon instead.
+        self._announce_hotkeys(failed)
         if self.voice is not None:
             self.voice.prepare()
         log.info("Hayate %s started (hidden=%s, tray=%s)", __version__, self._hidden, self.tray.available)
@@ -255,12 +265,20 @@ class HayateApp(QObject):
         self.shutdown()
         self._app.quit()
 
+    def summon(self) -> None:
+        """Hayate was started a second time: bring the panel forward instead."""
+        if self._started and not self._closed:
+            self.panel.summon()
+
     def shutdown(self) -> None:
         """Stop the agent and release everything. Safe to call more than once."""
         if self._closed:
             return
         self._closed = True
         log.info("shutting down")
+        # First of all, without waiting: a running request must not go on clicking and typing
+        # while the panel is gone and the voice input takes its time to shut down.
+        self._guarded("agent stop", self.controller.stop)
         try:
             self._app.aboutToQuit.disconnect(self.shutdown)
         except (RuntimeError, TypeError):
@@ -310,10 +328,37 @@ class HayateApp(QObject):
                     target.handle_event(event)
             except Exception:  # one broken view must not starve the others
                 log.exception("%s could not handle %s", type(target).__name__, type(event).__name__)
+        if isinstance(event, Notice) and event.level != "info":
+            self._bring_into_sight(event.level, event.message)
 
     def _notify(self, level: str, message: str) -> None:
         """Show a message from the shell where the agent's notices appear (the panel)."""
         self._on_event(Notice(level, message))  # type: ignore[arg-type]
+
+    def _bring_into_sight(self, level: str, message: str) -> None:
+        """A warning went into the panel while it is hidden: show it as a tray balloon, else show the panel.
+
+        Without this a hidden start (with Windows) keeps every warning to itself until the
+        user happens to open the panel.
+        """
+        try:
+            if self._closed or self._panel_visible() or self.tray.show_message(level, message):
+                return
+            self.panel.show()  # without activating: the user's own work keeps the keyboard
+        except Exception:
+            log.exception("a notice could not be brought into sight")
+
+    def _on_message_clicked(self) -> None:
+        """The user clicked one of our tray balloons: open the panel, where the notice waits."""
+        if not self._closed and not self.panel.isVisible():
+            self.panel.summon()
+
+    def _update_tray_menu(self) -> None:
+        """The tray menu is about to open."""
+        try:
+            self.tray.set_busy(bool(self.panel.busy))
+        except Exception:
+            log.exception("the tray menu could not be updated")
 
     # ============================================================== hot keys
     def _on_hotkey_pressed(self, name: str) -> None:
@@ -326,17 +371,21 @@ class HayateApp(QObject):
         if name == TALK:
             self.panel.end_talk()
 
-    def _register_hotkeys(self, *, announce: bool) -> None:
+    def _register_hotkeys(self) -> dict[str, str]:
+        """Register the keys the app needs now; returns the ones that failed (name: combination)."""
         settings = self.store.get()
-        failed: list[str] = []
+        failed: dict[str, str] = {}
         if not self.hotkeys.register(SUMMON, settings.hotkey_summon):
-            failed.append(settings.hotkey_summon)
+            failed[SUMMON] = settings.hotkey_summon
         if self.voice is None:
             self.hotkeys.unregister(TALK)  # nothing to talk to: leave the keys to other programs
         elif not self.hotkeys.register(TALK, settings.hotkey_talk):
-            failed.append(settings.hotkey_talk)
-        if failed and announce and self.hotkeys.supported:
-            self._notify("warn", T.HOTKEY_FAILED.format(keys="、".join(_hotkey_label(combo) for combo in failed)))
+            failed[TALK] = settings.hotkey_talk
+        return failed
+
+    def _announce_hotkeys(self, failed: dict[str, str]) -> None:
+        if failed and self.hotkeys.supported:
+            self._notify("warn", T.HOTKEY_FAILED.format(keys="、".join(_hotkey_label(combo) for combo in failed.values())))
 
     # ============================================================ tray, panel
     def _panel_visible(self) -> bool:
@@ -505,10 +554,12 @@ class HayateApp(QObject):
 
     def _sync_voice(self) -> None:
         """Create or shut down the voice input after ``voice_enabled`` changed."""
+        turned_on = False
         if self.store.get().voice_enabled:
             if self.voice is None:
                 self.voice = self._create_voice()
                 if self.voice is not None:
+                    turned_on = True
                     self.panel.set_voice(self.voice)
                     self.voice.prepare()
         elif self.voice is not None:
@@ -518,7 +569,9 @@ class HayateApp(QObject):
             delete_later = getattr(voice, "deleteLater", None)
             if callable(delete_later):
                 delete_later()
-        self._register_hotkeys(announce=False)
+        failed = self._register_hotkeys()
+        if turned_on and TALK in failed:  # (a taken summon key was told at start)
+            self._announce_hotkeys({TALK: failed[TALK]})
 
     # ============================================================== backend
     def _create_backend(self) -> DesktopBackend:
@@ -580,11 +633,100 @@ def _about_tab() -> int:
 
 
 # ========================================================================= main
+class InstanceLockError(Exception):
+    """The single-instance lock could not be written (a full disk, no permission): not another Hayate."""
+
+    def __init__(self, folder: Path, reason: str):
+        super().__init__(f"{reason} in {folder}")
+        self.folder = folder
+        self.reason = reason
+
+
 def instance_lock(path: Path | None = None) -> QLockFile | None:
-    """Take the single-instance lock; None when another Hayate holds it."""
-    lock = QLockFile(str(path or (app_dir() / LOCK_NAME)))
+    """Take the single-instance lock; None when another Hayate holds it.
+
+    Raises ``InstanceLockError`` when the lock cannot be taken for another reason, such as
+    a full disk or a folder that cannot be written.
+    """
+    if path is None:
+        try:
+            path = app_dir() / LOCK_NAME
+        except OSError as e:
+            raise InstanceLockError(Path(e.filename or ""), e.strerror or type(e).__name__) from e
+    lock = QLockFile(str(path))
     lock.setStaleLockTime(0)  # only a lock whose process is gone counts as stale
-    return lock if lock.tryLock(0) else None
+    if lock.tryLock(0):
+        return lock
+    error = lock.error()
+    if error == QLockFile.LockError.LockFailedError:
+        return None
+    raise InstanceLockError(path.parent, error.name)
+
+
+def instance_name() -> str:
+    """Name of the channel a second start uses to reach the running Hayate (one per user and app folder)."""
+    folder = os.path.normcase(str(app_dir().resolve()))
+    return f"{APP_NAME}-{hashlib.sha256(folder.encode('utf-8')).hexdigest()[:16]}"
+
+
+class InstanceServer(QObject):
+    """Listens, in the running Hayate, for a second start of the same user and turns it into ``summoned``."""
+
+    summoned = Signal()
+
+    def __init__(self, name: str, parent: QObject | None = None):
+        super().__init__(parent)
+        self._server = QLocalServer(self)
+        self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)  # this user only
+        self._server.newConnection.connect(self._accept)
+        self.listening = self._server.listen(name)
+        if not self.listening:
+            # Left behind by a Hayate that crashed (on Linux the channel is a file). We hold
+            # the single-instance lock, so no live Hayate owns it.
+            QLocalServer.removeServer(name)
+            self.listening = self._server.listen(name)
+        if not self.listening:
+            log.warning("a second start cannot reach this one: %s", self._server.errorString())
+
+    def close(self) -> None:
+        self._server.close()
+
+    def _accept(self) -> None:
+        while (socket := self._server.nextPendingConnection()) is not None:
+            socket.readyRead.connect(lambda socket=socket: self._read(socket))
+            socket.disconnected.connect(socket.deleteLater)
+
+    def _read(self, socket: QLocalSocket) -> None:
+        if not socket.canReadLine():
+            if socket.bytesAvailable() > 64:  # not one of ours
+                socket.abort()
+            return
+        if bytes(socket.readLine().data()).strip() == SUMMON_MESSAGE:
+            socket.write(SUMMON_ANSWER + b"\n")
+            socket.flush()
+            log.info("started again: showing the panel")
+            self.summoned.emit()
+        socket.disconnectFromServer()
+
+
+def summon_running_instance(name: str, timeout_ms: int = SUMMON_TIMEOUT_MS) -> bool:
+    """Ask the Hayate that already runs to show its panel; True once it has answered."""
+    socket = QLocalSocket()
+    try:
+        socket.connectToServer(name)
+        if not socket.waitForConnected(timeout_ms):
+            return False
+        native.allow_set_foreground()  # the user just started us: let the running one come to the front
+        socket.write(SUMMON_MESSAGE + b"\n")
+        socket.flush()
+        deadline = time.monotonic() + timeout_ms / 1000
+        while not socket.canReadLine():
+            left = int((deadline - time.monotonic()) * 1000)
+            if left <= 0 or not socket.waitForReadyRead(left):
+                return False
+        return bytes(socket.readLine().data()).strip() == SUMMON_ANSWER
+    finally:
+        socket.abort()
 
 
 def _message_box(text: str, detail: str = "") -> None:
@@ -619,18 +761,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hidden", action="store_true")
     args, _unknown = parser.parse_known_args(argv or [])
 
-    path = setup_logging()
-    lock: QLockFile | None = None
-    shell: HayateApp | None = None
+    # The lock comes first: until this process holds it, the log file belongs to the
+    # running Hayate (a second start must not write to it, let alone rotate it).
     try:
+        lock = instance_lock()
+    except InstanceLockError as e:
+        return _lock_failed(e)
+    if lock is None:
+        return _started_again(hidden=args.hidden)
+
+    shell: HayateApp | None = None
+    server: InstanceServer | None = None
+    path: Path | str = "hayate.log"
+    try:
+        path = setup_logging()
         native.set_app_id(APP_ID)
         app = _prepare_application()
-        lock = instance_lock()
-        if lock is None:
-            log.info("another instance is running; leaving")
-            _message_box(T.ALREADY_RUNNING, T.ALREADY_RUNNING_HINT)
-            return 0
         shell = HayateApp(app, SettingsStore(), parts=default_parts(), hidden=args.hidden)
+        server = InstanceServer(instance_name(), shell)
+        server.summoned.connect(shell.summon)
         shell.start()
         return int(app.exec())
     except Exception:
@@ -640,11 +789,43 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         try:
+            if server is not None:
+                server.close()
             if shell is not None:
                 shell.shutdown()
                 shell.deleteLater()
-            if lock is not None:
-                lock.unlock()
+            lock.unlock()
         except Exception:
             log.exception("clean-up failed")
-        close_logging()
+        try:
+            close_logging()
+        except Exception:  # e.g. a full disk refuses the last write: the app has ended anyway
+            pass
+
+
+def _lock_failed(error: InstanceLockError) -> int:
+    """The lock file cannot be written: say so (it is not another Hayate). No log file here either."""
+    log.error("cannot start: the single-instance lock failed (%s)", error)
+    try:
+        native.set_app_id(APP_ID)
+        _prepare_application()
+        _message_box(T.START_FAILED, T.LOCK_FAILED_HINT.format(path=error.folder))
+    except Exception:
+        log.exception("the message could not be shown")
+    return 1
+
+
+def _started_again(*, hidden: bool) -> int:
+    """Another Hayate of this user runs: ask it to show its panel; a box only if it does not answer."""
+    if hidden:
+        return 0  # started with Windows while Hayate already runs: nothing to show
+    try:
+        native.set_app_id(APP_ID)
+        _prepare_application()
+        if summon_running_instance(instance_name()):
+            return 0
+        key = _hotkey_label(SettingsStore().get().hotkey_summon)
+        _message_box(T.ALREADY_RUNNING, T.ALREADY_RUNNING_HINT.format(key=key))
+    except Exception:
+        log.exception("the running Hayate could not be reached")
+    return 0

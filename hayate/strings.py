@@ -144,3 +144,16 @@ BLOCK_INPUT_TOO_LONG = "コマンドやパスワードとして一度に入力�
 CONFIRM_OPEN_NO_FOLDER_DETAIL = "次のフォルダーは見つかりませんでした。開くと、同じ名前のプログラム（.exe、.bat、ショートカットなど）が実行されることがあります:\n{target}"
 CONFIRM_OPEN_SAME_NAME_DETAIL = "次の場所を開くと:\n{target}\n同じ名前の次のプログラムが実行されることがあります:\n{program}"
 # ---- round 2B (policy) ----
+# V3-03: keys are now shown in 【 】, which typed or pasted text cannot produce; this replaces the
+# text of INPUT_KEYS_NOTE above (same name, so every user of it gets the new legend).
+INPUT_KEYS_NOTE = "【 】で囲んだものはキー操作です（【Space】は空白の入力、ほかは入力中の内容の編集や前に入力した内容の呼び出しなど）。[ ] はそのまま入力される文字です。"
+INPUT_MARKS_NOTE = "入力する文字のうち、キー操作の表示とまぎらわしい記号は � で示しています。"
+SELECTION_PLACEHOLDER = "［選択中の文字列］"
+INPUT_SELECTION_NOTE = "［選択中の文字列］の位置には、そのとき画面で選択されている文字列（クリップボードとは別のもの）が入ります。"
+MENU_KEY_PASTE_NOTE = "メニューが開いているため、このキーでメニューの項目が選ばれます。どの項目かは分かりませんが、「貼り付け」なら上の内容が入ります。"
+MENU_KEY_OPEN_NOTE = "メニューが開いているため、このキーでメニューの項目が選ばれます。どの項目かは分かりませんが、「開く」ならこのファイルが実行されます。"
+MENU_RUN_PASTE = "メニューが開いている間のキーは、メニューの項目を選びます。「貼り付け」が選ばれると、次の内容が入ります:\n{text}"
+CONFIRM_SEND_MESSAGE = "メッセージを送信します"
+CONFIRM_SEND_MESSAGE_DETAIL = "「{window}」で次の内容を送信します:\n{text}"
+CONFIRM_SEND_MESSAGE_UNREAD = "「{window}」で入力欄の内容を送信します。内容は読み取れませんでした。"
+SEND_MESSAGE_MORE_NOTE = "入力欄にすでに入っている内容は読み取れませんでした。あれば、それも一緒に送信されます。"

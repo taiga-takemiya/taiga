@@ -7,7 +7,7 @@ import sys
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QHelpEvent, QInputMethodEvent, QMouseEvent
+from PySide6.QtGui import QColor, QEnterEvent, QHelpEvent, QInputMethodEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
 from hayate.config import SettingsStore
@@ -19,7 +19,9 @@ from hayate.ui import coords, feed, panel as panel_module, strings as S, theme
 from hayate.ui.coords import ScreenBox
 from hayate.ui.feed import FeedModel
 from hayate.ui.panel import Panel
-from hayate.ui.widgets import ConfirmCard, ErrorCard, QuestionCard, SignInCard, TextBlock, WelcomeCard, plain_tip
+from hayate.ui.widgets import (
+    ConfirmCard, ErrorCard, NoticeBanner, OptionButton, QuestionCard, SignInCard, TextBlock, WelcomeCard, plain_tip,
+)
 
 FULL_HD = ScreenBox(0, 0, 1920, 1080, 1.0, (0, 0, 1920, 1040), True)
 LAPTOP = ScreenBox(0, 0, 1366, 768, 1.0, (0, 0, 1366, 728), True)
@@ -144,6 +146,7 @@ def screens(monkeypatch):
 def make(qtbot, tmp_path, screens, monkeypatch):
     """Factory: ``panel, actions, store = make(...)``; the panel is shown unless ``show=False``."""
     monkeypatch.setattr(Panel, "_begin_system_move", lambda self: False)  # drags are simulated by hand
+    monkeypatch.setattr(Panel, "hotkeys_shown", False)  # the same field on every platform (see the hot key tests)
     count = [0]
 
     def build(*, voice: FakeVoice | None = None, show: bool = True, store: SettingsStore | None = None, **settings):
@@ -1090,11 +1093,46 @@ def test_long_options_never_make_the_question_card_wider_than_the_panel(make, sc
         assert inside_viewport(area, widget), widget
         assert whole(panel, widget), widget
     first = card.option_buttons[0]
-    assert first.shown_text().endswith("…") and first.width() <= area.viewport().width()
-    assert card.option_buttons[2].shown_text() == "保存しない"  # a short one is not cut
+    lines = first.shown_text().split("\n")
+    assert 2 <= len(lines) <= 3 and "".join(lines) == long  # wrapped, nothing cut
+    assert first.width() <= area.viewport().width()
+    assert first.height() >= first.heightForWidth(first.width()) > card.option_buttons[2].height()
+    assert card.option_buttons[2].shown_text() == "保存しない"  # a short one stays on one line
     assert first.accessibleName() == long and first.toolTip() == plain_tip(long)
     first.click()
     assert actions.calls == [("answer_question", 9, long)]  # the whole text is the answer
+
+
+def test_an_option_too_long_for_three_lines_is_cut_in_the_middle(make):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    longer = "デスクトップの「見積書」フォルダーにある二〇二六年度の見積書をすべて開いて、" * 3 + "最後に古い版を削除する"
+    question(panel, options=(longer, "やめておく"))
+    settle()
+    choice = panel._card.option_buttons[0]
+    lines = choice.shown_text().split("\n")
+    shown = "".join(lines)
+    assert len(lines) == 3 and "…" in shown
+    head, tail = shown.split("…")
+    assert longer.startswith(head) and longer.endswith(tail)  # the start and the end are both in sight
+    assert len(head) > 10 and tail.endswith("古い版を削除する")
+    assert whole(panel, choice) and choice.width() <= panel._card_area.viewport().width()
+    choice.click()
+    assert actions.calls == [("answer_question", 9, longer)]
+
+
+def test_options_that_differ_at_the_end_look_different(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    a = "デスクトップの「見積書_最新版.xlsx」を上書きして保存し、元のファイルは削除する"
+    b = "デスクトップの「見積書_最新版.xlsx」を上書きして保存し、元のファイルは残しておく"
+    question(panel, options=(a, b))
+    settle()
+    shown = [choice.shown_text() for choice in panel._card.option_buttons]
+    assert shown[0] != shown[1]
+    assert shown[0].endswith("削除する") and shown[1].endswith("残しておく")
 
 
 def test_an_ampersand_in_an_option_is_text_not_a_shortcut(make):
@@ -1260,21 +1298,24 @@ def test_notice_banner_levels_replacement_and_close(make):
     assert not banner._timer.isActive()  # warnings stay until closed or replaced
     assert panel.height() > plain
 
-    panel.handle_event(Notice("error", "接続できませんでした。"))  # the newest replaces the previous one
+    panel.handle_event(Notice("error", "接続できませんでした。"))  # the newest is shown in front ...
     assert (banner.level, banner.message()) == ("error", "接続できませんでした。")
     assert not banner._timer.isActive()
 
+    banner.close_button.click()  # ... and the older one has waited behind it
+    assert banner.isVisibleTo(panel) and (banner.level, banner.message()) == ("warn", "プランの利用上限が近づいています。")
     banner.close_button.click()
     assert banner.isHidden()
     assert panel.height() == plain
 
 
-def test_info_notice_disappears_by_itself(make, qtbot):
+def test_info_notice_disappears_by_itself(make, qtbot, monkeypatch):
     panel, _actions, _store = make()
     idle(panel)
     banner = panel._notice
-    assert banner.INFO_TIMEOUT_MS == 8000
-    banner._timer.setInterval(30)
+    # 8 s, and 1 s more for every 20 characters, at most 30 s.
+    assert [banner.info_duration_ms("あ" * n) for n in (5, 19, 20, 45, 1000)] == [8000, 8000, 9000, 10000, 30000]
+    monkeypatch.setattr(NoticeBanner, "info_duration_ms", classmethod(lambda cls, message: 30))
     plain = panel.height()
     panel.handle_event(Notice("info", "ブラウザーでサインインを完了してください。"))
     assert banner.isVisibleTo(panel) and banner.level == "info" and banner._timer.isActive()
@@ -1300,6 +1341,184 @@ def test_notice_with_an_unknown_level_and_a_very_long_text(make):
     lines = banner.text.height() / banner.text.block.line_height()
     assert lines == 4  # four lines, the rest scrolls
     assert panel.width() == 380
+
+
+class _NoMicVoice(FakeVoice):
+    """Like VoiceInput.start when the microphone cannot be opened: an error, and the state stays "ready"."""
+
+    def start(self, *, auto_stop: bool = False) -> None:
+        self.calls.append(("start", auto_stop))
+        self.error.emit("マイクを使えません。")
+
+
+def test_a_push_to_talk_failure_from_the_hidden_panel_is_seen(make, monkeypatch):
+    voice = _NoMicVoice("ready")
+    panel, _actions, _store = make(voice=voice, show=False)
+    idle(panel)
+    activated = []
+    monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
+    panel.start_talk()  # the talk hot key while the panel is hidden
+    settle()
+    assert panel.isVisible() and panel._view == "full"
+    assert panel._notice.isVisible() and panel._notice.message() == "マイクを使えません。"
+    assert activated == [] and panel.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)  # the keyboard stays
+    panel.end_talk()
+
+
+def test_nothing_heard_after_push_to_talk_shows_the_hint_in_the_full_view(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, show=False)
+    idle(panel)
+    panel.start_talk()
+    assert panel._view == "bar"  # listening: the slim bar
+    panel.end_talk()
+    voice.final.emit("")
+    voice.set("ready")
+    settle()
+    assert panel._view == "full"  # never a bare "準備OK" bar
+    assert panel._notice.isVisible() and panel._notice.message() == S.VOICE_NOT_HEARD
+    assert panel._notice._timer.isActive()  # on screen: its time runs
+    assert actions.calls == []
+
+
+def test_a_notice_while_claude_works_is_shown_in_the_bar_until_the_bar_is_clicked(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(StepStarted(1, 1, "click", "クリック", "「送信」"))
+    assert panel._view == "bar"
+    panel.handle_event(Notice("warn", "プランの利用上限が近づいています（91%）。\n詳しい説明の二行目"))
+    settle()
+    bar = panel._bar
+    assert panel._view == "bar"  # the work stays uncovered ...
+    assert bar.text.text() == "プランの利用上限が近づいています（91%）。"  # ... and the bar says it: its first line
+    assert bar.mark.isVisible() and bar.mark._tone == "warn"
+    panel.handle_event(StepStarted(1, 2, "type", "入力"))
+    assert bar.text.text() == "プランの利用上限が近づいています（91%）。"  # it stays until it is dealt with
+    press = bar.mapToGlobal(QPoint(150, 20))
+    mouse(bar, QEvent.Type.MouseButtonPress, press, LEFT, LEFT)
+    mouse(bar, QEvent.Type.MouseButtonRelease, press, LEFT, Qt.MouseButton.NoButton)
+    assert panel._view == "full" and panel._notice.isVisible()
+    panel._header.collapse.click()  # seen: the bar shows the work again
+    assert bar.text.text() == "入力" and bar.mark.isHidden()
+    assert panel._notice.message().startswith("プランの利用上限")  # still in the full view until it is closed
+
+
+def test_a_notice_not_seen_when_the_request_ends_opens_the_full_view(make):
+    panel, _actions, _store = make(compact_while_working=False)
+    idle(panel)
+    panel._header.collapse.click()  # the user keeps the bar
+    start(panel)
+    panel.handle_event(Notice("error", "接続が一時的に切れました。"))
+    assert panel._view == "bar" and panel._bar.text.text() == "接続が一時的に切れました。"
+    finish(panel)
+    settle()
+    assert panel._view == "full" and panel._notice.isVisible()
+    assert panel._notice.message() == "接続が一時的に切れました。"
+
+
+def test_a_voice_error_while_claude_works_is_shown_in_the_bar(make):
+    voice = _NoMicVoice("ready")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    start(panel)
+    panel.start_talk()
+    settle()
+    assert panel._view == "bar" and panel._bar.text.text() == "マイクを使えません。"
+    assert panel._bar.mark.isVisible()
+    panel.end_talk()
+
+
+def test_an_agent_notice_while_the_panel_is_hidden_waits_until_the_panel_is_shown(make):
+    panel, _actions, _store = make(show=False)
+    idle(panel)
+    panel.handle_event(Notice("info", "ブラウザーでサインインを完了してください。"))
+    assert not panel.isVisible()  # the app decides how to bring it into sight (a tray message)
+    assert not panel._notice._timer.isActive()  # nobody can see it: its time does not run
+    panel._set_view("bar")
+    panel.show()  # e.g. by the app, without the focus
+    settle()
+    assert panel._view == "full" and panel._notice.isVisible() and panel._notice._timer.isActive()
+
+
+def test_an_unseen_warning_survives_a_later_info_notice(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert panel._view == "bar"
+    banner = panel._notice
+    panel.handle_event(Notice("warn", "プランの利用上限が近づいています（91%）。"))
+    panel.handle_event(Notice("info", "操作中は設定を開けません。停止してからもう一度お試しください。"))
+    assert banner.messages()[0] == ("warn", "プランの利用上限が近づいています（91%）。")
+    assert panel._bar.text.text().startswith("操作中は設定を開けません")  # the newest in front
+    banner._timer.timeout.emit()  # the info notice's time runs out while the bar shows it
+    assert banner.message() == "プランの利用上限が近づいています（91%）。"
+    assert panel._bar.text.text() == "プランの利用上限が近づいています（91%）。"
+    banner._timer.timeout.emit()  # a stray timeout never takes a warning away
+    assert banner.message() == "プランの利用上限が近づいています（91%）。"
+    finish(panel)
+    settle()
+    assert panel._view == "full" and banner.isVisible() and "上限" in banner.message()
+
+
+def test_notices_wait_behind_each_other_and_an_info_notice_never_replaces_a_warning(qtbot):
+    banner = NoticeBanner()
+    qtbot.addWidget(banner)
+    banner.show_notice("warn", "A")
+    banner.show_notice("info", "i1")
+    banner.show_notice("info", "i2")  # one info notice at a time
+    assert banner.messages() == [("warn", "A"), ("info", "i2")]
+    banner.show_notice("error", "B")  # a warning ends a passing info notice
+    assert banner.messages() == [("warn", "A"), ("error", "B")]
+    banner.show_notice("warn", "A")  # the same text again: one notice, now in front
+    assert banner.messages() == [("error", "B"), ("warn", "A")]
+    for name in "CDE":
+        banner.show_notice("warn", name)
+    assert banner.messages() == [("warn", "C"), ("warn", "D"), ("warn", "E")]  # at most three wait
+    closed = []
+    banner.closed.connect(lambda: closed.append(True))
+    banner.dismiss()
+    banner.dismiss()
+    assert banner.messages() == [("warn", "C")] and not banner.isHidden() and closed == []
+    banner.dismiss()
+    assert banner.isHidden() and closed == [True]
+
+
+def test_an_info_notice_waits_while_it_is_read(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    banner = panel._notice
+    panel.handle_event(Notice("info", "ブラウザーでサインインを完了してください。" * 3))
+    timer = banner._timer
+    assert timer.isActive() and timer.interval() == banner.info_duration_ms(banner.message()) == 11000  # 63 characters
+    QApplication.sendEvent(banner, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))  # the pointer is on it
+    assert not timer.isActive()
+    QApplication.sendEvent(banner, QEvent(QEvent.Type.Leave))
+    assert timer.isActive()
+    banner.text.block.select_all()  # its text is selected (to copy it)
+    assert not timer.isActive()
+    banner.text.block.clear_selection()
+    assert timer.isActive()
+    left = timer.remainingTime()
+    panel.hide()  # out of sight: the time stops ...
+    assert not timer.isActive() and banner.message()
+    panel.show()  # ... and goes on from where it was
+    assert timer.isActive() and timer.remainingTime() <= left
+
+
+def test_an_info_notice_shown_in_the_bar_waits_while_the_pointer_is_on_the_bar(make):
+    panel, _actions, _store = make()
+    idle(panel)
+    start(panel)
+    panel.handle_event(Notice("info", "操作中は設定を開けません。"))
+    timer = panel._notice._timer
+    assert panel._view == "bar" and panel._bar.text.text() == "操作中は設定を開けません。"
+    assert timer.isActive()  # the bar shows it: its time runs
+    QApplication.sendEvent(panel._bar, QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
+    assert not timer.isActive()
+    QApplication.sendEvent(panel._bar, QEvent(QEvent.Type.Leave))
+    assert timer.isActive()
 
 
 # ============================================================================ status texts
@@ -1386,20 +1605,24 @@ def test_status_line_usage(make, event, text, tone):
     usage = panel._status_line.usage
     assert usage.text() == text
     assert usage.property("tone") == tone
-    assert panel._status_line._usage_icon.isHidden()
+    assert panel._status_line._plan_icon.isHidden()
+    assert panel._status_line.plan.text() == "プラン内で動作中（Claude Max）・Sonnet"
     assert not any(ch.isdigit() for ch in usage.text()) or event.utilization is not None
 
 
-def test_status_line_overage_is_red(make):
+def test_status_line_says_one_honest_state_while_extra_usage_is_paid_for(make):
     panel, _actions, _store = make()
     idle(panel)
-    panel.handle_event(UsageChanged("allowed", "overage", None, None, True))
     line = panel._status_line
-    assert line.usage.text() == "追加利用（課金）中"
-    assert line.usage.property("tone") == "danger"
-    assert not line._usage_icon.isHidden()
-    panel.handle_event(UsageChanged("allowed", "five_hour", 0.2))
-    assert line.usage.text() == "5時間枠 20%" and line._usage_icon.isHidden()
+    panel.handle_event(UsageChanged("allowed", "overage", None, None, True))
+    assert line.plan.text() == "追加利用（課金）で動作中・Sonnet" and line.plan.tone == "danger"
+    assert "プラン内" not in line.plan.text() + line.usage.text()  # never both "in the plan" and "paid"
+    assert not line._plan_icon.isHidden() and line.plan.toolTip() == S.OVERAGE_TIP
+    panel.handle_event(SessionReady("claude-opus-5-5", True, "2.1.0", "Claude Max"))  # a new session meanwhile
+    assert line.plan.text() == "追加利用（課金）で動作中・Opus"
+    panel.handle_event(UsageChanged("allowed", "five_hour", 0.2))  # back inside the plan
+    assert line.plan.text() == "プラン内で動作中（Claude Max）・Opus" and line.plan.tone == "muted"
+    assert line.usage.text() == "5時間枠 20%" and line._plan_icon.isHidden()
 
 
 def test_bar_text_priority(make):
@@ -1556,15 +1779,16 @@ def test_compact_mode_off_keeps_the_view_the_user_chose(make):
     assert panel._bar.text.text() == "終わりました。"
 
 
-def test_hidden_panel_shows_as_a_bar_when_a_request_starts(make, monkeypatch):
-    panel, _actions, _store = make(show=False, compact_while_working=False)
+@pytest.mark.parametrize("compact, view", [(True, "bar"), (False, "full")])
+def test_hidden_panel_shows_itself_when_a_request_starts(make, monkeypatch, compact, view):
+    panel, _actions, _store = make(show=False, compact_while_working=compact)
     idle(panel)
     activated = []
     monkeypatch.setattr(panel, "activateWindow", lambda: activated.append(True))
     assert not panel.isVisible()
-    start(panel)  # e.g. started with the voice hot key
-    assert panel.isVisible() and panel._view == "bar"  # there is always a visible Stop
-    assert panel._bar.stop.isVisible()
+    start(panel)  # e.g. started from the tray
+    assert panel.isVisible() and panel._view == view  # without compact mode the work shows in full
+    assert panel._bar.stop.isVisible() or panel._send.toolTip() == S.TIP_STOP  # there is always a visible Stop
     assert no_activate(panel) and activated == []
     assert panel.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
@@ -1903,7 +2127,10 @@ def room(monkeypatch):
 
 
 def concessions(panel: Panel) -> tuple[bool, int, int, int, bool]:
-    """What gave way: (the feed is gone, lines of the card's text, of the notice, of the request field, the card is cut)."""
+    """What gave way: (the feed is gone, lines of the card's text, of the notice, of the request field, the card is cut).
+
+    (The tuple keeps this order for the tests; the order in which the parts give way is in ``gave_way_in_order``.)
+    """
     card, area, notice, edit = panel._card, panel._card_area, panel._notice.text, panel._edit
     detail = card.detail
     # Text that scrolls always shows whole lines: no sliver of the next line.
@@ -1923,17 +2150,18 @@ def concessions(panel: Panel) -> tuple[bool, int, int, int, bool]:
 def gave_way_in_order(state: tuple[bool, int, int, int, bool], regular: tuple[bool, int, int, int, bool]) -> bool:
     """A part gives way only after the ones before it gave all they can.
 
-    The order: the feed, the card's text, the notice, the request field, and last the card as a whole.
+    The order: the feed, the notice, the request field, the card's text (what the user must
+    read keeps its lines longest), and last the card as a whole.
     ``regular`` is what the parts show when nothing presses them.
     """
     feed_gone, detail, notice, typed, cut = state
-    if detail < regular[1] and not feed_gone:
-        return False
-    if notice < regular[2] and detail > 1:
+    if notice < regular[2] and not feed_gone:
         return False
     if typed < regular[3] and notice > 1:
         return False
-    return not (cut and typed > 1)
+    if detail < regular[1] and typed > 1:
+        return False
+    return not (cut and detail > 1)
 
 
 def test_on_a_crowded_small_screen_the_feed_goes_first(make, screens):
@@ -1965,7 +2193,7 @@ def test_with_everything_open_on_a_small_screen_the_parts_give_way_in_order(make
     assert panel.height() <= Panel.size_limits(LAPTOP)[1] and nothing_squeezed(panel)
     card, area = panel._card, panel._card_area
     state = concessions(panel)
-    assert state[0] and state[1] == 1 and state[2] < 4  # feed gone, one line of the card's text, a shorter notice
+    assert state[0] and state[2] == 1 and state[3] == 1  # feed gone, the notice and the request field one line each ...
     assert gave_way_in_order(state, (False, state[1], 4, 4, False))
     assert panel._notice.text.verticalScrollBar().maximum() > 0
     if state[4]:  # the card can be scrolled as a whole
@@ -1975,11 +2203,12 @@ def test_with_everything_open_on_a_small_screen_the_parts_give_way_in_order(make
         assert whole(panel, card.title) and whole(panel, card.approve) and whole(panel, card.deny)
     assert whole(panel, panel._voice_prompt) and whole(panel, panel._box) and whole(panel, panel._send)
 
-    panel._voice_prompt.close_button.click()  # room again: the card is whole, notice and field have their lines back
+    panel._voice_prompt.close_button.click()  # room again: the card is whole, and the notice gets lines back
     panel._edit.setPlainText("")
     settle()
+    after = concessions(panel)
     assert area.height() == card.height() and area.verticalScrollBar().maximum() == 0
-    assert panel._notice.text.height() == 4 * panel._notice.text.block.line_height()
+    assert after[1] >= state[1] and after[2] > state[2] and gave_way_in_order(after, (False, after[1], 4, 1, False))
     assert nothing_squeezed(panel)
 
 
@@ -2028,14 +2257,15 @@ def test_as_the_room_gets_smaller_the_parts_give_way_one_after_the_other(make, r
         if cut:
             stages.append(5)
             assert area.height() >= panel_module._CARD_MIN_HEIGHT and area.verticalScrollBar().maximum() > 0
-        elif typed < regular[3]:
+        elif detail < regular[1]:
             stages.append(4)
+            assert card.detail.verticalScrollBar().maximum() > 0  # the rest of the card's text scrolls
+        elif typed < regular[3]:
+            stages.append(3)
             assert panel._edit.verticalScrollBar().maximum() > 0  # the rest of the typed text scrolls
         elif notice < regular[2]:
-            stages.append(3)
-            assert panel._notice.text.verticalScrollBar().maximum() > 0
-        elif detail < regular[1]:
             stages.append(2)
+            assert panel._notice.text.verticalScrollBar().maximum() > 0
         else:
             stages.append(1 if now[0] < feed_regular else 0)
         sizes = now

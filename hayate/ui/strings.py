@@ -55,6 +55,8 @@ PLACEHOLDER_BUSY = "クリックで止めて、指示を変更できます"
 PLACEHOLDER_QUESTION = "答えはここにも入力できます"
 PLACEHOLDER_LISTENING = "聞いています…"
 PLACEHOLDER_TRANSCRIBING = "文字にしています…"
+HOTKEY_HINT_SUMMON = "呼び出し {keys}"
+HOTKEY_HINT_TALK = "押している間 音声入力 {keys}"
 
 # ---- feed --------------------------------------------------------------------------
 OUTCOME_LABEL = {
@@ -159,6 +161,7 @@ NOT_PLAN_TIP = (
     "設定 → 「プラン内のみで使う」をオンにすると、プランのサインイン以外では動作しなくなります。"
 )
 OVERAGE = "追加利用（課金）中"
+OVERAGE_STATE = "追加利用（課金）で動作中"
 OVERAGE_TIP = "プランの上限を超えた分の追加利用（使用量クレジット）で動作しています。料金がかかります。"
 USAGE_LABEL = {
     "five_hour": "5時間枠",
@@ -190,6 +193,12 @@ def plan_text(plan: str, model_id: str) -> str:
     return f"{text}・{name}" if name else text
 
 
+def overage_text(model_id: str) -> str:
+    """The status line while extra usage is paid for (never also "in the plan")."""
+    name = model_name(model_id)
+    return f"{OVERAGE_STATE}・{name}" if name else OVERAGE_STATE
+
+
 def usage_text(limit_type: str, utilization: float | None, status: str) -> str:
     """"5時間枠 62%"; without a known utilization only a state that needs attention is shown."""
     label = USAGE_LABEL.get(limit_type, USAGE_FALLBACK_LABEL)
@@ -211,10 +220,21 @@ def reset_tip(resets_at: int | None, now: _dt.datetime | None = None) -> str:
     return USAGE_RESET_TIP.format(time=text)
 
 
+# ---- settings window (texts the panel's team keeps; the rest is in shell_strings) -----
+HOTKEY_CAPTURE = "キーを押してください"
+HOTKEY_CAPTURE_NOTE = "使いたいキーを同時に押してください（Ctrl か Alt と、文字・数字・F キーなど）。名前を入力して Enter でも変えられます。"
+HOTKEY_CAPTURE_REGISTERED = "いまのキー（{keys}）は使用中のため、ここでは押せません。変えるときは新しいキーを押してください。"
+VOICE_CANNOT_LOAD = (
+    "音声入力の部品は入っていますが、読み込めませんでした。このパソコンでは、いまは音声入力を使えません。"
+    "ハヤテを入れ直すと直ることがあります。"
+)
+VOICE_NOT_LOADED = "使えません"
+
 # ---- voice -------------------------------------------------------------------------
 VOICE_LISTENING = "聞いています…"
 VOICE_TRANSCRIBING = "文字にしています…"
 VOICE_NOT_HEARD = "聞き取れませんでした"
+VOICE_TYPING_WAIT = "音声を聞き取っている間は入力できません。終わってから入力してください。"
 VOICE_NEEDS_MODEL = "音声入力には音声モデルのダウンロードが必要です（通信量 約700MB・保存 約160MB）"
 VOICE_DOWNLOAD = "ダウンロード"
 VOICE_DOWNLOADING = "音声モデルをダウンロード中…"

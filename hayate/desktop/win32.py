@@ -1,9 +1,9 @@
 """Win32 declarations and the platform-independent logic of the Windows backend.
 
 This module imports and runs on every OS, so structure layouts and the pure decisions (key
-table, coordinate normalisation, text splitting, window filter, application-name matching)
-are unit-tested on Linux. No Windows DLL is touched until a library accessor (``user32()``,
-``kernel32()``, ...) is called.
+table, coordinate normalisation, text splitting, window filter, application-name matching,
+what a target to open is, layered-window translucency) are unit-tested on Linux. No Windows
+DLL is touched until a library accessor (``user32()``, ``kernel32()``, ...) is called.
 
 Structures use fixed-width ctypes types: ``wintypes.DWORD`` and ``c_long`` are 8 bytes on
 Linux, which would give layouts that differ from the ones Windows expects.
@@ -591,6 +591,7 @@ def has_extension(path: str) -> bool:
     name = re.split(r"[\\/]", path)[-1]
     dot = name.rfind(".")
     return dot >= 0 and not any(char.isspace() for char in name[dot:])
+
 
 def shell_error_message(target: str, code: int) -> str:
     """Why ShellExecute could not open ``target`` (a Win32 error code), for the model."""

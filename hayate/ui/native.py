@@ -35,6 +35,7 @@ MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
+ASFW_ANY = 0xFFFFFFFF  # AllowSetForegroundWindow: any process (the running Hayate's id is not known here)
 
 _HRESULT = ctypes.c_long  # plain integer: a failing HRESULT must not raise
 
@@ -63,6 +64,7 @@ def _api() -> SimpleNamespace | None:
     proto(user32.GetAsyncKeyState, ctypes.c_short, ctypes.c_int)
     proto(user32.RegisterHotKey, wintypes.BOOL, wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
     proto(user32.UnregisterHotKey, wintypes.BOOL, wintypes.HWND, ctypes.c_int)
+    proto(user32.AllowSetForegroundWindow, wintypes.BOOL, wintypes.DWORD)
     proto(dwmapi.DwmSetWindowAttribute, _HRESULT, wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
     proto(dwmapi.DwmGetWindowAttribute, _HRESULT, wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
     proto(dwmapi.DwmFlush, _HRESULT)
@@ -178,6 +180,19 @@ def set_app_id(app_id: str) -> None:
     result = api.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
     if result != 0:
         log.debug("SetCurrentProcessExplicitAppUserModelID failed (0x%08X)", result & 0xFFFFFFFF)
+
+
+def allow_set_foreground() -> None:
+    """Let another process bring its window to the front (we were just started by the user).
+
+    A second start calls this before it asks the running Hayate for its panel: Windows lets
+    only the process the user is working with take the foreground, and hands that right on.
+    """
+    api = _api()
+    if api is None:
+        return
+    if not api.user32.AllowSetForegroundWindow(ASFW_ANY):
+        log.debug("AllowSetForegroundWindow failed (error %d)", _last_error())
 
 
 def key_is_down(vk: int) -> bool:

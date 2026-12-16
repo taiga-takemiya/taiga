@@ -5,30 +5,42 @@ The app normally runs without a console (``pythonw`` / the GUI launcher), where
 Both are replaced by a writer that feeds the log file, and uncaught exceptions of every
 thread are logged instead of vanishing.
 
+A crash inside a native library (Qt, PortAudio, sherpa-onnx) ends the process without a
+Python exception. ``faulthandler`` writes the stacks of such a crash to ``crash.log`` next
+to the log (a file of its own, kept open for the whole run: the rotating log's stream is
+replaced at every rollover), and the next start copies that trace into the log.
+
 Privacy: the log holds ids, counts, timings and error messages only. Nothing in the app
 may log screenshots, typed or clipboard text, or the text of a request.
 """
 
 from __future__ import annotations
 
+import faulthandler
 import io
 import logging
 import os
 import sys
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import IO, Any
 
+from . import __version__
 from .config import app_dir
 
 LOG_NAME = "hayate.log"
+CRASH_NAME = "crash.log"
 MAX_BYTES = 1_000_000
 BACKUPS = 3
 MAX_LINE = 500  # characters kept of one printed line (prints come from libraries, not from us)
+MAX_CRASH_TRACE = 64_000  # characters of an earlier crash trace copied into the log
 _FORMAT = "%(asctime)s %(levelname)-7s %(name)s [%(threadName)s] %(message)s"
 
 _installed: list[logging.Handler] = []
 _saved: dict[str, object] = {}
+_crash: dict[str, Any] = {}  # "file": the open crash file; "was_enabled": faulthandler's state before
 
 
 class _LogWriter(io.TextIOBase):
@@ -107,11 +119,13 @@ def setup_logging() -> Path:
         sys.stderr = _LogWriter(logging.getLogger("hayate.stderr"), logging.WARNING)
     sys.excepthook = _log_uncaught
     threading.excepthook = _log_thread_exception
+    _start_crash_trace(path.parent / CRASH_NAME)
     return path
 
 
 def close_logging() -> None:
     """Undo ``setup_logging``: release the log file and restore the hooks and streams."""
+    _stop_crash_trace()
     root = logging.getLogger()
     for handler in _installed:
         root.removeHandler(handler)
@@ -124,6 +138,59 @@ def close_logging() -> None:
         threading.excepthook = _saved["thread_hook"]  # type: ignore[assignment]
         root.setLevel(_saved["root_level"])  # type: ignore[arg-type]
         _saved.clear()
+
+
+def _start_crash_trace(path: Path) -> None:
+    """Report the crash of the previous run, if any, then arm ``faulthandler`` for this one.
+
+    The file starts with one line naming the run; anything after it was written by
+    ``faulthandler`` when that run crashed.
+    """
+    _report_earlier_crash(path)
+    try:
+        crash: IO[str] = open(path, "w", encoding="utf-8")
+        crash.write(f"Hayate {__version__} pid {os.getpid()} started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        crash.flush()
+    except OSError:
+        return  # a read-only or full disk: run without it
+    _crash["was_enabled"] = faulthandler.is_enabled()
+    _crash["file"] = crash
+    faulthandler.enable(file=crash, all_threads=True)
+
+
+def _report_earlier_crash(path: Path) -> None:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return  # no earlier run
+    trace = "\n".join(lines[1:]).strip()
+    if not trace:
+        return  # only the header: that run ended normally (or was ended from outside)
+    logging.getLogger("hayate").error(
+        "the previous run stopped with a crash (%s):\n%s", lines[0], trace[-MAX_CRASH_TRACE:],
+    )
+    try:
+        os.replace(path, path.with_name(CRASH_NAME + ".1"))  # the last crash stays on disk as well
+    except OSError:
+        pass
+
+
+def _stop_crash_trace() -> None:
+    crash = _crash.pop("file", None)
+    was_enabled = _crash.pop("was_enabled", False)
+    if crash is None:
+        return
+    faulthandler.disable()
+    stderr = sys.__stderr__
+    if was_enabled and stderr is not None:
+        try:
+            faulthandler.enable(file=stderr, all_threads=True)  # e.g. a test runner's own crash reports
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        crash.close()
+    except OSError:
+        pass
 
 
 def _log_uncaught(exc_type, exc, traceback) -> None:

@@ -22,12 +22,13 @@ from ..events import (
     AssistantDelta, AssistantText, ConfirmRequested, Notice, Phase, PhaseChanged, QuestionAsked, RequestClosed,
     SessionReady, StepFinished, StepStarted, TaskFinished, TaskStarted, UsageChanged,
 )
-from . import coords, icons, strings as S, theme
+from . import coords, icons, native, strings as S, theme
 from .feed import FeedModel, FeedView, first_line
+from .hotkeys import HotkeyError, parse_hotkey
 from .widgets import (
-    Card, ConfirmCard, DragArea, ElidedLabel, ErrorCard, IconButton, Line, MicButton, NoticeBanner, QuestionCard,
-    RequestBox, RequestEdit, SignInCard, StatusDot, StatusLine, VoicePrompt, WelcomeCard, button, join_text,
-    refresh_layout,
+    Card, ConfirmCard, DragArea, ElidedLabel, ErrorCard, IconButton, IconView, Line, MicButton, NoticeBanner,
+    QuestionCard, RequestBox, RequestEdit, SignInCard, StatusDot, StatusLine, VoicePrompt, WelcomeCard, button,
+    join_text, refresh_layout,
 )
 
 if TYPE_CHECKING:
@@ -90,6 +91,41 @@ def _mouse_button_down() -> bool:
     return bool(QGuiApplication.mouseButtons() & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton))
 
 
+def _foreground_window() -> int:
+    """The window in front when it belongs to another program (Windows), else 0."""
+    try:
+        return int(native.foreground_handle() or 0)
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def _give_focus_to(hwnd: int) -> bool:
+    """Bring a window of another program back to the front: best effort, Windows only.
+
+    The foreground owner may hand the foreground on with SetForegroundWindow; the panel
+    is that owner right after the user answered in it by keyboard.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        from ctypes import wintypes
+
+        set_foreground = ctypes.WinDLL("user32", use_last_error=True).SetForegroundWindow
+        set_foreground.restype = wintypes.BOOL
+        set_foreground.argtypes = [wintypes.HWND]
+        return bool(set_foreground(wintypes.HWND(hwnd)))
+    except (AttributeError, OSError):
+        return False
+
+
+def _hotkey_label(combo: str) -> str:
+    """"ctrl+alt+space" -> "Ctrl+Alt+Space"; "" for a combination that is not valid."""
+    try:
+        return parse_hotkey(combo).label
+    except HotkeyError:
+        return ""
+
+
 class _Header(DragArea):
     """Title row of the full view; the window is dragged by it."""
 
@@ -122,9 +158,14 @@ class _Header(DragArea):
 
 
 class _Bar(DragArea):
-    """The slim view shown while the agent works: status, one line of text, Stop, expand."""
+    """The slim view shown while the agent works: status, one line of text, Stop, expand.
+
+    A notice that arrives meanwhile is shown here (its mark and first line) until it is
+    closed or the bar is clicked, which opens the full view.
+    """
 
     menu_requested = Signal(QPoint)
+    hovered = Signal(bool)  # the pointer is on the bar (a notice shown in it is being read)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -132,12 +173,15 @@ class _Bar(DragArea):
         layout.setContentsMargins(theme.PAD, 0, 5, 0)
         layout.setSpacing(theme.GAP)
         self.dot = StatusDot()
+        self.mark = IconView("warning", "warn", 14)
+        self.mark.hide()
         self.text = ElidedLabel()
         self.stop = button(S.STOP, "danger", focusable=False)
         self.stop.setIcon(icons.icon("stop", "#FFFFFF", 12))
         self.stop.setFixedHeight(theme.ICON_BUTTON)
         self.expand = IconButton("expand", S.TIP_EXPAND)
         layout.addWidget(self.dot)
+        layout.addWidget(self.mark)
         layout.addWidget(self.text, 1)
         layout.addWidget(self.stop)
         layout.addWidget(self.expand)
@@ -145,6 +189,14 @@ class _Bar(DragArea):
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         self.menu_requested.emit(event.globalPos())
+
+    def enterEvent(self, event: object) -> None:
+        super().enterEvent(event)
+        self.hovered.emit(True)
+
+    def leaveEvent(self, event: object) -> None:
+        super().leaveEvent(event)
+        self.hovered.emit(False)
 
 
 class _CardArea(QScrollArea):
@@ -174,6 +226,9 @@ class _CardArea(QScrollArea):
 class Panel(QWidget):
     settings_requested = Signal()  # gear button
     quit_requested = Signal()  # "終了" in the header menu
+    #: Name the hot keys in the empty request field. They exist on Windows only; the app
+    #: may set this from its hot key manager.
+    hotkeys_shown = sys.platform == "win32"
 
     def __init__(
         self, store: SettingsStore, actions: PanelActions, *, voice: "VoiceInput | None" = None,
@@ -208,6 +263,11 @@ class Panel(QWidget):
         self._in_relayout = False
         self._relayout_again = False
         self._menu: QMenu | None = None
+        self._talk_held = False  # the hold-to-talk key is down
+        self._talk_bar = False  # the bar shows only because the hold-to-talk key brought up the hidden panel
+        self._refusal_told = False  # the field said why it takes no typing while speech is shown
+        self._keyboard_answer = False  # summoned to answer a question or confirmation by keyboard
+        self._return_focus = 0  # ... and this window had the keyboard before (Windows handle, 0 = unknown)
 
         # Opaque tool window that is never activated by being shown, moved or resized.
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
@@ -312,6 +372,7 @@ class Panel(QWidget):
         bar.expand.clicked.connect(lambda: self._choose_view("full"))
         bar.clicked.connect(lambda: self._choose_view("full"))
         bar.stop.clicked.connect(self._stop)
+        bar.hovered.connect(self._notice.set_hovered_elsewhere)
         for area in (header, bar):
             area.drag_started.connect(self._drag_started)
             area.drag_moved.connect(self._drag_moved)
@@ -321,9 +382,10 @@ class Panel(QWidget):
         self._edit.pressed.connect(self._editor_pressed)
         self._edit.textChanged.connect(self._sync_input)
         self._edit.height_changed.connect(self._relayout)
+        self._edit.refused_input.connect(self._input_refused)
         self._send.clicked.connect(self._send_clicked)
         self._mic.clicked.connect(self._mic_clicked)
-        self._notice.closed.connect(self._relayout)
+        self._notice.changed.connect(self._notice_changed)
         self._voice_prompt.closed.connect(self._close_voice_prompt)
         self._voice_prompt.download_requested.connect(self._download_voice_model)
         self._voice_prompt.cancel_requested.connect(self._cancel_voice_download)
@@ -341,14 +403,22 @@ class Panel(QWidget):
             handler(self, event)
 
     def summon(self) -> None:
-        """Show the full view; activate and focus the request field unless a request is running."""
+        """Show the full view; when idle, activate it and focus the request field.
+
+        While a request runs the panel takes no focus, except when a question or a
+        confirmation waits: then the keyboard goes to its answers (and back to the window
+        that had it once they are answered).
+        """
         if self.busy:
             self._user_view = "full"  # a deliberate act: stay open until the request ends
         self._set_view("full")
         self._refresh()
         self.show()
         self.raise_()
-        if not self.busy:
+        card = self._waiting_card()
+        if card is not None:
+            self._answer_by_keyboard(card)
+        elif not self.busy:
             self.activateWindow()
             self._edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
@@ -404,6 +474,8 @@ class Panel(QWidget):
         if voice is not None:
             for name in _VOICE_SIGNALS:
                 getattr(voice, name).connect(getattr(self, f"_voice_{name}"))
+        # Whatever the old voice input offered (a download and its progress) went with it.
+        self._voice_prompt.set_downloading(False)
         self._voice_prompt.hide()
         self._voice_state_changed(voice.state if voice is not None else "off")
 
@@ -415,8 +487,10 @@ class Panel(QWidget):
             return
         state = voice.state
         if state == "ready":
+            self._talk_held = True
             if not self.isVisible():
-                self._set_view("bar")
+                self._set_view("bar")  # something shows that it listens, without covering the work
+                self._talk_bar = True
                 self._show_passive()
             voice.start()
         elif state != "listening":
@@ -424,6 +498,7 @@ class Panel(QWidget):
 
     def end_talk(self) -> None:
         """The hold-to-talk key came up."""
+        self._talk_held = False
         if self._voice is not None and self._voice.state == "listening":
             self._voice.stop()
 
@@ -472,8 +547,7 @@ class Panel(QWidget):
         self._relayout()
 
     def _on_notice(self, event: Notice) -> None:
-        self._notice.show_notice(event.level, event.message)
-        self._relayout()
+        self._post_notice(event.level, event.message, show_hidden=False)
 
     def _on_task_started(self, event: TaskStarted) -> None:
         self._task = event.task_id
@@ -484,12 +558,16 @@ class Panel(QWidget):
         self._outcome_line = ""
         self._drop_request_card()
         self._feed_model.start_task(event.task_id, event.text)
+        compact = self._store.get().compact_while_working
         if not self.isVisible():
-            # Started without the panel (voice hot key): while the agent works there is always a visible Stop.
-            self._set_view("bar")
+            # Started without the panel: while the agent works there is always a visible Stop.
+            self._set_view("bar" if compact else "full")
             self._show_passive()
-        elif self._store.get().compact_while_working:
+        elif compact:
             self._set_view("bar")
+        elif self._talk_bar:
+            self._set_view("full")  # the bar only showed the listening: without compact mode the work shows in full
+        self._talk_bar = False
         self._refresh()
 
     def _on_task_finished(self, event: TaskFinished) -> None:
@@ -540,12 +618,14 @@ class Panel(QWidget):
         title = S.strip_marks(event.title) if event.source == "model" else event.title
         card = ConfirmCard(event.request_id, title, event.detail, event.source)
         card.answered.connect(self._actions.answer_confirm)
+        card.answered.connect(self._end_keyboard_answer)
         self._open_request_card(card)
 
     def _on_question(self, event: QuestionAsked) -> None:
         self._drop_notes()
         card = QuestionCard(event.request_id, S.strip_marks(event.question), event.options)
         card.answered.connect(self._actions.answer_question)
+        card.answered.connect(self._end_keyboard_answer)
         self._open_request_card(card)
         if self.isActiveWindow():
             card.field.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -591,6 +671,8 @@ class Panel(QWidget):
 
     def _set_card(self, card: Card | None) -> None:
         old, self._card = self._card, card
+        if isinstance(old, (ConfirmCard, QuestionCard)):
+            self._end_keyboard_answer()
         if old is not None:
             self._card_slot.removeWidget(old)
             old.hide()
@@ -652,6 +734,7 @@ class Panel(QWidget):
         if isinstance(card, QuestionCard) and card.field.isEnabled():
             card.set_answered()
             self._actions.answer_question(card.request_id, text)
+            self._end_keyboard_answer()
             return True
         if isinstance(card, WelcomeCard):
             self._store.update(first_run_done=True)  # whoever sends a request has got started
@@ -686,6 +769,7 @@ class Panel(QWidget):
         voice = self._voice
         if voice is None:
             return
+        self._talk_held = False  # a click session, whatever the hold-to-talk key did before
         state = voice.state
         if state == "listening":
             voice.stop()
@@ -737,15 +821,18 @@ class Panel(QWidget):
         self._clear_interim()
         text = text.strip()
         settings = self._store.get()
+        typed = self._edit.text()
         if not text:
             self._tell(S.VOICE_NOT_HEARD, level="info")
         elif (
             isinstance(self._card, ConfirmCard) or not settings.voice_auto_send or len(text) <= _VOICE_TOO_SHORT
-            or not self._submit(text)
+            or typed.strip() or self._talk_held or not self._submit(text)
         ):
-            # A confirmation is never answered by voice, and one or two characters are what the
-            # recogniser makes of a noise (はい, あっ): the words wait in the field instead.
-            self._edit.set_text(join_text(self._edit.text(), text))
+            # The words wait in the field instead of being sent: a confirmation is never answered
+            # by voice; one or two characters are what the recogniser makes of a noise (はい, あっ);
+            # what the user typed is kept, with the words after it, and both go with Enter; and
+            # while the talk key is still held (listening was cut at its time limit) nothing is sent.
+            self._edit.set_text(join_text(typed, text))
             if self._view != "full":
                 self._choose_view("full")
             if not self.isVisible():
@@ -763,15 +850,79 @@ class Panel(QWidget):
 
     def _clear_interim(self) -> None:
         self._interim = ""
+        self._refusal_told = False
         self._edit.clear_interim()
 
+    def _input_refused(self) -> None:
+        """Keys were typed into the field while it showed speech: say once why they did not go in."""
+        if not self._refusal_told:
+            self._refusal_told = True
+            self._tell(S.VOICE_TYPING_WAIT, level="info")
+
+    # =================================================================== notices
     def _tell(self, message: str, level: str = "warn") -> None:
         """A notice from the panel itself; shown even when the panel was hidden."""
+        self._post_notice(level, message, show_hidden=True)
+
+    def _post_notice(self, level: str, message: str, *, show_hidden: bool) -> None:
+        """Every notice comes through here, so that it is seen whatever view the panel is in.
+
+        Hidden: the panel's own notices bring it up (without the focus); the agent's wait
+        until the panel is shown next. Idle in the bar: the full view opens. While Claude
+        works, the bar shows the notice (its mark and first line) until it is closed or the
+        bar is clicked, and the full view shows it once the request has ended. An info
+        notice's time only runs while it is on screen (see ``NoticeBanner``).
+        """
         self._notice.show_notice(level, message)
-        if not self.isVisible():
-            self._set_view("full")
+        if show_hidden and not self.isVisible():
+            self._set_view("bar" if self.busy else "full")
             self._show_passive()
         self._refresh()
+
+    def _notice_changed(self) -> None:
+        self._place_notice()
+        self._sync_status()
+        self._relayout()
+
+    def _place_notice(self) -> None:
+        """A notice that has not been seen yet, the bar showing and Claude idle: open the full view."""
+        if self._notice.isHidden() or not self._notice.unseen or not self.isVisible():
+            return
+        if self._view == "bar" and not self.busy:
+            self._set_view("full")
+
+    def _bar_notice(self) -> tuple[str, str] | None:
+        """(level, first line) of the notice the bar shows instead of the activity, if any."""
+        banner = self._notice
+        if banner.isHidden() or not banner.unseen or not self.busy:
+            return None
+        if self._voice_state() in ("listening", "transcribing"):
+            return None  # the user is speaking: the bar shows what it hears
+        return banner.level, first_line(banner.message())
+
+    # =========================================================== keyboard answer
+    def _waiting_card(self) -> ConfirmCard | QuestionCard | None:
+        card = self._card
+        return card if isinstance(card, (ConfirmCard, QuestionCard)) and card.waiting else None
+
+    def _answer_by_keyboard(self, card: ConfirmCard | QuestionCard) -> None:
+        """Summoned while a question or confirmation waits: the keyboard goes to its answers."""
+        if not self._keyboard_answer:
+            self._keyboard_answer = True
+            self._return_focus = _foreground_window()  # the window in front before the panel took the keyboard
+        self._sync_focus_mode()
+        self.activateWindow()
+        card.focus_answer()
+
+    def _end_keyboard_answer(self, *_args: object) -> None:
+        """Answered (or the card went): give the keyboard back to the window that had it, then take no focus again."""
+        if not self._keyboard_answer:
+            return
+        self._keyboard_answer = False
+        target, self._return_focus = self._return_focus, 0
+        if target and self.isActiveWindow():
+            _give_focus_to(target)
+        self._sync_focus_mode()
 
     # ============================================================ derived state
     def _refresh(self) -> None:
@@ -779,6 +930,7 @@ class Panel(QWidget):
         settings = self._store.get()
         self._sync_phase_card(settings.first_run_done)
         self._mic.setVisible(self._voice_usable(settings.voice_enabled))
+        self._place_notice()
         self._sync_status()
         self._sync_input()
         self._sync_focus_mode()
@@ -788,9 +940,15 @@ class Panel(QWidget):
         tone, pulse = _DOT[self._phase]
         self._header.dot.set_state(tone, pulse)
         self._header.status.setText(S.PHASE_TEXT[self._phase])
-        self._bar.dot.set_state(tone, pulse)
-        self._bar.text.setText(self._bar_text())
-        self._bar.stop.setVisible(self.busy)
+        bar = self._bar
+        bar.dot.set_state(tone, pulse)
+        notice = self._bar_notice()
+        if notice is not None:
+            bar.mark.set_icon(*NoticeBanner.icon_for(notice[0]))
+        bar.mark.setVisible(notice is not None)
+        bar.text.setText(self._bar_text())
+        bar.stop.setVisible(self.busy)
+        self._notice.set_shown_elsewhere(notice is not None and self._view == "bar" and self.isVisible())
 
     def _voice_state(self) -> str:
         return self._voice.state if self._voice is not None else "off"
@@ -801,6 +959,9 @@ class Panel(QWidget):
             return self._interim or S.VOICE_LISTENING
         if voice == "transcribing":
             return S.VOICE_TRANSCRIBING
+        notice = self._bar_notice()
+        if notice is not None:
+            return notice[1]
         phase_text = S.PHASE_TEXT[self._phase]
         if self.busy:
             if self._phase in (Phase.STOPPING, Phase.CONFIRMING) or self._task is None:
@@ -825,8 +986,8 @@ class Panel(QWidget):
         elif self.busy and not self._editing:
             placeholder = S.PLACEHOLDER_BUSY
         else:
-            placeholder = S.PLACEHOLDER
-        self._edit.setPlaceholderText(placeholder)
+            placeholder = self._idle_placeholder()
+        self._edit.set_placeholder(placeholder)
         if self._stop_shown():
             self._send.set_icon("stop", "danger")
             self._send.set_tip(S.TIP_STOP)
@@ -836,12 +997,27 @@ class Panel(QWidget):
             self._send.set_tip(S.TIP_SEND)
             self._send.setEnabled(available and self._edit.has_text())
 
+    def _idle_placeholder(self) -> str:
+        """The empty field names the hot keys (the user's own; the voice key only while voice input is on)."""
+        hints = []
+        if self.hotkeys_shown:
+            settings = self._store.get()
+            summon = _hotkey_label(settings.hotkey_summon)
+            if summon:
+                hints.append(S.HOTKEY_HINT_SUMMON.format(keys=summon))
+            talk = _hotkey_label(settings.hotkey_talk) if self._voice_usable(settings.voice_enabled) else ""
+            if talk:
+                hints.append(S.HOTKEY_HINT_TALK.format(keys=talk))
+        return "\n".join([S.PLACEHOLDER, "・".join(hints)]) if hints else S.PLACEHOLDER
+
     def _sync_focus_mode(self) -> None:
         """No-activate mode while the agent works, so that a click on Stop never changes the active window."""
         handle = self.windowHandle()
         if handle is None:
             return
-        no_activate = self.busy and not self._editing and not isinstance(self._card, QuestionCard)
+        no_activate = (
+            self.busy and not self._editing and not isinstance(self._card, QuestionCard) and not self._keyboard_answer
+        )
         if bool(handle.flags() & Qt.WindowType.WindowDoesNotAcceptFocus) != no_activate:
             handle.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, no_activate)
 
@@ -855,12 +1031,18 @@ class Panel(QWidget):
         self._set_view(view)
 
     def _set_view(self, view: str) -> None:
+        if view == "full":
+            self._talk_bar = False
         if view == self._view:
             return
         self._view = view
         self.setUpdatesEnabled(False)
-        self._full.setVisible(view == "full")
-        self._bar.setVisible(view == "bar")
+        # The old view goes first: a part of the new one that sizes itself as it is shown
+        # (the request field) lays the window out, and must not find both views in it.
+        old, new = (self._bar, self._full) if view == "full" else (self._full, self._bar)
+        old.setVisible(False)
+        new.setVisible(True)
+        self._sync_status()  # what the bar shows depends on the view (a notice seen in the full view)
         self._relayout()
         self.setUpdatesEnabled(True)
 
@@ -948,9 +1130,10 @@ class Panel(QWidget):
         When the limit is hit the feed gives way (it scrolls, and goes when not even one row
         of it would be left); cards and the request field keep their size. Only when that is
         not enough, on a small screen with much open at once, the others follow one after the
-        other: the text of the card and then the notice show fewer lines, then the request
-        field does, and at the very last the card scrolls as a whole (its buttons may then be
-        out of sight, which is why it comes last).
+        other: the notice shows fewer lines, then the request field does, and only then the
+        text of the card (the question or confirmation is what the user must read). At the
+        very last the card scrolls as a whole (its buttons may then be out of sight, which is
+        why it comes last).
         """
         inner = width - 2 - 2 * theme.PAD  # width of cards, banners and feed rows
         self._edit.set_line_limit(RequestEdit.MAX_LINES)
@@ -979,10 +1162,6 @@ class Panel(QWidget):
                 self._body.setVisible(has_body)
                 self._body_line.setVisible(has_body)
             over = self._full_height() - max_height
-        if over > 0 and card is not None:
-            card_height = card.fit(inner, max(card_height - over, 0), min_lines=1)
-            self._card_area.setFixedHeight(card_height)
-            over = self._full_height() - max_height
         if over > 0 and notice_height > 0:
             self._notice.fit(inner, notice_height - over)
             over = self._full_height() - max_height
@@ -990,6 +1169,10 @@ class Panel(QWidget):
         while over > 0 and lines > 1:
             lines -= 1
             self._edit.set_line_limit(lines)
+            over = self._full_height() - max_height
+        if over > 0 and card is not None:
+            card_height = card.fit(inner, max(card_height - over, 0), min_lines=1)
+            self._card_area.setFixedHeight(card_height)
             over = self._full_height() - max_height
         if over > 0 and card is not None:
             self._card_area.setFixedHeight(max(_CARD_MIN_HEIGHT, card_height - over))
@@ -1139,6 +1322,8 @@ class Panel(QWidget):
         super().showEvent(event)
         self._put_back_left = _PUT_BACK_TRIES
         self._sync_focus_mode()
+        self._place_notice()  # shown to bring a notice into sight (by the app, too): in the full view when idle
+        self._sync_status()
         self._relayout()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:

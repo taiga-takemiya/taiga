@@ -10,6 +10,7 @@ import html
 import math
 import unicodedata
 import weakref
+from dataclasses import dataclass
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -502,6 +503,7 @@ class TextBlock(QWidget):
     """
 
     _selection_owner: "weakref.ref[TextBlock] | None" = None
+    selection_changed = Signal()  # some text became selected, or nothing is selected any more
 
     def __init__(
         self, text: str = "", *, tone: str = "text", point_size: float = theme.BASE_PT, bold: bool = False,
@@ -542,7 +544,7 @@ class TextBlock(QWidget):
             return
         self._text = text
         self._layout.setText(text.replace("\n", _LINE_BREAK))
-        self._selection = None
+        self._set_selection(None)
         self._laid_out_for = -1
         self.updateGeometry()
         self.update()
@@ -646,6 +648,15 @@ class TextBlock(QWidget):
         layout.draw(painter, QPointF(0.0, 0.0), selections)
 
     # --------------------------------------------------------------- selection
+    def has_selection(self) -> bool:
+        return self._selection is not None and self._selection[0] != self._selection[1]
+
+    def _set_selection(self, selection: tuple[int, int] | None) -> None:
+        had = self.has_selection()
+        self._selection = selection
+        if self.has_selection() != had:
+            self.selection_changed.emit()
+
     def selected_text(self) -> str:
         if self._selection is None:
             return ""
@@ -653,12 +664,12 @@ class TextBlock(QWidget):
 
     def select_all(self) -> None:
         self._take_selection()
-        self._selection = (0, len(self._layout.text().encode("utf-16-le")) // 2)
+        self._set_selection((0, len(self._layout.text().encode("utf-16-le")) // 2))
         self.update()
 
     def clear_selection(self) -> None:
         if self._selection is not None:
-            self._selection = None
+            self._set_selection(None)
             self.update()
 
     def copy(self) -> None:
@@ -686,13 +697,13 @@ class TextBlock(QWidget):
             return super().mousePressEvent(event)
         self._take_selection()
         offset = self._offset_at(event.position())
-        self._selection = (offset, offset)
+        self._set_selection((offset, offset))
         self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if not self._selectable or self._selection is None or not event.buttons() & Qt.MouseButton.LeftButton:
             return super().mouseMoveEvent(event)
-        self._selection = (self._selection[0], self._offset_at(event.position()))
+        self._set_selection((self._selection[0], self._offset_at(event.position())))
         self.update()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -723,10 +734,10 @@ class ScrollText(QScrollArea):
 
     def __init__(
         self, text: str = "", *, max_lines: int = 6, tone: str = "text", point_size: float = theme.BASE_PT,
-        parent: QWidget | None = None,
+        bold: bool = False, parent: QWidget | None = None,
     ):
         super().__init__(parent)
-        self.block = TextBlock(text, tone=tone, point_size=point_size)
+        self.block = TextBlock(text, tone=tone, point_size=point_size, bold=bold)
         self._max_lines = max_lines
         self._limit: int | None = None
         self._min_lines = 1
@@ -802,6 +813,12 @@ class _ImeAware:
         return bool(self._preedit)
 
 
+_EDITING_KEYS = (
+    QKeySequence.StandardKey.Paste, QKeySequence.StandardKey.Cut, QKeySequence.StandardKey.Undo,
+    QKeySequence.StandardKey.Redo, QKeySequence.StandardKey.DeleteStartOfWord, QKeySequence.StandardKey.DeleteEndOfWord,
+)
+
+
 def join_text(existing: str, added: str) -> str:
     """Append recognised speech to typed text (a space only between two Latin words)."""
     if not existing:
@@ -817,6 +834,7 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
     submitted = Signal()
     pressed = Signal()  # mouse press inside the field
     height_changed = Signal()
+    refused_input = Signal()  # a key that would change the text came while speech was being shown
 
     MAX_LINES = 4
     MARGIN = 1  # around the text; outside the viewport, so a scrolled field shows no sliver of the line above
@@ -841,6 +859,7 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         self._interim_start = 0
         self._fitting = False
         self._line_limit = self.MAX_LINES  # lines shown before the field scrolls (see set_line_limit)
+        self._placeholder_count: tuple[str, int] | None = None  # lines of the hint, as last measured
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
         self.textChanged.connect(self._fit_height)
         self._fit_height()
@@ -898,8 +917,44 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
             return layout.lineAt(0).height()
         return math.ceil(QFontMetricsF(self.font()).lineSpacing())
 
+    def set_placeholder(self, text: str) -> None:
+        """The hint shown in the empty field; the empty field is as tall as its lines (up to the maximum)."""
+        if text != self.placeholderText():
+            self.setPlaceholderText(text)
+            self._fit_height()
+
+    def _placeholder_lines(self) -> int:
+        """Lines of the hint as Qt draws it in the empty field (word wrap at the viewport width).
+
+        Measured while the field is on screen; a hidden field may never have had its real
+        width, so it keeps the count it had (and is measured again when it is shown).
+        """
+        text = self.placeholderText()
+        if not self.isVisible():
+            known = self._placeholder_count
+            return known[1] if known is not None and known[0] == text else text.count("\n") + 1
+        width = max(self.viewport().width(), 1)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WordWrap)
+        count = 0
+        for paragraph in self.placeholderText().split("\n"):
+            layout = QTextLayout(paragraph, self.font())
+            layout.setTextOption(option)
+            layout.beginLayout()
+            while count <= self.MAX_LINES:
+                line = layout.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(width)
+                count += 1
+            layout.endLayout()
+        self._placeholder_count = (text, count)
+        return count
+
     def _line_count(self) -> int:
         """Lines on screen, wrapped ones included; stops counting once past the maximum."""
+        if self.document().isEmpty() and self.placeholderText():
+            return max(1, min(self._placeholder_lines(), self.MAX_LINES))
         layout = self.document().documentLayout()
         count = 0
         block = self.document().firstBlock()
@@ -947,6 +1002,10 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
         self._fit_height()
         self.ensureCursorVisible()  # a field that got lower keeps showing the line being typed
 
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)
+        self._fit_height()  # the hint may have changed while the field was hidden
+
     def background(self) -> str:
         """The colour behind the text (the field box paints it; see ``RequestBox``)."""
         p = theme.palette()
@@ -976,8 +1035,23 @@ class RequestEdit(_ImeAware, QPlainTextEdit):
             painter.fillRect(QRectF(0.0, 0.0, self.viewport().width(), strip), QColor(self.background()))
 
     # ------------------------------------------------------------------- input
+    def _would_edit(self, event: QKeyEvent) -> bool:
+        """Would this key change the text (typing, deleting, pasting, undoing)?"""
+        if any(event.matches(key) for key in _EDITING_KEYS):
+            return True
+        if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return True
+        text = event.text()
+        return bool(text) and text.isprintable()
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
+        if self._interim_base is not None and self._would_edit(event):
+            # Speech is being shown after the typed text: the field takes no typing now.
+            # Say so instead of swallowing the keys without a word.
+            event.accept()
+            self.refused_input.emit()
+            return
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self.composing or self.isReadOnly():
                 event.accept()  # the input method is confirming a conversion: not a send
@@ -1131,20 +1205,22 @@ class FlowLayout(QLayout):
         for item in self._items:
             hint = item.sizeHint()
             width = min(hint.width(), rect.width())
+            # An item that wraps its text (a long option) is as tall as its lines at this width.
+            height = item.heightForWidth(width) if item.hasHeightForWidth() else hint.height()
             if x > rect.x() and x + width > rect.right() + 1:
                 x, y, row_height = rect.x(), y + row_height + self._gap, 0
             if apply:
-                item.setGeometry(QRect(x, y, width, hint.height()))
+                item.setGeometry(QRect(x, y, width, height))
             x += width + self._gap
-            row_height = max(row_height, hint.height())
+            row_height = max(row_height, height)
         return y + row_height - rect.y()
 
 
 # =============================================================================== cards
 class Card(RoundBox):
-    """A rounded surface for something that needs the user; one scrollable part keeps it short."""
+    """A rounded surface for something that needs the user; its scrollable texts keep it short."""
 
-    MIN_LINES = 2  # lines of the scrollable text that stay visible when the card is at its height limit
+    MIN_LINES = 2  # lines of each scrollable text that stay visible when the card is at its height limit
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(lambda p: p.surface, lambda p: p.border, parent)
@@ -1152,25 +1228,31 @@ class Card(RoundBox):
         self._body = QVBoxLayout(self)
         self._body.setContentsMargins(theme.PAD, 8, theme.PAD, 10)
         self._body.setSpacing(6)
-        self._flex: ScrollText | None = None  # the text that scrolls when the card must be shorter
+        self._flex: ScrollText | None = None  # the text that scrolls first when the card must be shorter
+        self._flex_after: list[ScrollText] = []  # texts that give way after it, in this order (full width each)
 
     def fit(self, width: int, max_height: int = theme.CARD_MAX_HEIGHT, min_lines: int | None = None) -> int:
         """Fix the height for ``width`` and return it.
 
-        Natural height when that is at most ``max_height``; otherwise the scrollable text
-        gets shorter, down to ``min_lines`` (default: ``MIN_LINES``). A card whose other
-        parts alone need more than ``max_height`` stays taller than it: buttons are never cut off.
+        Natural height when that is at most ``max_height``; otherwise the scrollable texts
+        get shorter one after the other, each down to ``min_lines`` (default: ``MIN_LINES``).
+        A card whose other parts alone need more than ``max_height`` stays taller than it:
+        buttons are never cut off.
         """
         if min_lines is None:
             min_lines = self.MIN_LINES
-        flex = self._flex
-        if flex is not None:
-            flex.set_limit(None)
+        parts = [part for part in (self._flex, *self._flex_after) if part is not None]
+        for part in parts:
+            part.set_limit(None)
         height = fresh_height(self, width)
-        if height > max_height and flex is not None and not flex.isHidden():
-            margins = self._body.contentsMargins()
-            shown = flex.heightForWidth(width - margins.left() - margins.right())
-            flex.set_limit(shown - (height - max_height), min_lines)
+        margins = self._body.contentsMargins()
+        inner = width - margins.left() - margins.right()
+        for part in parts:
+            if height <= max_height:
+                break
+            if part.isHidden():
+                continue
+            part.set_limit(part.heightForWidth(inner) - (height - max_height), min_lines)
             height = fresh_height(self, width)
         self.setFixedHeight(height)
         return height
@@ -1193,10 +1275,28 @@ def _tag(text: str, tone: str = "") -> QLabel:
     return label
 
 
+def _press_focused_button(card: QWidget, event: QKeyEvent) -> bool:
+    """Enter on a button of the card that has the keyboard focus presses it (Space already does)."""
+    if event.key() not in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        return False
+    focused = card.window().focusWidget()
+    if isinstance(focused, QPushButton) and focused.hasFocus() and focused.isEnabled() and card.isAncestorOf(focused):
+        focused.click()
+        return True
+    return False
+
+
 class ConfirmCard(Card):
-    """Asks before a risky step. Only a mouse click answers: no key can approve by accident."""
+    """Asks before a risky step.
+
+    Nothing answers it by accident: its buttons take no keys, so typing meant for another
+    window can never approve. Only when the user calls the panel with the summon hot key
+    to answer by keyboard (``focus_answer``) do they take Tab, Space and Enter, and the
+    focus starts on "やめる".
+    """
 
     answered = Signal(int, bool)
+    TITLE_LINES = 4  # a longer title (a long control name) scrolls
 
     def __init__(self, request_id: int, title: str, detail: str = "", source: str = "model", parent: QWidget | None = None):
         super().__init__(parent)
@@ -1205,17 +1305,34 @@ class ConfirmCard(Card):
         head.addWidget(_tag(S.CONFIRM_TAG.get(source, S.CONFIRM_TAG["model"]), "warn" if source == "policy" else ""))
         head.addStretch(1)
         self._body.addLayout(head)
-        self.title = TextBlock(title, bold=True)
+        self.title = ScrollText(title, max_lines=self.TITLE_LINES, bold=True)
         self._body.addWidget(self.title)
         self.detail = ScrollText(detail, max_lines=6)
         self.detail.setVisible(bool(detail.strip()))
         self._body.addWidget(self.detail)
         self._flex = self.detail
+        self._flex_after = [self.title]
         self.deny = button(S.CONFIRM_DENY, focusable=False)
         self.approve = button(S.CONFIRM_APPROVE, "primary", focusable=False)
         self.deny.clicked.connect(lambda: self._answer(False))
         self.approve.clicked.connect(lambda: self._answer(True))
         self._body.addLayout(self._button_row(self.deny, self.approve))
+
+    @property
+    def waiting(self) -> bool:
+        """Not answered yet."""
+        return self.deny.isEnabled()
+
+    def focus_answer(self) -> None:
+        """Let the keyboard answer (Tab, Space, Enter), starting on the safe choice."""
+        for item in (self.deny, self.approve):
+            item.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        QWidget.setTabOrder(self.deny, self.approve)
+        self.deny.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not _press_focused_button(self, event):
+            super().keyPressEvent(event)
 
     def _answer(self, approved: bool) -> None:
         self.deny.setEnabled(False)
@@ -1227,33 +1344,109 @@ class OptionButton(QPushButton):
     """One answer the model offers; clicking it sends exactly that text.
 
     The text is the model's: an "&" is shown as it is (it never becomes a keyboard
-    shortcut that could answer the question), and a text too long for the card is cut
-    with "…" instead of making the card wider than the panel (all of it is in the tool tip).
+    shortcut that could answer the question). A text too long for one line wraps, to at
+    most ``MAX_LINES`` lines; a still longer one is cut in the middle with "…", so that its
+    start and its end (where two options usually differ) both stay in sight. The card never
+    gets wider than the panel, and all of the text is in the tool tip.
     """
 
     MIN_WIDTH = 48
+    MAX_LINES = 3
 
     def __init__(self, option: str, parent: QWidget | None = None):
         super().__init__(option.replace("&", "&&"), parent)
         self.option = option
+        self._flat = " ".join(option.split())  # one paragraph: the label wraps by itself
+        self._lines: dict[int, list[str]] = {}  # lines for a text width
         self.setProperty("kind", "")
         self.setAutoDefault(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        # Preferred, not QPushButton's Minimum: layouts may make it narrower than its text.
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        # Preferred, not QPushButton's Minimum: layouts may make it narrower than its text;
+        # it is then as tall as its wrapped lines.
+        policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
         self.setToolTip(plain_tip(option))
         self.setAccessibleName(option)
+
+    # ---------------------------------------------------------------- lines
+    def _padding(self) -> QSize:
+        """What the style adds around the text (border and padding)."""
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        probe = QSize(200, 200)  # large enough for no minimum size of the style to matter
+        outer = self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, option, probe, self)
+        return QSize(max(outer.width() - probe.width(), 0), max(outer.height() - probe.height(), 0))
+
+    def _wrap(self, text: str, room: int) -> list[str]:
+        layout = QTextLayout(text, self.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        lines: list[str] = []
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(room)
+            lines.append(_utf16_slice(text, line.textStart(), line.textStart() + line.textLength()).strip())
+        layout.endLayout()
+        return lines or [""]
+
+    def lines_for(self, room: int) -> list[str]:
+        """The label's lines in a text area ``room`` pixels wide."""
+        room = max(room, 1)
+        cached = self._lines.get(room)
+        if cached is not None:
+            return cached
+        text = self._flat
+        lines = self._wrap(text, room)
+        if len(lines) > self.MAX_LINES:
+            # Keep as much of the start and of the end as fits in the lines, "…" between them.
+            lines = self._wrap("…", room)
+            low, high = 1, len(text) - 1
+            while low <= high:
+                keep = (low + high) // 2
+                head, tail = text[: (keep + 1) // 2].rstrip(), text[len(text) - keep // 2:].lstrip()
+                candidate = self._wrap(f"{head}…{tail}", room)
+                if len(candidate) <= self.MAX_LINES:
+                    lines, low = candidate, keep + 1
+                else:
+                    high = keep - 1
+        if len(self._lines) > 32:
+            self._lines.clear()
+        self._lines[room] = lines
+        return lines
+
+    def _room(self, width: int) -> int:
+        return width - self._padding().width()
+
+    def _height_for_lines(self, count: int) -> int:
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        text_height = math.ceil(count * QFontMetricsF(self.font()).lineSpacing())
+        size = self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, option, QSize(10, text_height), self)
+        return size.height()
+
+    # ----------------------------------------------------------------- sizes
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        lines = len(self.lines_for(self._room(width)))
+        return max(self._height_for_lines(lines), super().sizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        return super().sizeHint()  # the whole text on one line
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
         return QSize(min(hint.width(), self.MIN_WIDTH), hint.height())
 
     def shown_text(self) -> str:
-        """The label as drawn at the current width (without "&" escaping)."""
-        option = QStyleOptionButton()
-        self.initStyleOption(option)
-        room = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self).width()
-        return self.fontMetrics().elidedText(self.option, Qt.TextElideMode.ElideRight, max(room, 0))
+        """The label as drawn at the current width, one line per line (without "&" escaping)."""
+        return "\n".join(self.lines_for(self._room(self.width())))
 
     def paintEvent(self, _event: object) -> None:
         option = QStyleOptionButton()
@@ -1304,6 +1497,20 @@ class QuestionCard(Card):
         row.addWidget(self.field, 1)
         row.addWidget(self.send)
         self._body.addLayout(row)
+
+    @property
+    def waiting(self) -> bool:
+        """Not answered yet."""
+        return self.field.isEnabled()
+
+    def focus_answer(self) -> None:
+        """The keyboard starts on the first option (Tab goes on to the others and the field)."""
+        target = next((choice for choice in self.option_buttons if choice.isEnabled()), None)
+        (target or self.field).setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not _press_focused_button(self, event):
+            super().keyPressEvent(event)
 
     def _send_field(self) -> None:
         text = self.field.text().strip()
@@ -1383,17 +1590,40 @@ class WelcomeCard(Card):
 
 
 # ============================================================================= banners
-class NoticeBanner(RoundBox):
-    """A slim message under the header; info goes away by itself, warnings stay until closed."""
+@dataclass
+class _Notice:
+    level: str  # info | warn | error
+    message: str
+    seen: bool = False  # has been on screen in the banner
 
-    closed = Signal()
-    INFO_TIMEOUT_MS = 8000
+
+class NoticeBanner(RoundBox):
+    """A slim message under the header, one at a time.
+
+    Warnings and errors stay until they are closed. A newer one is shown in front and the
+    older ones wait behind it (closing one brings back the one before, at most
+    ``MAX_WAITING`` are kept). An info notice is shown in front of them and goes away by
+    itself: its time grows with its length, and it only runs while the notice can be seen
+    (here, or where the panel shows it instead: ``set_shown_elsewhere``) and is not being
+    read (pointer on it, text in it selected). It never takes a warning with it.
+    """
+
+    closed = Signal()  # the last notice went away
+    changed = Signal()  # another notice is in front now (or none)
+    INFO_TIMEOUT_MS = 8000  # an info notice of up to 19 characters
+    INFO_MS_PER_20_CHARS = 1000  # ... and this much longer for every 20 characters more
+    INFO_MAX_MS = 30000
+    MAX_WAITING = 3
     MAX_LINES = 4
     _TONES = {"info": ("info", "muted"), "warn": ("warning", "warn"), "error": ("warning", "danger")}
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(self._fill_color, self._border_color, parent)
-        self.level = "info"
+        self._entries: list[_Notice] = []  # the one in front is the last
+        self._remaining_ms = 0  # time left for the info notice in front
+        self._hovered = False
+        self._hovered_elsewhere = False
+        self._shown_elsewhere = False
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 4, 4)
         layout.setSpacing(6)
@@ -1419,8 +1649,36 @@ class NoticeBanner(RoundBox):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(self.INFO_TIMEOUT_MS)
-        self._timer.timeout.connect(self.dismiss)
+        self._timer.timeout.connect(self._timed_out)
+        self.text.block.selection_changed.connect(self._sync_timer)
         self.hide()
+
+    # ----------------------------------------------------------------- state
+    @property
+    def level(self) -> str:
+        return self._entries[-1].level if self._entries else "info"
+
+    @property
+    def unseen(self) -> bool:
+        """The notice in front has not been on screen in this banner yet."""
+        return bool(self._entries) and not self._entries[-1].seen
+
+    def message(self) -> str:
+        return self.text.text()
+
+    def messages(self) -> list[tuple[str, str]]:
+        """(level, text) of every notice kept, the one in front last."""
+        return [(entry.level, entry.message) for entry in self._entries]
+
+    @classmethod
+    def icon_for(cls, level: str) -> tuple[str, str]:
+        """Icon name and tone that mark a notice of this level (also where the panel shows it instead)."""
+        return cls._TONES.get(level, cls._TONES["info"])
+
+    @classmethod
+    def info_duration_ms(cls, message: str) -> int:
+        """How long an info notice stays on screen: longer texts take longer to read."""
+        return min(cls.INFO_TIMEOUT_MS + cls.INFO_MS_PER_20_CHARS * (len(message) // 20), cls.INFO_MAX_MS)
 
     def _signal(self, p: theme.Palette) -> str:
         return p.warn if self.level == "warn" else p.danger
@@ -1431,25 +1689,100 @@ class NoticeBanner(RoundBox):
     def _border_color(self, p: theme.Palette) -> str:
         return p.border if self.level == "info" else p.tint_border(self._signal(p))
 
-    def message(self) -> str:
-        return self.text.text()
-
+    # --------------------------------------------------------------- changes
     def show_notice(self, level: str, message: str) -> None:
-        self.level = level if level in self._TONES else "info"
-        self._icon.set_icon(*self._TONES[self.level])
-        self.text.set_text(message)
-        if self.level == "info":
-            self._timer.start()
-        else:
-            self._timer.stop()
-        self.show()
-        self.update()
+        level = level if level in self._TONES else "info"
+        # The same text again is one notice (now in front); an info notice in front is
+        # replaced by whatever comes next, a warning is never replaced, only covered.
+        kept = [entry for entry in self._entries if entry.message != message and entry.level != "info"]
+        kept.append(_Notice(level, message))
+        self._entries = kept[-self.MAX_WAITING:]
+        self._remaining_ms = self.info_duration_ms(message) if level == "info" else 0
+        self._timer.stop()
+        self._show_front()
 
     def dismiss(self) -> None:
+        """The notice in front goes (closed, or its time ran out); the one before it comes back."""
+        if self._entries:
+            self._entries.pop()
         self._timer.stop()
-        if not self.isHidden():
-            self.hide()
-            self.closed.emit()
+        self._remaining_ms = 0  # what waits behind is never an info notice
+        self._show_front()
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self.dismiss()
+
+    def _timed_out(self) -> None:
+        if self._entries and self._entries[-1].level == "info":
+            self.dismiss()
+
+    def _show_front(self) -> None:
+        if not self._entries:
+            if not self.isHidden():
+                self.hide()
+                self.changed.emit()
+                self.closed.emit()
+            return
+        front = self._entries[-1]
+        self._icon.set_icon(*self._TONES[front.level])
+        self.text.set_text(front.message)
+        self.text.verticalScrollBar().setValue(0)  # from its first line
+        self.show()
+        self.update()
+        self._note_seen()
+        self._sync_timer()
+        self.changed.emit()
+
+    # ----------------------------------------------------------------- timer
+    def set_shown_elsewhere(self, shown: bool) -> None:
+        """The panel shows the notice in front somewhere else (the bar), so its time runs there."""
+        if shown != self._shown_elsewhere:
+            self._shown_elsewhere = shown
+            self._sync_timer()
+
+    def set_hovered_elsewhere(self, hovered: bool) -> None:
+        """The pointer is on the place that shows the notice instead of this banner."""
+        if hovered != self._hovered_elsewhere:
+            self._hovered_elsewhere = hovered
+            self._sync_timer()
+
+    def _note_seen(self) -> None:
+        if self._entries and self.isVisible():
+            self._entries[-1].seen = True
+
+    def _sync_timer(self) -> None:
+        """Run the info timer only while the notice can be seen and nobody is reading it."""
+        run = (
+            bool(self._entries) and self._entries[-1].level == "info"
+            and (self.isVisible() or self._shown_elsewhere)
+            and not (self._hovered or self._hovered_elsewhere or self.text.block.has_selection())
+        )
+        if run and not self._timer.isActive():
+            self._timer.start(max(self._remaining_ms, 1))
+        elif not run and self._timer.isActive():
+            self._remaining_ms = max(self._timer.remainingTime(), 1)
+            self._timer.stop()
+
+    def enterEvent(self, event: object) -> None:
+        super().enterEvent(event)
+        self._hovered = True
+        self._sync_timer()
+
+    def leaveEvent(self, event: object) -> None:
+        super().leaveEvent(event)
+        self._hovered = False
+        self._sync_timer()
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)
+        self._note_seen()
+        self._sync_timer()
+
+    def hideEvent(self, event: object) -> None:
+        super().hideEvent(event)
+        self._hovered = False
+        self._sync_timer()
 
     def fit(self, width: int, max_height: int | None = None) -> int:
         """Fix the height for ``width`` and return it; above ``max_height`` the text shows fewer lines (and scrolls)."""
@@ -1544,29 +1877,46 @@ class StatusLine(QWidget):
         layout.setSpacing(4)
         self._plan_icon = IconView("warning", "warn", 12)
         self.plan = ElidedLabel(tone="muted", point_size=theme.SMALL_PT)
-        self._usage_icon = IconView("warning", "danger", 12)
         self.usage = QLabel()
         self.usage.setFont(theme.ui_font(theme.SMALL_PT))
         set_tone(self.usage, "muted")
         layout.addWidget(self._plan_icon)
         layout.addWidget(self.plan, 1)
         layout.addSpacing(8)
-        layout.addWidget(self._usage_icon)
         layout.addWidget(self.usage)
         self._plan_icon.hide()
-        self._usage_icon.hide()
         self.setFixedHeight(math.ceil(QFontMetricsF(theme.ui_font(theme.SMALL_PT)).height()) + 2)
+        self._session: tuple[str, bool, str] | None = None  # model, plan sign-in, plan name
+        self._overage = False
 
     def set_session(self, model: str, plan_login: bool, plan: str = "") -> None:
-        self._plan_icon.setVisible(not plan_login)
-        if plan_login:
+        self._session = (model, plan_login, plan)
+        self._show_plan()
+
+    def _show_plan(self) -> None:
+        """One honest state: while extra usage is paid for, the line says so instead of "in the plan"."""
+        model, plan_login, plan = self._session or ("", True, "")
+        if self._overage:
+            self.plan.setText(S.overage_text(model))
+            self.plan.set_tone("danger")
+            self.plan.setToolTip(S.OVERAGE_TIP)
+            self._plan_icon.set_icon("warning", "danger")
+            self._plan_icon.show()
+        elif self._session is None:
+            self.plan.setText("")
+            self.plan.setToolTip("")
+            self._plan_icon.hide()
+        elif plan_login:
             self.plan.setText(S.plan_text(plan, model))
             self.plan.set_tone("muted")
             self.plan.setToolTip("")
+            self._plan_icon.hide()
         else:
             self.plan.setText(S.NOT_PLAN)
             self.plan.set_tone("warn")
             self.plan.setToolTip(S.NOT_PLAN_TIP)
+            self._plan_icon.set_icon("warning", "warn")
+            self._plan_icon.show()
         self._plan_icon.setToolTip(self.plan.toolTip())
 
     def is_empty(self) -> bool:
@@ -1577,13 +1927,12 @@ class StatusLine(QWidget):
         self, status: str, limit_type: str = "", utilization: float | None = None, resets_at: int | None = None,
         using_overage: bool = False,
     ) -> None:
-        self._usage_icon.setVisible(using_overage)
-        if using_overage:
-            self.usage.setText(S.OVERAGE)
-            set_tone(self.usage, "danger")
-            self.usage.setToolTip(S.OVERAGE_TIP)
+        self._overage = using_overage
+        if using_overage:  # the plan part of the line says it
+            self.usage.setText("")
+            self.usage.setToolTip("")
         else:
             self.usage.setText(S.usage_text(limit_type, utilization, status))
             set_tone(self.usage, {"allowed_warning": "warn", "rejected": "danger"}.get(status, "muted"))
             self.usage.setToolTip(S.reset_tip(resets_at))
-        self._usage_icon.setToolTip(self.usage.toolTip())
+        self._show_plan()

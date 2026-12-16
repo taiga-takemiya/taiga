@@ -34,6 +34,9 @@ TICK_MS = 66  # level display and the checks while listening, about 15 times a s
 PARTIAL_SECONDS = 0.4  # interim text is refreshed about this often ...
 PARTIAL_MAX_SECONDS = 15.0  # ... but not for long recordings: every refresh decodes all of it
 SILENT_SECONDS = 0.5  # a recording this long without one non-zero sample means a dead microphone
+#: No sound at all from the microphone for this long (a block is due every 0.1 s): it was
+#: unplugged or went to sleep without an error. Some Bluetooth headsets take a second to start.
+STALL_SECONDS = 3.0
 
 # ---- text for the user ----------------------------------------------------------
 DEFAULT_MICROPHONE = "既定のマイク"
@@ -45,6 +48,8 @@ MSG_SILENT = (
     "マイクから音が届いていません。ミュートと、"
     "Windows の「設定 → プライバシーとセキュリティ → マイク」を確認してください。"
 )
+MSG_NO_AUDIO = "マイクから音が届いていません。マイクの接続を確認して、もう一度お試しください。"
+MSG_CUT = "聞き取りは{seconds}秒までのため、そこで区切りました。続きがあれば、もう一度話してください。"
 NOT_READY = {
     "off": "音声入力の準備ができていません。",
     "needs_model": "音声モデルがまだダウンロードされていません。",
@@ -132,6 +137,7 @@ class VoiceInput(QObject):
         self._last_download: _Download | None = None  # may still be cleaning up after a cancel
         self._take = 0  # number of the current recording; results of older ones are dropped
         self._auto_stop = False
+        self._cut_reason = ""  # why this recording was ended by us rather than by the user ("" = it was not)
         self._listening_since = 0.0
         self._partials = False  # interim decodes are still worth doing for this recording
         self._partial_running = False
@@ -148,6 +154,14 @@ class VoiceInput(QObject):
     @property
     def state(self) -> str:
         return self._state
+
+    @property
+    def cut_short(self) -> bool:
+        """The recording whose ``final`` arrives now was cut off by the time limit or a silent
+        microphone, not ended by the user: there may be more to say, so it should not be sent
+        by itself. The reason follows as an ``error`` right after the ``final``.
+        """
+        return bool(self._cut_reason)
 
     # ================================================================= model
     def prepare(self) -> None:
@@ -257,6 +271,7 @@ class VoiceInput(QObject):
         self._recorder = recorder
         self._take += 1
         self._auto_stop = auto_stop
+        self._cut_reason = ""
         self._listening_since = self._partial_at = time.monotonic()
         self._partials = True
         self._partial_running = False
@@ -316,15 +331,21 @@ class VoiceInput(QObject):
         if self._recorder is not recorder:
             return  # a slot ended the recording
         now = time.monotonic()
+        if getattr(recorder, "seconds_since_block", 0.0) >= STALL_SECONDS:
+            log.warning("the microphone stopped delivering sound")
+            self._end_now(MSG_NO_AUDIO)  # neither the pause rule nor the key would end this soon
+            return
         if now - self._listening_since >= endpoint.MAX_SECONDS:
-            self._end_now()  # also for a held key: a key-up that never arrives must not keep the microphone open
+            # Also for a held key: a key-up that never arrives must not keep the microphone open.
+            self._end_now(_cut_message())
             return
         partial_due = self._partials and not self._partial_running and now - self._partial_at >= PARTIAL_SECONDS
         if not (self._auto_stop or partial_due):
             return
         samples, rate = recorder.snapshot()
-        if self._auto_stop and endpoint.stop_reason(samples, rate) is not None:
-            self._end_now()
+        reason = endpoint.stop_reason(samples, rate) if self._auto_stop else None
+        if reason is not None:
+            self._end_now(_cut_message() if reason == endpoint.TOO_LONG else "")
             return
         if not partial_due:
             return
@@ -336,9 +357,13 @@ class VoiceInput(QObject):
             take, recognizer = self._take, self._recognizer
             self._worker.submit(lambda: self._partial_job(take, recognizer, samples, rate))
 
-    def _end_now(self) -> None:
-        """Listening ended by itself (pause after speech, nothing said, too long): no tail to wait for."""
+    def _end_now(self, cut_reason: str = "") -> None:
+        """Listening ended by itself (pause after speech, nothing said, too long): no tail to wait for.
+
+        ``cut_reason``: the recording was cut off (time limit, silent microphone); told after the ``final``.
+        """
         self._timer.stop()
+        self._cut_reason = cut_reason
         self._set_state("transcribing")
         self._finish()
 
@@ -348,7 +373,7 @@ class VoiceInput(QObject):
 
         if self._state != "transcribing" or self._recorder is None:
             return  # a slot cancelled while the state changed
-        take = self._take
+        take, cut = self._take, self._cut_reason
         recorder, self._recorder = self._recorder, None
         listened = time.monotonic() - self._listening_since
         try:
@@ -365,7 +390,7 @@ class VoiceInput(QObject):
             self._worker.submit(lambda: self._final_job(take, recognizer, samples, rate))
             return
         self._deliver(take, "")
-        if listened >= SILENT_SECONDS and not samples.any() and not self._closed:
+        if not cut and listened >= SILENT_SECONDS and not samples.any() and take == self._take and not self._closed:
             self.error.emit(MSG_SILENT)  # real microphones are never perfectly silent
 
     def _partial_job(self, take: int, recognizer: Any, samples: Any, rate: int) -> None:  # worker thread
@@ -409,9 +434,14 @@ class VoiceInput(QObject):
             self._deliver(take, text)
 
     def _deliver(self, take: int, text: str) -> None:
+        cut = self._cut_reason
         self.final.emit(text)
-        if take == self._take and self._state == "transcribing":  # unless a slot cancelled or shut down
+        if take != self._take or self._closed:
+            return  # a slot cancelled, started anew or shut down
+        if self._state == "transcribing":
             self._set_state("ready")
+        if cut:
+            self.error.emit(cut)  # after the words: why listening stopped before the user ended it
 
     # ================================================================ helpers
     def _set_state(self, state: str) -> None:
@@ -452,6 +482,12 @@ class VoiceInput(QObject):
     def _run_posted(self, call: Callable[[], None]) -> None:
         if not self._closed:
             call()
+
+
+def _cut_message() -> str:
+    from . import endpoint
+
+    return MSG_CUT.format(seconds=f"{endpoint.MAX_SECONDS:g}")
 
 
 def create_voice(store: SettingsStore, parent: QObject | None = None) -> VoiceInput | None:
