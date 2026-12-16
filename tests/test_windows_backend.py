@@ -937,23 +937,28 @@ def close_explorer_view(backend: Any, worker: Worker, window: WindowInfo, existi
 def test_open_target_opens_a_folder_and_never_the_program_named_like_it(backend, worker, tmp_path):
     """BYP-01 and V3-02 on a real shell: for C:\\x\\setup it would run C:\\x\\setup.bat, which lies next to the folder."""
     name = f"hayate-setup-{uuid.uuid4().hex[:8]}"
-    folder = tmp_path / name
-    folder.mkdir()
+    trap = '@echo ran > "%~dp0the-batch-file-ran.txt"\r\n'
     markers = [tmp_path / "the-batch-file-ran.txt", tmp_path / "lonely" / "the-batch-file-ran.txt"]
-    for marker in markers:
-        marker.parent.mkdir(exist_ok=True)
-        (marker.parent / f"{name}.bat").write_text('@echo ran > "%~dp0the-batch-file-ran.txt"\r\n', encoding="ascii")
+    (tmp_path / "lonely").mkdir()
+    (tmp_path / "lonely" / f"{name}.bat").write_text(trap, encoding="ascii")
     for target in (str(tmp_path / "lonely" / name), str(tmp_path / "lonely" / name) + "\\", str(tmp_path / "lonely" / name) + "\\."):
         with pytest.raises(BackendError, match="Nothing exists at"):  # only the batch file is there
             worker.call(backend.open_target, target)
 
-    def showing(found: Any) -> bool:  # Windows 11 adds " - File Explorer" to the folder name
-        return found is not None and (found.title == name or found.title.startswith(name + " - "))
+    for index, suffix in enumerate(("", "\\")):
+        # A folder of its own each time, with the batch file next to it: the window of the first
+        # one may still be closing, and on Windows 2022 the second open probably went to it once.
+        shown = f"{name}-{index}"
+        (tmp_path / shown).mkdir()
+        (tmp_path / f"{shown}.bat").write_text(trap, encoding="ascii")
+        target = str(tmp_path / shown) + suffix
 
-    def explorer() -> WindowInfo | None:
-        return next((window for window in worker.call(backend.list_windows) if showing(window)), None)
+        def showing(found: Any, shown: str = shown) -> bool:  # Windows 11 adds " - File Explorer" to the folder name
+            return found is not None and (found.title == shown or found.title.startswith(shown + " - "))
 
-    for target in (str(folder), str(folder) + "\\"):
+        def explorer(showing: Callable[[Any], bool] = showing) -> WindowInfo | None:
+            return next((window for window in worker.call(backend.list_windows) if showing(window)), None)
+
         existing = top_level_windows()
         worker.call(backend.open_target, target)
         window = wait_until(explorer, f"the Explorer window of {target}", timeout=30)

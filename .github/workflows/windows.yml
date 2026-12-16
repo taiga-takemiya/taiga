@@ -10,7 +10,7 @@ name: Windows
 #   spaces, no UTF-8 mode, an update into a second folder, the uninstallers (home_install.ps1);
 # - "Real speech model": the speech model from the cache (or downloaded) and its tests;
 # - "Tests without UTF-8 mode": the headless suite with the runner's code page (1252), which
-#   cannot hold Japanese; it reports without failing the run (see the job).
+#   cannot hold Japanese: text written with the implicit locale encoding fails there.
 # Linux runs in linux.yml.
 
 on:
@@ -374,9 +374,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     # Text written with the implicit locale encoding fails here (code page 1252 cannot hold
-    # Japanese). The job reports its failures in the summary without failing the run; once a run
-    # is green, remove continue-on-error so that it guards against such text from then on.
-    continue-on-error: true
+    # Japanese), so this job guards against such text.
     steps:
       - uses: actions/checkout@v5
 
