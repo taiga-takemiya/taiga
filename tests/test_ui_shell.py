@@ -459,6 +459,10 @@ def hotkeys(qapp):
     manager.presses, manager.releases = [], []
     manager.pressed.connect(manager.presses.append)
     manager.released.connect(manager.releases.append)
+    manager.order = []  # both pairs of signals, in the order they came
+    for signal, what in ((manager.pressed, "pressed"), (manager.released, "released"),
+                         (manager.main_pressed, "main_pressed"), (manager.main_released, "main_released")):
+        signal.connect(lambda name, what=what: manager.order.append((what, name)))
     yield manager
     manager.unregister_all()
 
@@ -528,6 +532,45 @@ def test_the_main_key_pressed_again_while_its_modifiers_are_held_is_one_press(ho
     hotkeys.system.down -= {0x20, 0x11, 0x12}
     qtbot.waitUntil(lambda: hotkeys.releases == ["summon"], timeout=2000)
     assert hotkeys.presses == ["summon"]
+    # ... for the hot key as a whole; its main key went down and came up twice (APP-1).
+    assert hotkeys.order == [
+        ("pressed", "summon"), ("main_pressed", "summon"), ("main_released", "summon"),
+        ("main_pressed", "summon"), ("main_released", "summon"), ("released", "summon"),
+    ]
+
+
+def test_the_main_key_coming_up_is_told_at_once_while_the_modifiers_are_still_down(hotkeys, qtbot):
+    """APP-1: a tap or a long press, and the end of talking, are told by the main key alone."""
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.system.down.update({0x20, 0x11, 0x12})
+    assert hotkeys.dispatch(1)
+    assert hotkeys.order == [("pressed", "summon"), ("main_pressed", "summon")]
+    assert hotkeys.dispatch(1)  # a second message for the same press changes nothing
+    hotkeys.system.down.discard(0x20)  # Space up; Ctrl+Alt stay down
+    qtbot.waitUntil(lambda: ("main_released", "summon") in hotkeys.order, timeout=200)
+    qtbot.wait(200)
+    assert hotkeys.order == [("pressed", "summon"), ("main_pressed", "summon"), ("main_released", "summon")]
+    hotkeys.system.down -= {0x11, 0x12}
+    qtbot.waitUntil(lambda: hotkeys.releases == ["summon"], timeout=2000)
+    assert hotkeys.order[-1] == ("released", "summon") and len(hotkeys.order) == 4
+
+
+def test_unregistering_a_held_key_reports_its_main_key_up_first(hotkeys, qtbot):
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.system.down.update({0x20, 0x11, 0x12})
+    hotkeys.dispatch(1)
+    hotkeys.unregister("summon")
+    assert hotkeys.order == [
+        ("pressed", "summon"), ("main_pressed", "summon"), ("main_released", "summon"), ("released", "summon"),
+    ]
+    assert hotkeys.register("summon", "ctrl+alt+space")
+    hotkeys.dispatch(2)
+    hotkeys.system.down.discard(0x20)
+    qtbot.waitUntil(lambda: hotkeys.order[-1] == ("main_released", "summon"), timeout=200)
+    hotkeys.unregister("summon")  # its main key was already reported up: only the hot key now
+    assert hotkeys.order[4:] == [
+        ("pressed", "summon"), ("main_pressed", "summon"), ("main_released", "summon"), ("released", "summon"),
+    ]
 
 
 def test_modifiers_that_are_not_part_of_the_hot_key_do_not_keep_it_down(hotkeys, qtbot):
@@ -1157,6 +1200,19 @@ def test_account_tab_shows_the_sign_in_state(dialog, host):
     assert host.calls == ["open_login", "recheck_login"]
 
 
+def test_the_plan_only_note_promises_only_what_the_guard_does(dialog):
+    """R1: the switch to usage credits is known from the answer to a request already sent, so the
+    note may not promise a stop before it; the exchange before the stop may be paid by credits."""
+    from PySide6.QtWidgets import QLabel
+
+    notes = [label.text() for label in dialog.findChildren(QLabel)]
+    assert T.PLAN_ONLY_NOTE in notes
+    assert "前に" not in T.PLAN_ONLY_NOTE and "直前の1回分" in T.PLAN_ONLY_NOTE
+    from hayate import strings as core_strings
+
+    assert "直前の1回分" in core_strings.OVERAGE_STOPPED  # what the stop itself says
+
+
 def test_changes_apply_at_once(dialog, host, store):
     assert dialog.plan_only.isChecked()
     dialog.plan_only.click()
@@ -1384,6 +1440,20 @@ def test_autostart_failure_is_shown_and_undone(dialog, monkeypatch):
     dialog.autostart.click()
     assert not dialog.autostart.isChecked()
     assert "access denied" in dialog.autostart_note.text()
+
+
+def test_a_folder_too_deep_for_autostart_is_told_in_japanese(dialog, registry, monkeypatch, tmp_path):
+    """UI-2: the start command longer than Windows runs is our own message, not the English reason."""
+    deep = tmp_path / ("x" * 120) / ("y" * 120)
+    monkeypatch.setattr(sys, "executable", str(deep / "python.exe"))
+    with pytest.raises(autostart.CommandTooLong):
+        autostart.command_line()
+    dialog.autostart.setEnabled(True)
+    dialog.autostart.setChecked(False)
+    dialog.autostart.click()
+    assert not dialog.autostart.isChecked() and registry.get(autostart.RUN_KEY) is None
+    assert dialog.autostart_note.text() == T.AUTOSTART_PATH_TOO_LONG and "longer" not in T.AUTOSTART_PATH_TOO_LONG
+    assert dialog.autostart_note.property("tone") == "warn" and not dialog.autostart_note.isHidden()
 
 
 def test_the_autostart_box_shows_what_windows_will_do_at_sign_in(store, host, qtbot, registry, tmp_path):

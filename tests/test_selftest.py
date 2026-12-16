@@ -531,6 +531,8 @@ def test_a_stalled_audio_driver_does_not_hold_back_the_report(store, backend, no
     assert time.monotonic() - started < 5.0
     mic = checks[T.CHECK_MICROPHONE]
     assert mic.status == "fail" and "応答がありませんでした" in mic.detail and mic.hint == T.HINT_MICROPHONE
+    # R12: the settings page as Windows 11 and Windows 10 name it.
+    assert "「プライバシーとセキュリティ → マイク」" in mic.hint and "「プライバシー → マイク」" in mic.hint
     assert checks[T.CHECK_VOICE_MODEL].status == "ok"
     assert T.CHECK_INPUT in checks  # the checks after it still ran
 

@@ -26,6 +26,10 @@ MAX_COMMAND = 260  # Windows ignores longer Run commands
 _SWITCHED_OFF = frozenset({0x03, 0x07})
 
 
+class CommandTooLong(ValueError):
+    """The start command would be longer than Windows takes (Hayate's folder is too deep)."""
+
+
 def supported() -> bool:
     """Is there a Windows sign-in to start with? (Off Windows the settings show the box disabled.)"""
     return sys.platform == "win32"
@@ -43,7 +47,8 @@ def command_line(executable: str | None = None) -> str:
 
     Prefers the ``hayatew.exe`` launcher next to the interpreter (created by the
     installer's ``uv sync``); otherwise ``pythonw.exe -m hayate``. ``--hidden`` keeps
-    the panel away until the hot key or the tray icon is used.
+    the panel away until the hot key or the tray icon is used. Raises ``CommandTooLong``
+    when Windows would not run it.
     """
     folder = Path(executable or sys.executable).parent
     launcher = folder / "hayatew.exe"
@@ -52,7 +57,7 @@ def command_line(executable: str | None = None) -> str:
     else:
         command = f'"{folder / "pythonw.exe"}" -m hayate --hidden'
     if len(command) > MAX_COMMAND:
-        raise ValueError(f"the start command is longer than {MAX_COMMAND} characters")
+        raise CommandTooLong(f"the start command is longer than {MAX_COMMAND} characters")
     return command
 
 
@@ -133,7 +138,7 @@ def is_enabled() -> bool:
 
 
 def set_enabled(on: bool) -> None:
-    """Add or remove the autostart entry. Raises ``OSError`` / ``ValueError`` when it cannot.
+    """Add or remove the autostart entry. Raises ``OSError`` / ``CommandTooLong`` when it cannot.
 
     Turning it on also takes back a "switched off" of Windows' own switch: otherwise ticking
     the box would change nothing at the next sign-in. (Turning it off leaves the switch alone:

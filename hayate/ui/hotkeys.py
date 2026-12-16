@@ -29,9 +29,10 @@ log = logging.getLogger("hayate.hotkeys")
 
 RELEASE_POLL_MS = 30
 #: The main key of a hot key usually comes up a few tens of milliseconds before its Ctrl and Alt. A
-#: hot key counts as down until they are up too, for at most this long after the main key: whoever
-#: waits for the release (the agent's input does) must not go on while Ctrl+Alt are still held, and a
-#: modifier reported down for longer (held for another shortcut, or stuck) must not keep it down.
+#: hot key counts as down (``released`` waits) until they are up too, for at most this long after the
+#: main key: whoever waits for the release (the agent's input does) must not go on while Ctrl+Alt are
+#: still held, and a modifier reported down for longer (held for another shortcut, or stuck) must not
+#: keep it down. A tap or a long press is told by the main key alone (``main_released``).
 MODIFIER_RELEASE_WAIT_MS = 1000
 _MODIFIER_KEYS = (
     (native.MOD_CONTROL, (VK_CONTROL,)),
@@ -144,13 +145,28 @@ class _MessageFilter(QAbstractNativeEventFilter):
 class _Entry:
     hotkey_id: int
     hotkey: Hotkey
-    down: bool = False
+    down: bool = False  # the hot key as a whole: its main key, then its Ctrl, Alt, ... (``released``)
+    main_down: bool = False  # its main key, as far as ``main_pressed`` / ``main_released`` told it
     main_up_at: float | None = None  # monotonic time the main key was first seen up while ``down``
 
 
 class HotkeyManager(QObject):
-    pressed = Signal(str)  # the name given to register()
+    """Registers our hot keys and reports them going down and coming up.
+
+    Two pairs of signals, each with the name given to register(). ``pressed`` / ``released``:
+    the hot key as a whole, down until its Ctrl, Alt, ... are up too (MODIFIER_RELEASE_WAIT_MS);
+    the main key pressed again meanwhile does not start another press. Whoever must not go on
+    while the user's keys are down waits for these (the agent's input does).
+    ``main_pressed`` / ``main_released``: its main key, which is how the user taps or holds the
+    key: ``main_released`` comes as soon as the main key is up, whatever Ctrl and Alt do, and the
+    main key pressed again while they stay down is a press of its own. A ``pressed`` comes just
+    before the first ``main_pressed`` of it, and a ``released`` after the last ``main_released``.
+    """
+
+    pressed = Signal(str)
     released = Signal(str)
+    main_pressed = Signal(str)
+    main_released = Signal(str)
 
     def __init__(self, parent: QObject | None = None, *, system: HotkeySystem | None = None):
         super().__init__(parent)
@@ -213,13 +229,25 @@ class HotkeyManager(QObject):
             self._filter = None
 
     def dispatch(self, hotkey_id: int) -> bool:
-        """A ``WM_HOTKEY`` with this id arrived. True when it is one of ours."""
-        for name, entry in self._entries.items():
+        """A ``WM_HOTKEY`` with this id arrived. True when it is one of ours.
+
+        The keys are registered without auto-repeat (MOD_NOREPEAT), so each message is a fresh
+        press of the main key: while the main key is not known to have come up since the last
+        one, it changes nothing."""
+        for name, entry in list(self._entries.items()):
             if entry.hotkey_id == hotkey_id:
                 if not entry.down:
                     entry.down = True
+                    entry.main_up_at = None
                     self._poll.start()
                     self.pressed.emit(name)
+                    if entry.down:  # (unless that unregistered it, which reported it up)
+                        entry.main_down = True
+                        self.main_pressed.emit(name)
+                elif not entry.main_down:
+                    entry.main_down = True  # pressed again while its Ctrl+Alt stayed down
+                    entry.main_up_at = None
+                    self.main_pressed.emit(name)
                 return True
         return False
 
@@ -235,7 +263,10 @@ class HotkeyManager(QObject):
     def _release(self, name: str, entry: _Entry) -> None:
         self._system.unregister(entry.hotkey_id)
         if entry.down:
-            entry.down = False
+            main_down = entry.main_down
+            entry.down = entry.main_down = False
+            if main_down:
+                self.main_released.emit(name)
             self.released.emit(name)
 
     def _check_released(self) -> None:
@@ -248,6 +279,11 @@ class HotkeyManager(QObject):
                 entry.main_up_at = None
                 held = True
                 continue
+            if entry.main_down:
+                entry.main_down = False
+                self.main_released.emit(name)
+                if not entry.down:
+                    continue  # unregistered meanwhile, which reported it up
             if entry.main_up_at is None:
                 entry.main_up_at = now
             if now - entry.main_up_at < MODIFIER_RELEASE_WAIT_MS / 1000 and self._modifiers_down(entry.hotkey):

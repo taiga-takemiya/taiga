@@ -474,7 +474,7 @@ def test_dead_microphone_is_explained(make, qtbot):
     rig.voice.stop()
     assert rig.final() == ""
     assert rig.seen.of("error") == [controller.MSG_SILENT] and rig.voice.state == "ready"
-    assert "プライバシーとセキュリティ" in controller.MSG_SILENT
+    assert "プライバシーとセキュリティ" in controller.MSG_SILENT and "プライバシー → マイク" in controller.MSG_SILENT  # Windows 11 and 10
 
 
 def test_a_quick_tap_is_not_mistaken_for_a_dead_microphone(make):
@@ -1242,6 +1242,7 @@ def test_microphone_failures_are_explained(sd, failure, kind, message):
     # a fresh list does not help when access is denied or the device is in use.
     assert sd.rescans == (0 if kind in ("denied", "busy") else 1)
     assert "プライバシーとセキュリティ" in recorder.MSG_DENIED and "プライバシーとセキュリティ" in recorder.MSG_FAILED
+    assert "プライバシー → マイク" in recorder.MSG_DENIED and "プライバシー → マイク" in recorder.MSG_FAILED  # Windows 10
 
 
 def test_host_message_that_cannot_be_decoded_is_still_classified(sd):

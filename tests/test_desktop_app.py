@@ -509,3 +509,6 @@ def test_a_tap_hides_the_panel_in_front_and_a_long_press_without_voice_input_bri
     rig.wait(lambda: rig.panel.in_front, timeout=6, what="a long press to bring the panel")
     rig.settle(0.5)
     assert rig.panel.isVisible() and QApplication.focusWidget() is rig.panel._edit
+    # A tap is told by Space: Ctrl+Alt let go of 0.6 s after it still make it a tap (APP-1).
+    user_keys(0x11, 0x12, 0x20, pause=pause, late=0.6)
+    rig.wait(lambda: not rig.panel.isVisible(), timeout=6, what="a tap with Ctrl+Alt let go of late to hide the panel")

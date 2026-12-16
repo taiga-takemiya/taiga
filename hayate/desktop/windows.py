@@ -27,7 +27,9 @@ from typing import Any, Callable, Generic, Iterator, Sequence, TypeVar
 from PIL import Image
 
 from . import win32, win_uia
-from .base import BackendError, DesktopBackend, ElementInfo, Monitor, MouseButton, Rect, UserInput, WindowInfo
+from .base import (
+    BackendError, DesktopBackend, ElementInfo, Monitor, MouseButton, Rect, UserInput, UserKeyHeld, WindowInfo,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,8 +69,11 @@ _REPLACED_KEEP = 16  # private or owned texts the backend replaced whose privacy
 _MONITOR_CACHE_S = 1.0
 _PROCESS_CACHE_S = 10.0  # elevation and executable name per process id
 _USER_MODIFIER_WAIT_S = 1.5
+#: How long the Esc that cancels the agent's drag waits for the user's modifiers: longer than the summon
+#: key is held to talk (a voice input ends after 30 s), with time to let go. Only then is the button let
+#: go without it.
+_CANCEL_WAIT_S = 45.0
 _USER_MODIFIER_POLL_S = 0.01
-_USER_MODIFIER_GRACE_S = 0.05  # a modifier of the user's that comes up this soon only delays the input
 _OWN_RELEASE_LAG_S = 0.5  # how long a modifier the agent let go of may still read as down without being the user's
 _NO_FOREGROUND_WAIT_S = 0.3  # a switch between windows reports "no foreground window" briefly
 _CLIPBOARD_WAIT_S = 0.3
@@ -510,6 +515,7 @@ class WindowsBackend(DesktopBackend):
             self._send(press.down_events())
         except BackendError:
             self._release_quietly(press.up_events())  # a partly inserted press must not leave Shift down
+            self._note_let_go(key, press)
             raise
         self._held[key] = press
 
@@ -519,6 +525,10 @@ class WindowsBackend(DesktopBackend):
             return
         self._send(press.up_events())
         del self._held[key]
+        self._note_let_go(key, press)
+
+    def _note_let_go(self, key: str, press: _Press) -> None:
+        """The agent let go of ``key``: a modifier among it may still read as down for a while (``_just_let_go``)."""
         now = time.monotonic()
         if key in win32.MODIFIER_VKS:
             self._let_go[key] = now
@@ -628,8 +638,8 @@ class WindowsBackend(DesktopBackend):
         return held
 
     def _wait_for_user_modifiers(self, done: str = "typed", *, cancelling: bool = False) -> None:
-        """Hold the input back while the human holds Ctrl, Alt, Shift or Win, and refuse it if
-        they held one for more than a moment (unless it is ``cancelling``, see below).
+        """Hold the input back while the human holds Ctrl, Alt, Shift or Win, and refuse it once
+        they let go (unless it is ``cancelling``, see below).
 
         Input sent with such a key down would mean something else: typed keys become shortcuts,
         a click becomes Ctrl+click (adds to a selection, opens a link in a new tab), Shift+click
@@ -641,34 +651,37 @@ class WindowsBackend(DesktopBackend):
         (Alt+Tab, Ctrl+Tab, Ctrl+W, Win+D), and taking the mouse with Shift down stops the run,
         which this backend cannot see. The input therefore waits until the keys are up (at most
         _USER_MODIFIER_WAIT_S), so that the caller's next look shows what the user did, and is
-        then refused all the same: ``BackendError`` saying that nothing was ``done``, after which
-        everything is looked at and checked afresh. Only a modifier that comes up within
-        _USER_MODIFIER_GRACE_S merely delays the input: the keys of a combination are let go a
-        moment apart, as the talk key's Ctrl+Alt after its Space, whose release lets the agent's
-        input go on (``RunGuard.check``). The Esc that cancels the agent's drag (``cancelling``:
-        Esc while a button the agent pressed is down) waits as well, but is never refused once
-        the keys are up: the button is let go right after it, also after a stop, and without the
-        Esc that would drop what is dragged wherever the pointer is.
+        then refused all the same: ``UserKeyHeld`` saying that nothing was ``done``, after which
+        everything is looked at and checked afresh. This holds however briefly the key is seen
+        down: one already down at the first look may have been held for long, as the Alt of an
+        Alt+Tab that ends right then. (Our hot keys do not get here: the app holds the agent's
+        input until their Ctrl and Alt are up, ``RunGuard.check``.) The Esc that cancels the
+        agent's drag (``cancelling``: Esc while a button the agent pressed is down) waits as well,
+        for up to _CANCEL_WAIT_S, as the user may be talking with the summon key held, and is
+        never refused once the keys are up: the button is let go right after it, also after a
+        stop, and without the Esc that would drop what is dragged wherever the pointer is. It
+        never goes out with a key down: Ctrl+Esc opens Start, Alt+Esc switches windows.
 
         Modifiers the agent holds itself (a Ctrl+click it asked for) do not count, and one it let
         go of less than _OWN_RELEASE_LAG_S ago only delays: Windows updates the key state once
         every low-level keyboard hook of other programs (hot key and overlay tools) has seen the
-        release, so a slow hook can keep the key down for a while after ``key_up``. Key releases,
-        button releases and moves never wait: a release must always happen, and a move is the
-        same with a modifier down. (The drop at the end of a drag takes the modifiers of that
-        moment, so a modifier the user presses during a drag still changes the drop.)
+        release, so a slow hook can keep the key down for a while after ``key_up`` (or after the
+        ALT that ``focus_window`` taps). Key releases, button releases and moves never wait: a
+        release must always happen, and a move is the same with a modifier down. (The drop at the
+        end of a drag takes the modifiers of that moment, so a modifier the user presses during a
+        drag still changes the drop.)
         """
         started = time.monotonic()
-        users_since: float | None = None  # when a modifier that can only be the user's was first seen down
+        limit = _CANCEL_WAIT_S if cancelling else _USER_MODIFIER_WAIT_S
+        users = False  # a modifier that can only be the user's was seen down
         while held := self._user_modifiers():
             now = time.monotonic()
-            if users_since is None and held - self._just_let_go(now):
-                users_since = now
-            if now - started >= _USER_MODIFIER_WAIT_S:
-                raise BackendError(_USER_MODIFIER.format(done=done))
+            users = users or bool(held - self._just_let_go(now))
+            if now - started >= limit:
+                raise UserKeyHeld(_USER_MODIFIER.format(done=done))
             time.sleep(_USER_MODIFIER_POLL_S)
-        if not cancelling and users_since is not None and time.monotonic() - users_since > _USER_MODIFIER_GRACE_S:
-            raise BackendError(_USER_MODIFIER_HELD.format(done=done))
+        if users and not cancelling:
+            raise UserKeyHeld(_USER_MODIFIER_HELD.format(done=done))
 
     def _user_modifiers(self) -> set[str]:
         """The modifiers that Windows reports down and the agent does not hold itself."""
@@ -1133,6 +1146,7 @@ class WindowsBackend(DesktopBackend):
             self._send([alt.down, mask, mask_up, alt.up])
         except BackendError:
             self._release_quietly([mask_up, alt.up])  # ALT must not stay down if only part went through
+        self._let_go["alt"] = time.monotonic()  # the agent's own, should a slow hook still show it down
         self._user32.SetForegroundWindow(handle)
         if self._wait_foreground(handle):
             return True

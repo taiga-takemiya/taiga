@@ -25,10 +25,13 @@
       update         Autostart turned on from the first folder (as the app's setting writes it), then
                      install.bat of the second folder: the shortcuts, the entry and the Run value move
                      to the second folder, and its last message lists the first folder as no longer used.
-      uninstall-old  The first folder's uninstall.bat, answered with Enter (keep the settings): what
-                     points to the second folder, and the data folder, stay.
+      uninstall-old  The first folder started once after the update takes autostart over (as its app
+                     does at start); then its uninstall.bat, answered with Enter (keep the settings):
+                     what points to the second folder, and the data folder, stay, and autostart goes
+                     back to the second folder.
       uninstall      The command of the Settings → Apps entry, answered with "y" on standard input:
-                     the entry, both shortcuts, the Run value and the data folder are gone.
+                     the entry, both shortcuts, the Run value and the data folder are gone. Notes first
+                     which step of the uninstaller's chain an answer given that way reaches.
 
     Saved as UTF-8 with a BOM: Windows PowerShell 5.1 reads a file without one as ANSI (code page
     1252 on the runners), which would garble the Japanese text.
@@ -717,7 +720,7 @@ function Test-LeftForCopy {
     $location = [string](Get-RegistryValue $UninstallKey 'InstallLocation')
     Write-Check (Test-SamePath $location $Root) ('the Settings → Apps entry of the second folder stays ({0})' -f $location) 'gone, or it names another folder'
     $command = [string](Get-RegistryValue $RunKey $RunValueName)
-    Write-Check (Test-PathUnder (Get-CommandProgram $command) $Root) ('the Run value of the second folder stays ({0})' -f $command) 'gone, or it starts another program'
+    Write-Check (Test-PathUnder (Get-CommandProgram $command) $Root) ('the Run value starts the second folder''s Hayate ({0})' -f $command) 'gone, or it starts another program'
     Write-Check (Test-Path -LiteralPath $DataDir) ('the answer Enter kept the data folder {0}' -f $DataDir) 'it was removed'
 }
 
@@ -806,6 +809,13 @@ function Invoke-UninstallOldPhase {
         return
     }
     Write-RunningNote
+    # The first folder started once after the update (an old pinned shortcut, its Hayate.bat) takes autostart
+    # over, as its app does at start: autostart.refresh(). Its uninstaller then gives autostart back to the
+    # second folder: deleted, nothing would turn it on again.
+    $python = Join-Path $FirstRoot '.venv\Scripts\python.exe'
+    $run = Invoke-Captured -Path $python -Arguments '-c "from hayate.ui import autostart; print(autostart.refresh())"' -WorkingDirectory $FirstRoot -TimeoutSeconds 120
+    $taken = [string](Get-RegistryValue $RunKey $RunValueName)
+    Write-Check ($run.ExitCode -eq 0 -and (Test-PathUnder (Get-CommandProgram $taken) $FirstRoot)) ('the first folder, started once after the update, took autostart over: {0}' -f $taken) (Get-Brief $run.Output)
     $bat = Join-Path $FirstRoot 'scripts\uninstall.bat'
     $answer = Join-Path $OutDir 'answer-enter.txt'
     [System.IO.File]::WriteAllText($answer, "`r`n", [System.Text.Encoding]::ASCII)
@@ -813,28 +823,65 @@ function Invoke-UninstallOldPhase {
     $code = Invoke-Cmd -CommandLine ('"' + $bat + '"') -InputFile $answer -OutputFile $log -WorkingDirectory (Split-Path -Parent $bat) -TimeoutSeconds 180
     Write-Check ($code -eq 0) ('the first folder''s uninstall.bat, answered with Enter, finished (exit code {0})' -f $code) (Get-LogTail $log)
     Test-LeftForCopy -Root $SecondRoot
+    Test-RunValue -Value ([string](Get-RegistryValue $RunKey $RunValueName)) -Expected (Read-TextFile (Join-Path $OutDir 'run-command-b.txt')) -Text 'the first folder''s uninstaller gave autostart back to the second folder'
 }
 
 function Write-StdinProbe {
-    # Notes how Windows PowerShell hands a redirected standard input to a -File script, which decides
-    # where the uninstaller finds an answer given that way: an advanced script reading [Console]::In,
-    # and a plain script reading $input (what uninstall.ps1 does). Notes only; the checks follow.
-    param([string]$AnswerFile)
-    $probes = [ordered]@{
-        'advanced script reading [Console]::In' = "[CmdletBinding()]`r`nparam()`r`n'redirected=' + [Console]::IsInputRedirected + ' line=[' + [Console]::In.ReadLine() + ']'"
-        'plain script reading $input'           = "param()`r`n`$lines = @(`$input)`r`n'redirected=' + [Console]::IsInputRedirected + ' lines=' + `$lines.Count + ' first=[' + (`$lines | Select-Object -First 1) + ']'"
-    }
-    $number = 0
-    foreach ($name in $probes.Keys) {
-        $number++
-        $probe = Join-Path $OutDir ('stdin-probe-{0}.ps1' -f $number)
-        [System.IO.File]::WriteAllText($probe, $probes[$name], $Utf8)
-        $log = Join-Path $OutDir ('stdin-probe-{0}.txt' -f $number)
-        $command = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $probe + '"'
-        $code = Invoke-Cmd -CommandLine $command -InputFile $AnswerFile -OutputFile $log -WorkingDirectory $OutDir -TimeoutSeconds 60
-        $text = ''
-        if (Test-Path -LiteralPath $log) { $text = ([System.IO.File]::ReadAllText($log)).Trim() }
-        Write-Note ('[stdin probe] {0} (exit code {1}): {2}' -f $name, $code, $text)
+    # Notes which step of the uninstaller's chain an answer given on standard input reaches: a script that
+    # reads one line as uninstall.ps1 does ($input, else [Console]::In), started directly, and from a .bat
+    # started as Settings → Apps starts the uninstaller (cmd.exe /d /c "if exist ..."). That .bat begins
+    # with the code-page lines of $Bat as they are, as they were before chcp read from NUL, or with none.
+    # Notes only; the checks follow.
+    param([string]$AnswerFile, [string]$Bat)
+    try {
+        $reader = Join-Path $OutDir 'stdin-probe.ps1'
+        $readerLines = @(
+            '# Reads one line of standard input as uninstall.ps1 does (Read-Answer).',
+            'param()',
+            '$piped = $input',
+            '$from = ''$input''',
+            'if ($piped -is [System.Collections.IEnumerator] -and $piped.MoveNext()) {',
+            '    $line = [string]$piped.Current',
+            '} else {',
+            '    $from = ''[Console]::In''',
+            '    $line = [Console]::In.ReadLine()',
+            '}',
+            'if ($null -eq $line) { $line = ''(end of input)'' } else { $line = ''['' + $line + '']'' }',
+            '''redirected='' + [Console]::IsInputRedirected + '', read from '' + $from + '': '' + $line'
+        )
+        [System.IO.File]::WriteAllText($reader, (($readerLines + @('')) -join "`r`n"), $Utf8)
+        $call = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $reader + '"'
+        $runs = [ordered]@{ 'started directly' = $call }
+        $wrapper = @([System.IO.File]::ReadAllLines($Bat, $Utf8))
+        $end = 0
+        while ($end -lt $wrapper.Count -and -not $wrapper[$end].StartsWith('set "HAYATE_RESULT=')) { $end++ }
+        if ($end -ge $wrapper.Count) {
+            Write-Note ('[stdin probe] {0} has no line set "HAYATE_RESULT=...": the .bat probes are left out' -f $Bat)
+        } else {
+            $preamble = @($wrapper | Select-Object -First $end)  # what it runs before its script
+            $variants = [ordered]@{
+                'with the code-page lines of uninstall.bat' = $preamble
+                'with those lines as they were (chcp sharing the input)' = @($preamble | ForEach-Object { $_.Replace(' ^<nul', '').Replace(' <nul', '') })
+                'without code-page lines' = @('@echo off', 'setlocal')
+            }
+            $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $number = 0
+            foreach ($name in $variants.Keys) {
+                $number++
+                $probeBat = Join-Path $OutDir ('stdin-probe-{0}.bat' -f $number)
+                [System.IO.File]::WriteAllText($probeBat, ((@($variants[$name]) + @($call, '')) -join "`r`n"), $Utf8)
+                $runs[('from a .bat {0}' -f $name)] = '"' + $cmd + '" /d /c "if exist "' + $probeBat + '" ("' + $probeBat + '") else (echo missing)"'
+            }
+        }
+        $number = 0
+        foreach ($name in $runs.Keys) {
+            $number++
+            $log = Join-Path $OutDir ('stdin-probe-{0}.txt' -f $number)
+            $code = Invoke-Cmd -CommandLine $runs[$name] -InputFile $AnswerFile -OutputFile $log -WorkingDirectory (Join-Path $env:SystemRoot 'System32') -TimeoutSeconds 60
+            Write-Note ('[stdin probe] the reader {0} (exit code {1}): {2}' -f $name, $code, (Get-LogTail $log))
+        }
+    } catch {
+        Write-Note ('[stdin probe] could not run: {0}' -f $_.Exception.Message)
     }
 }
 
@@ -855,7 +902,7 @@ function Invoke-UninstallPhase {
     Write-RunningNote
     $answer = Join-Path $OutDir 'answer-y.txt'
     [System.IO.File]::WriteAllText($answer, "y`r`n", [System.Text.Encoding]::ASCII)
-    Write-StdinProbe $answer
+    Write-StdinProbe -AnswerFile $answer -Bat $ownBat
     $log = Join-Path $OutDir 'uninstall-b.txt'
     $code = Invoke-Cmd -CommandLine $command -InputFile $answer -OutputFile $log -WorkingDirectory (Join-Path $env:SystemRoot 'System32') -TimeoutSeconds 180
     Write-Check ($code -eq 0) ('the uninstaller, started as Settings → Apps starts it and answered with "y" on standard input, finished (exit code {0})' -f $code) (Get-LogTail $log)

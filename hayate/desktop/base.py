@@ -29,6 +29,10 @@ class BackendError(Exception):
     """A desktop operation failed. The message is shown to the model, keep it short."""
 
 
+class UserKeyHeld(BackendError):
+    """The user held Ctrl, Alt, Shift or Win, so the input was not sent (the screen may have changed)."""
+
+
 @dataclass(frozen=True)
 class Rect:
     left: int

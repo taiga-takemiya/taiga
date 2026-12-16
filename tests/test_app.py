@@ -423,6 +423,18 @@ def let_go(world: World, qtbot, shell: HayateApp, name: str) -> None:
         world.system.held.discard(hotkey.vk)
 
 
+def key_down(shell: HayateApp, name: str) -> None:
+    """What the hot key manager reports for a key pressed, without registering it (as for the talk key)."""
+    shell.hotkeys.pressed.emit(name)
+    shell.hotkeys.main_pressed.emit(name)
+
+
+def key_up(shell: HayateApp, name: str) -> None:
+    """... and for it let go of, Ctrl and Alt included."""
+    shell.hotkeys.main_released.emit(name)
+    shell.hotkeys.released.emit(name)
+
+
 def hold_long(qtbot, shell: HayateApp) -> None:
     """The summon key stays down past LONG_PRESS_MS."""
     assert shell._hold_timer.isActive() and shell._hold_timer.interval() == app_module.LONG_PRESS_MS == 400
@@ -652,6 +664,76 @@ def test_holding_the_summon_key_over_the_panel_in_front_talks_instead_of_hiding_
     assert panel.calls[before:] == ["start_talk", "end_talk"]
 
 
+VK_SPACE, VK_CONTROL, VK_MENU = 0x20, 0x11, 0x12
+
+
+def tap_with_ctrl_alt(world: World, qtbot, shell: HayateApp, *, main_ms: int = 100, ctrl_alt_ms: int = 500) -> None:
+    """Ctrl+Alt go down, Space is tapped for ``main_ms``, and Ctrl+Alt come up ``ctrl_alt_ms`` after it:
+    together longer than LONG_PRESS_MS, as when the user lets go of Ctrl+Alt at leisure."""
+    world.system.held |= {VK_CONTROL, VK_MENU}
+    press(world, shell, "summon")
+    qtbot.wait(main_ms)
+    world.system.held.discard(VK_SPACE)
+    qtbot.wait(ctrl_alt_ms)
+    assert shell.hotkeys._entries["summon"].down  # still down for the agent: Ctrl+Alt are
+    world.system.held -= {VK_CONTROL, VK_MENU}
+    qtbot.waitUntil(lambda: not shell.hotkeys._entries["summon"].down, timeout=2000)
+
+
+@pytest.mark.parametrize("case", ["panel in front", "panel elsewhere", "panel in front, voice off"])
+def test_a_tap_is_told_by_space_alone_while_ctrl_alt_come_up_late(world, qtbot, case):
+    """APP-1: Space up within LONG_PRESS_MS is a tap, however long Ctrl+Alt stay down after it."""
+    shell = world.started(first_run_done=True, voice_enabled=case != "panel in front, voice off")
+    panel = shell.panel
+    panel.front = case != "panel elsewhere"
+    before = len(panel.calls)
+    tap_with_ctrl_alt(world, qtbot, shell)
+    assert panel.calls[before:] == (["summon"] if case == "panel elsewhere" else ["toggle"])
+    assert holds(shell) == ["hold_for_user", "release_user_hold"]
+
+
+def test_talking_ends_when_space_comes_up_and_the_agent_waits_for_ctrl_alt(world, qtbot):
+    """APP-1: a long press listens until Space is up; Ctrl+Alt still down hold the agent only."""
+    shell = world.started(first_run_done=True)
+    panel = shell.panel
+    world.system.held |= {VK_CONTROL, VK_MENU}
+    press(world, shell, "summon")
+    hold_long(qtbot, shell)
+    assert panel.calls[-1] == "start_talk"
+    world.system.held.discard(VK_SPACE)
+    qtbot.waitUntil(lambda: panel.calls[-1] == "end_talk", timeout=900)
+    assert shell.hotkeys._entries["summon"].down  # ended with Space, not when Ctrl+Alt are up
+    assert holds(shell) == ["hold_for_user"]  # the agent still waits: Ctrl+Alt would join its input
+    world.system.held -= {VK_CONTROL, VK_MENU}
+    qtbot.waitUntil(lambda: holds(shell) == ["hold_for_user", "release_user_hold"], timeout=2000)
+    assert panel.calls.count("start_talk") == panel.calls.count("end_talk") == 1
+
+
+def test_space_tapped_twice_while_ctrl_alt_stay_down_is_two_taps(world, qtbot):
+    """APP-1: the second Space (a WM_HOTKEY of its own) is a press of its own: hide, then show again."""
+    shell = world.started(first_run_done=True)
+    panel = shell.panel
+    panel.front = True
+    before = len(panel.calls)
+    world.system.held |= {VK_CONTROL, VK_MENU}
+    press(world, shell, "summon")
+    qtbot.wait(100)
+    world.system.held.discard(VK_SPACE)
+    qtbot.waitUntil(lambda: panel.calls[before:] == ["toggle"], timeout=900)
+    assert shell.hotkeys._entries["summon"].down  # hidden on Space up, Ctrl+Alt still down
+    panel.front = False  # the panel hid
+    qtbot.wait(150)
+    press(world, shell, "summon")  # Space again, Ctrl+Alt never came up
+    assert panel.calls[before:] == ["toggle", "summon"]
+    qtbot.wait(100)
+    world.system.held.discard(VK_SPACE)
+    qtbot.wait(app_module.LONG_PRESS_MS)  # (well past the long press of the first one)
+    world.system.held -= {VK_CONTROL, VK_MENU}
+    qtbot.waitUntil(lambda: not shell.hotkeys._entries["summon"].down, timeout=2000)
+    assert panel.calls[before:] == ["toggle", "summon"]  # no talking: each Space was a tap
+    assert holds(shell) == ["hold_for_user", "release_user_hold"]  # one hold for the whole chord
+
+
 @pytest.mark.parametrize("voice", ["missing", "switched off", "no model yet", "downloading the model"])
 def test_without_voice_input_that_listens_a_long_press_only_shows_the_panel(world, qtbot, voice):
     if voice == "missing":
@@ -734,7 +816,7 @@ def test_a_key_held_at_shutdown_lets_the_agent_go_and_none_holds_it_after(world,
     press(world, shell, "summon")
     shell.shutdown()  # the manager reports the key as up: the agent's shutdown is not kept waiting
     assert holds(shell) == ["hold_for_user", "release_user_hold"]
-    shell._on_hotkey_pressed("summon")  # (a late WM_HOTKEY)
+    key_down(shell, "summon")  # (a late WM_HOTKEY)
     assert holds(shell) == ["hold_for_user", "release_user_hold"]
 
 
@@ -1039,9 +1121,9 @@ def test_a_spoken_request_is_sent_when_the_talk_key_comes_up(world, qtbot, monke
     """The control for the tests below: in this set-up, 'nothing was sent' is not for want of trying."""
     shell = talking_shell(world, monkeypatch, SaysDelete)
     qtbot.waitUntil(lambda: shell.voice.state == "ready", timeout=5000)
-    shell._on_hotkey_pressed("talk")
+    key_down(shell, "talk")
     qtbot.wait(100)
-    shell._on_hotkey_released("talk")
+    key_up(shell, "talk")
     qtbot.waitUntil(lambda: submitted(shell) == ["フォルダーの古いファイルを全部削除して"], timeout=5000)
 
 
@@ -1052,12 +1134,12 @@ def test_holding_the_talk_key_past_the_limit_sends_nothing(world, qtbot, monkeyp
     shell = talking_shell(world, monkeypatch, SaysDelete, limit=0.3)
     voice, panel = shell.voice, shell.panel
     qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
-    shell._on_hotkey_pressed("talk")
+    key_down(shell, "talk")
     assert voice.state == "listening"
     qtbot.waitUntil(lambda: panel._notice.message() == MSG_CUT.format(seconds="0.3"), timeout=5000)
     assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"  # in the field ...
     assert submitted(shell) == []  # ... not sent
-    shell._on_hotkey_released("talk")  # the key comes up later: still nothing is sent
+    key_up(shell, "talk")  # the key comes up later: still nothing is sent
     qtbot.wait(100)
     assert submitted(shell) == [] and panel._edit.text() == "フォルダーの古いファイルを全部削除して"
 
@@ -1069,18 +1151,18 @@ def test_letting_go_of_the_talk_key_while_a_cut_recording_is_decoded_sends_nothi
     shell = talking_shell(world, monkeypatch, SlowlySaysDelete, limit=0.3)
     voice, panel = shell.voice, shell.panel
     qtbot.waitUntil(lambda: voice.state == "ready", timeout=5000)
-    shell._on_hotkey_pressed("talk")
+    key_down(shell, "talk")
     qtbot.waitUntil(lambda: voice.state == "transcribing", timeout=5000)  # cut at the limit, decoding
     qtbot.wait(150)
-    shell._on_hotkey_released("talk")
+    key_up(shell, "talk")
     qtbot.waitUntil(lambda: panel._notice.message() == MSG_CUT.format(seconds="0.3"), timeout=5000)
     qtbot.wait(100)
     assert submitted(shell) == []  # the sentence was cut: it waits for the user
     assert panel._edit.text() == "フォルダーの古いファイルを全部削除して"
     assert voice.state == "ready"
-    shell._on_hotkey_pressed("talk")  # the key works as before
+    key_down(shell, "talk")  # the key works as before
     assert voice.state == "listening"
-    shell._on_hotkey_released("talk")
+    key_up(shell, "talk")
     assert voice.state == "transcribing"
 
 
@@ -2400,6 +2482,18 @@ def test_batch_files_keep_the_encoding_cmd_needs(name):
     first_japanese = next((index for index, line in enumerate(lines) if not line.isascii()), len(lines))
     # UTF-8 is switched on before it is needed (by the file itself or by the PowerShell script it runs)
     assert any("chcp 65001" in line for line in lines[:first_japanese])
+
+
+@pytest.mark.parametrize("name", ["install.bat", "uninstall.bat"])
+def test_the_wrappers_leave_standard_input_to_their_script(name):
+    """INST-1: an answer given on standard input (echo y| uninstall.bat, a file in the CI) is for the
+    PowerShell script. A pipe or a file is shared by every program the wrapper runs before it, so chcp,
+    which needs no input, reads from NUL (inside FOR /F the redirection is escaped)."""
+    lines = (SCRIPTS / name).read_bytes().decode("utf-8").split("\r\n")
+    calls = [line for line in lines if re.search(r"\bchcp\b", line, re.I) and not line.lower().startswith("rem ")]
+    assert len(calls) == 3  # the code page read, switched to UTF-8, and put back
+    for line in calls:
+        assert re.search(r"chcp( [^'<>]*)? (\^<nul'|<nul )", line, re.I), line
 
 
 def check_wrapper(text: str, name: str) -> None:

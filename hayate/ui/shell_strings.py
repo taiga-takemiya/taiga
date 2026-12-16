@@ -68,16 +68,17 @@ HOTKEY_FAILED = (
     "設定の「操作」で変更できます。"
 )
 #: Started with raised rights: everything Hayate opens runs with them too (and without a UAC prompt).
+#: The panel's warnings show 4 lines at rest (NoticeBanner.MAX_LINES): the details are in the self-test
+#: hints (HINT_ELEVATED_APP, HINT_ELEVATED_ALWAYS).
 ELEVATED_NOTICE = (
-    "ハヤテが管理者として実行されています。このままでは、ハヤテが開くアプリも管理者の権限で動きます。"
-    "ハヤテを終了して、デスクトップの「Hayate」をダブルクリックして起動し直してください（「管理者として実行」は使わないでください）。"
+    "ハヤテが管理者として実行されているため、ハヤテが開くアプリも管理者の権限で動きます。"
+    "終了して、デスクトップの「Hayate」をダブルクリックして起動し直してください。"
 )
 #: The same, where every program of the account has those rights (UAC off, or Windows' built-in
 #: Administrator): starting Hayate again changes nothing, so the notice says what does.
 ELEVATED_ALWAYS_NOTICE = (
-    "Windows のユーザーアカウント制御（UAC）がオフのため、ハヤテが管理者として実行されています。"
-    "ハヤテが開くアプリも管理者の権限で動きます。通常の権限で使うには、UAC をオンにしてください"
-    "（ハヤテを起動し直しても変わりません）。"
+    "ユーザーアカウント制御（UAC）がオフのため、ハヤテも、ハヤテが開くアプリも管理者の権限で動きます。"
+    "通常の権限で使うには、UAC をオンにしてください（起動し直しても変わりません）。"
 )
 SETTINGS_WHILE_BUSY = "操作中は設定を開けません。停止してからもう一度お試しください。"
 LOG_OPEN_FAILED = "ログを開けませんでした: {path}"
@@ -103,7 +104,12 @@ ACCOUNT_DETAILS_CLI = "モデル: {model}・Claude Code {version}"
 ACCOUNT_RELOGIN = "サインインし直す"
 ACCOUNT_RECHECK = "状態を再確認"
 PLAN_ONLY = "プラン内のみで使う"
-PLAN_ONLY_NOTE = "オンのときは、追加の利用料金（使用量クレジット）や API キーでの課金に切り替わる前に、ハヤテが停止します。"
+#: Only what the code does: the switch to usage credits is known from the answer to a request already
+#: sent (the stop message, hayate.strings.OVERAGE_STOPPED, says the same of the exchange before it).
+PLAN_ONLY_NOTE = (
+    "オンのときは、API キーなどでの課金を使いません。使用量クレジット（追加の利用料金）への切り替わりを"
+    "検知すると、ハヤテが停止します。直前の1回分のやり取りは、クレジットで支払われることがあります。"
+)
 PLAN_SHARED_NOTE = "ハヤテの利用は、Claude や Claude Code と同じプランの利用枠から消費されます。"
 
 # behaviour
@@ -155,6 +161,13 @@ AUTOSTART = "Windows の起動時にハヤテを起動する"
 AUTOSTART_WINDOWS_ONLY = "Windows でのみ使えます。"
 AUTOSTART_OFF_IN_WINDOWS = "Windows の「スタートアップ アプリ」でオフになっています。チェックを入れると、オンに戻ります。"
 AUTOSTART_FAILED = "自動起動を設定できませんでした: {message}"
+#: The start command would be longer than Windows runs (autostart.MAX_COMMAND): a folder moved needs the
+#: installer again (the environment in .venv and the shortcuts name the old place).
+AUTOSTART_PATH_TOO_LONG = (
+    "ハヤテのフォルダーの場所が長すぎるため、自動起動を設定できません。ハヤテを終了してフォルダーを"
+    "短い場所（例: C:\\Users\\名前\\Hayate）に移し、移した先の scripts の中にある install.bat を"
+    "ダブルクリックしてから、もう一度オンにしてください。"
+)
 STOP_HINT = "操作を止めるには、Esc キーを押すか、マウスを動かします。"
 
 # voice
@@ -338,5 +351,8 @@ HINT_VOICE_IMPORT_HUNG = (
     "直らないときは、設定の「音声」で音声入力をオフにしてください（文字での依頼は使えます）。"
 )
 HINT_VOICE_MODEL = "設定の「音声」で音声モデルをダウンロードしてください。"
-HINT_MICROPHONE = "マイクを接続し、Windows の「設定 → プライバシーとセキュリティ → マイク」でアプリの使用を許可してください。"
+HINT_MICROPHONE = (  # the page has another name on Windows 10
+    "マイクを接続し、Windows の設定でアプリのマイクの使用を許可してください"
+    "（Windows 11 は「プライバシーとセキュリティ → マイク」、Windows 10 は「プライバシー → マイク」）。"
+)
 HINT_INPUT = "管理者として実行中のアプリが前面にあると操作できません。通常のアプリを前面にしてお試しください。"

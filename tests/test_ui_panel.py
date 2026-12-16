@@ -10,7 +10,7 @@ import sys
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QEnterEvent, QFocusEvent, QFontMetricsF, QHelpEvent, QInputMethodEvent, QMouseEvent, QPalette,
+    QColor, QEnterEvent, QFocusEvent, QFontMetricsF, QHelpEvent, QImage, QInputMethodEvent, QMouseEvent, QPalette,
 )
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QMenu, QToolTip, QWidget
 
@@ -1459,6 +1459,8 @@ def test_welcome_card_until_the_user_starts(make):
     card = panel._card
     assert isinstance(card, WelcomeCard) and card.isVisibleTo(panel)
     assert S.WELCOME_TITLE == "ハヤテへようこそ" and len(S.WELCOME_LINES) == 4
+    # R6: the safety check is best effort (an app whose controls cannot be read may get no question).
+    assert not any("必ず" in text for _icon, text in S.WELCOME_LINES)
     assert card.start.text() == "はじめる"
     card.start.click()
     assert store.get().first_run_done is True
@@ -1548,6 +1550,23 @@ def test_notice_with_an_unknown_level_and_a_very_long_text(make):
     lines = banner.text.height() / banner.text.block.line_height()
     assert lines == 4  # four lines, the rest scrolls
     assert panel.width() == 380
+
+
+@pytest.mark.parametrize("name", ["ELEVATED_NOTICE", "ELEVATED_ALWAYS_NOTICE", "HOTKEY_FAILED", "VOICE_UNAVAILABLE_NOTICE"])
+def test_the_shells_warnings_fit_the_banner_at_rest(make, name):
+    """UI-1: a warning the app gives at start shows whole in its four lines, with no scroll bar."""
+    from hayate.ui import shell_strings as T
+
+    panel, _actions, _store = make()
+    idle(panel)
+    panel.handle_event(Notice("warn", getattr(T, name).format(keys="Ctrl+Alt+Space")))
+    settle()
+    banner = panel._notice
+    view, line = banner.text, banner.text.block.line_height()
+    assert banner.isVisible() and not view.verticalScrollBar().isVisible()
+    assert view.block.heightForWidth(view.viewport().width()) <= NoticeBanner.MAX_LINES * line + 0.5
+    # With room to spare (another font may be a little wider): about two characters a line.
+    assert view.block.heightForWidth(view.viewport().width() - 20) <= NoticeBanner.MAX_LINES * line + 0.5
 
 
 class _NoMicVoice(FakeVoice):
@@ -3624,6 +3643,22 @@ def test_voice_answers_a_question_like_typed_text(make):
     assert actions.calls == [("answer_question", 9, "デスクトップ")]
 
 
+def test_spoken_words_go_after_an_answer_typed_in_the_question_card(make):
+    """Typed 「Dドライブの」 in the card's own field, then spoke the rest: nothing is lost, nothing half is sent."""
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    start(panel)
+    question(panel)
+    card = panel._card
+    card.field.setText("Dドライブの")
+    voice.final.emit("レポートのフォルダー")
+    assert actions.calls == []  # not only the spoken half
+    assert card.field.text() == "Dドライブのレポートのフォルダー" and panel._edit.text() == ""
+    card.send.click()  # both parts, with the card's button
+    assert actions.calls == [("answer_question", 9, "Dドライブのレポートのフォルダー")]
+
+
 @pytest.mark.parametrize("heard", ["はい", "あっ", "a", "OK", " え "])
 def test_one_or_two_characters_are_never_sent_by_themselves(make, heard):
     """The recogniser answers a noise with はい / あっ: such a result waits in the field."""
@@ -4045,6 +4080,13 @@ def test_in_high_contrast_every_state_is_marked_with_the_themes_colours(highligh
     assert f"QTabBar::tab:selected {{ background: {p.accent_fill}; color: {p.on_fill}; }}" in sheet  # settings' tabs
 
 
+def logical_pixel(image: QImage, x: int, y: int) -> str:
+    """The colour at a point given in the widget's own (logical) coordinates: a grab holds device
+    pixels, 1.5 of them per unit at 150 % (TEST-1)."""
+    ratio = image.devicePixelRatio()
+    return image.pixelColor(round(x * ratio), round(y * ratio)).name().upper()
+
+
 def test_the_chosen_settings_tab_shows_in_high_contrast(qapp, qtbot, monkeypatch):
     """Fusion marks the chosen tab by a shade (#2A2A2A beside #272727 on #202020): the theme's pair instead."""
     from PySide6.QtWidgets import QTabWidget
@@ -4062,7 +4104,7 @@ def test_the_chosen_settings_tab_shows_in_high_contrast(qapp, qtbot, monkeypatch
 
     def middle(index: int) -> str:
         place = bar.tabRect(index)
-        return bar.grab().toImage().pixelColor(place.left() + 3, place.top() + 3).name().upper()
+        return logical_pixel(bar.grab().toImage(), place.left() + 3, place.top() + 3)
 
     monkeypatch.setattr(theme, "_forced", None)
     monkeypatch.setattr(theme, "_system_wants_high_contrast", lambda: True)
@@ -4123,7 +4165,7 @@ def test_the_high_contrast_states_reach_the_widgets(qapp, qtbot, monkeypatch, hi
         menu.adjustSize()
         menu.setActiveAction(chosen)  # moved there with the arrow keys
         place = menu.actionGeometry(chosen)
-        assert menu.grab().toImage().pixelColor(place.left() + 4, place.center().y()).name().upper() == p.accent_fill
+        assert logical_pixel(menu.grab().toImage(), place.left() + 4, place.center().y()) == p.accent_fill
         menu.deleteLater()
 
         host = QWidget()

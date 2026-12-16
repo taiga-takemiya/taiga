@@ -8,7 +8,7 @@
     ショートカット・自動起動・「設定」→「アプリ」の登録は、このフォルダーのハヤテを指しているものだけを削除します
     （別のフォルダーに入れた新しい版のものは残します）。
     設定・ログ・音声モデル（%LOCALAPPDATA%\Hayate）も削除するかは、途中で尋ねます。
-    答えはキーボードのほか、標準入力からも渡せます（例: echo y| uninstall.bat）。
+    尋ねずに削除するには、uninstall.bat -RemoveData と実行します。
     実行方法: 同じフォルダーの uninstall.bat をダブルクリックします。
 
 .PARAMETER RemoveData
@@ -19,18 +19,19 @@
 #>
 # Not an advanced script ([CmdletBinding()]): it reads $input below, and Windows PowerShell hands the lines
 # of a redirected standard input to such a script as pipeline input, which an advanced script could not
-# bind to any parameter (the lines would be dropped with an error).
+# bind to any parameter (the lines would be dropped with an error). So an unknown argument does not stop
+# it by itself: it lands in $args, which the main part checks before anything is changed.
 param(
     [switch]$RemoveData,
     [switch]$NoPause
 )
 
-# Answers given on standard input (echo y| uninstall.bat, or a file in a test). A -File script that uses
-# $input gets the lines of a redirected standard input as its pipeline input: PowerShell reads all of
-# them before the script starts, so [Console]::In finds nothing left. Read-Answer takes them from here,
-# and falls back to [Console]::In for a host that leaves the stream to the script.
-$script:PipedAnswers = New-Object 'System.Collections.Generic.Queue[string]'
-foreach ($pipedLine in $input) { $script:PipedAnswers.Enqueue([string]$pipedLine) }
+# Answers given on standard input (a pipe, or a file in a test). A -File script that uses $input gets the
+# lines of a redirected standard input as its pipeline input, one at a time as they come. Read-Answer takes
+# the next one only when it asks: reading them all here would wait for the end of the input (for a pipe
+# nobody closes, for ever) before anything is shown. A host that leaves the stream to the script gives no
+# lines here; Read-Answer then reads [Console]::In.
+$script:PipedInput = $input
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
@@ -40,6 +41,7 @@ $VenvPrefix = (Join-Path $RepoRoot '.venv').TrimEnd('\', '/') + [System.IO.Path]
 $ShortcutName = 'Hayate.lnk'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunValue = 'Hayate'
+$MaxRunCommand = 260  # as in hayate/ui/autostart.py: Windows ignores longer Run commands
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hayate'
 $DataDir = $null
 if ($env:LOCALAPPDATA) { $DataDir = Join-Path $env:LOCALAPPDATA 'Hayate' }
@@ -58,8 +60,9 @@ function Read-Answer {
     try {
         if ([Console]::IsInputRedirected) {
             Write-Host "${Prompt}: " -NoNewline
-            if ($script:PipedAnswers.Count -gt 0) {
-                $line = $script:PipedAnswers.Dequeue()
+            $piped = $script:PipedInput
+            if ($piped -is [System.Collections.IEnumerator] -and $piped.MoveNext()) {
+                $line = [string]$piped.Current
             } else {
                 $line = [Console]::In.ReadLine()
             }
@@ -210,6 +213,50 @@ function Get-ProgramVerdict {
     return 'other'
 }
 
+function Get-OtherLauncher {
+    # The launcher of another installed copy of Hayate, to start at sign-in in place of this one ($null when
+    # there is none): the copy the Settings → Apps entry names (the one installed last), else one that a
+    # shortcut names. Its folder must still hold Hayate and its environment.
+    param([string[]]$Folders)
+    foreach ($folder in @($Folders)) {
+        if (-not $folder -or (Test-SamePath $folder $RepoRoot) -or -not (Test-HayateFolder $folder)) { continue }
+        $launcher = $null
+        try { $launcher = Join-Path (ConvertTo-PlainPath $folder) '.venv\Scripts\hayatew.exe' -ErrorAction Stop } catch { continue }
+        if (Test-Path -LiteralPath $launcher -PathType Leaf) { return $launcher }
+    }
+    return $null
+}
+
+function Remove-RunValue {
+    # The autostart Run value, when it starts this folder's Hayate or one whose folder is gone. Autostart was
+    # on: with another copy installed it goes to that copy (this one may have taken it over when it was
+    # started once after an update; deleted, nothing would bring it back), else it is deleted. A value that
+    # starts another copy stays.
+    param([string]$GoneNote)
+    $command = Get-RegistryValue $RunKey $RunValue
+    if ($null -eq $command -or "$command".Trim() -eq '') { return }
+    $program = Get-CommandProgram $command
+    $verdict = Get-ProgramVerdict $program
+    if ($verdict -ne 'mine' -and $verdict -ne 'gone') {
+        Add-OtherFolder (Get-InstallFolder $program)
+        Write-Note '自動起動の設定は、別のフォルダーのハヤテを指しているため、残しました。'
+        return
+    }
+    $entryFolder = [string](Get-RegistryValue $UninstallKey 'InstallLocation')
+    $launcher = Get-OtherLauncher (@($entryFolder) + $script:OtherFolders)
+    $replacement = $null
+    if ($launcher) { $replacement = '"' + $launcher + '" --hidden' }  # as hayate/ui/autostart.py writes it
+    if ($replacement -and $replacement.Length -le $MaxRunCommand) {
+        New-ItemProperty -LiteralPath $RunKey -Name $RunValue -Value $replacement -PropertyType String -Force | Out-Null
+        $otherFolder = Get-InstallFolder $launcher
+        Add-OtherFolder $otherFolder
+        Write-Note "自動起動の設定を、別のフォルダーのハヤテに切り替えました: $otherFolder"
+        return
+    }
+    Remove-ItemProperty -LiteralPath $RunKey -Name $RunValue
+    if ($verdict -eq 'gone') { Write-Note "自動起動の設定を削除しました$($GoneNote)。" } else { Write-Note '自動起動の設定を削除しました。' }
+}
+
 function Get-UninstallBat {
     # The uninstall.bat that the command of a Settings → Apps entry runs ('' when it names none).
     param([string]$Command)
@@ -314,6 +361,13 @@ function Get-HayateProcess {
 # ---- main --------------------------------------------------------------------
 
 $exitCode = 0
+if ($args.Count -gt 0) {
+    # A typo (-RemoveDta) or uninstall.bat /? must not run the uninstall.
+    Write-Host ('次の指定は使えません: ' + ($args -join ' ')) -ForegroundColor Red
+    Write-Host '使えるのは -RemoveData（設定・ログ・音声モデルも尋ねずに削除します）と -NoPause だけです。何も削除していません。'
+    Wait-BeforeClosing
+    exit 2
+}
 try {
     Write-Host 'ハヤテ（Hayate）のショートカット・自動起動・「設定」→「アプリ」の登録を削除します。' -ForegroundColor Green
 
@@ -355,18 +409,7 @@ try {
         }
     }
 
-    $command = Get-RegistryValue $RunKey $RunValue
-    if ($null -ne $command -and "$command".Trim() -ne '') {
-        $program = Get-CommandProgram $command
-        $verdict = Get-ProgramVerdict $program
-        if ($verdict -eq 'mine' -or $verdict -eq 'gone') {
-            Remove-ItemProperty -LiteralPath $RunKey -Name $RunValue
-            if ($verdict -eq 'gone') { Write-Note "自動起動の設定を削除しました$($goneNote)。" } else { Write-Note '自動起動の設定を削除しました。' }
-        } else {
-            Add-OtherFolder (Get-InstallFolder $program)
-            Write-Note '自動起動の設定は、別のフォルダーのハヤテを指しているため、残しました。'
-        }
-    }
+    Remove-RunValue -GoneNote $goneNote
 
     if (Test-Path -LiteralPath $UninstallKey) {
         $location = [string](Get-RegistryValue $UninstallKey 'InstallLocation')

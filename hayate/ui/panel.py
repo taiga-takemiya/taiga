@@ -856,23 +856,32 @@ class Panel(QWidget):
         text = text.strip()
         settings = self._store.get()
         typed = self._edit.text()
+        card = self._card
+        answer = card.field.text() if isinstance(card, QuestionCard) and card.waiting else ""
         if not text:
             self._tell(S.VOICE_NOT_HEARD, level="info")
         elif (
-            isinstance(self._card, ConfirmCard) or not settings.voice_auto_send or len(text) <= _VOICE_TOO_SHORT
-            or typed.strip() or self._talk_held or not self._submit(text)
+            answer.strip() or isinstance(card, ConfirmCard) or not settings.voice_auto_send
+            or len(text) <= _VOICE_TOO_SHORT or typed.strip() or self._talk_held or not self._submit(text)
         ):
             # The words wait in the field instead of being sent: a confirmation is never answered
             # by voice; one or two characters are what the recogniser makes of a noise (はい, あっ);
-            # what the user typed is kept, with the words after it, and both go with Enter; and
-            # while the talk key is still held (listening was cut at its time limit) nothing is sent.
-            self._edit.set_text(join_text(typed, text))
+            # what the user typed is kept, with the words after it, and both go with Enter (an
+            # answer typed in the question card's own field, with its button); and while the talk
+            # key is still held (listening was cut at its time limit) nothing is sent.
+            field: QWidget
+            if answer.strip() and isinstance(card, QuestionCard):
+                card.field.setText(join_text(answer, text))
+                field = card.field
+            else:
+                self._edit.set_text(join_text(typed, text))
+                field = self._edit
             if self._view != "full":
                 self._choose_view("full")
             if not self.isVisible():
                 self._show_passive()
             if self.isActiveWindow():
-                self._edit.setFocus(Qt.FocusReason.OtherFocusReason)
+                field.setFocus(Qt.FocusReason.OtherFocusReason)
         self._refresh()
 
     def _voice_error(self, message: str) -> None:

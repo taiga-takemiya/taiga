@@ -274,8 +274,11 @@ def user_click(x: int, y: int, pause=time.sleep) -> None:
         d.close()
 
 
-def user_keys(*codes: int, pause=time.sleep, hold: float = 0.0) -> None:
-    """The user presses the given virtual keys together (Windows only), and keeps them down ``hold`` s longer."""
+def user_keys(*codes: int, pause=time.sleep, hold: float = 0.0, late: float = 0.0) -> None:
+    """The user presses the given virtual keys together (Windows only), and keeps them down ``hold`` s longer.
+
+    They come up in the reverse order, the last one first; the others ``late`` s after it (Ctrl+Alt let
+    go of at leisure after Space)."""
     import ctypes
 
     user32 = ctypes.WinDLL("user32")
@@ -284,9 +287,9 @@ def user_keys(*codes: int, pause=time.sleep, hold: float = 0.0) -> None:
         pause(0.03)
     if hold > 0:
         pause(hold)
-    for code in reversed(codes):
+    for index, code in enumerate(reversed(codes)):
         user32.keybd_event(code, 0, 0x0002, 0)  # key up
-        pause(0.03)
+        pause(0.03 + (late if index == 0 else 0.0))
 
 
 def note(text: str) -> None:

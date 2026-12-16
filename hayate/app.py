@@ -264,6 +264,8 @@ class HayateApp(QObject):
         self.own.exclusion_failed.connect(self._on_exclusion_failed)
         self.hotkeys.pressed.connect(self._on_hotkey_pressed)
         self.hotkeys.released.connect(self._on_hotkey_released)
+        self.hotkeys.main_pressed.connect(self._on_main_key_pressed)
+        self.hotkeys.main_released.connect(self._on_main_key_released)
         self.tray.toggle_requested.connect(self.toggle_panel)
         self.tray.new_conversation_requested.connect(self.new_conversation)
         self.tray.settings_requested.connect(self.open_settings)
@@ -430,16 +432,28 @@ class HayateApp(QObject):
 
     # ============================================================== hot keys
     def _on_hotkey_pressed(self, name: str) -> None:
+        """One of our hot keys went down (just before its main key is reported: ``_on_main_key_pressed``)."""
         if self._closed:
             return
         self._hold_agent(name)
+
+    def _on_hotkey_released(self, name: str) -> None:
+        """One of our hot keys is up, its Ctrl and Alt too (at most MODIFIER_RELEASE_WAIT_MS after its main key)."""
+        self._release_agent(name)  # also after shutdown: unregistering a held key reports it up
+
+    def _on_main_key_pressed(self, name: str) -> None:
+        """The main key of one of our hot keys went down; again while its Ctrl+Alt stayed down is a press of its own."""
+        if self._closed:
+            return
         if name == SUMMON:
             self._summon_pressed()
         elif name == TALK:
             self.panel.start_talk()
 
-    def _on_hotkey_released(self, name: str) -> None:
-        self._release_agent(name)  # also after shutdown: unregistering a held key reports it up
+    def _on_main_key_released(self, name: str) -> None:
+        """The main key came up. A tap or a long press is told by it, and talking ends with it: Ctrl and
+        Alt let go of a moment later (or held for the next press) must not turn a tap into a long
+        press or keep the microphone open. They hold only the agent (``_on_hotkey_released``)."""
         if name == SUMMON:
             self._summon_released()
         elif name == TALK and not self._closed:

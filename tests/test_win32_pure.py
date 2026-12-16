@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator
 import pytest
 
 from hayate.desktop import win32, win_uia, windows
-from hayate.desktop.base import BackendError, DesktopBackend, ElementInfo, Rect
+from hayate.desktop.base import BackendError, DesktopBackend, ElementInfo, Rect, UserKeyHeld
 from hayate.desktop.keys import NAMED_KEYS
 from hayate.desktop.windows import WindowsBackend
 
@@ -1755,8 +1755,8 @@ def test_physical_pixels_leaves_a_thread_that_cannot_change_as_it_is(fake, syste
         fake.missing |= {"SetThreadDpiAwarenessContext", "GetThreadDpiAwarenessContext", "AreDpiAwarenessContextsEqual"}
     entered = False
     with pytest.MonkeyPatch.context() as patch:
-        if system != "not Windows":
-            patch.setattr(sys, "platform", "win32")
+        # (Set either way: the Windows test jobs really run on "win32", TEST-2.)
+        patch.setattr(sys, "platform", "linux" if system == "not Windows" else "win32")
         with win32.physical_pixels():
             entered = True
     assert entered and fake.awareness() == "unaware" and fake.timeline == []
@@ -2030,21 +2030,32 @@ def test_a_click_waits_until_the_user_lets_go_of_a_modifier_and_is_then_refused(
     assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP]
 
 
-def test_a_modifier_the_user_lets_go_of_at_once_only_delays_a_click(fake, backend):
-    """The keys of a combination come up a moment apart, as the talk key's Ctrl+Alt after its Space."""
+def test_a_modifier_the_user_lets_go_of_at_once_still_refuses_a_click(fake, backend):
+    """A key down at the first look may have been held for long: the Alt of an Alt+Tab that ends just
+    after it brings another window under the point. (Our hot keys' Ctrl+Alt, let go a moment after
+    their Space, hold the agent's input in the app until they are up.)"""
     fake.user_down |= {win32.VK_CONTROL, win32.VK_MENU}
     fake.clock.after(0.015, lambda: fake.user_down.discard(win32.VK_MENU))
     fake.clock.after(0.025, lambda: fake.user_down.clear())
     started = fake.clock.now
-    backend.mouse_down()
-    backend.mouse_up()
-    assert 0.025 <= fake.clock.now - started < 0.05
-    assert [event[1] for event in fake.mouse()] == [win32.MOUSEEVENTF_LEFTDOWN, win32.MOUSEEVENTF_LEFTUP]
-    fake.user_down.add(win32.VK_SHIFT)
-    fake.clock.after(0.07, lambda: fake.user_down.clear())  # longer than a moment: refused
-    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was clicked"):
+    with pytest.raises(UserKeyHeld, match="user was holding a modifier key, so nothing was clicked"):
         backend.mouse_down()
-    assert len(fake.mouse()) == 2
+    assert 0.025 <= fake.clock.now - started < 0.05  # refused as soon as the keys are up
+    assert fake.mouse() == []
+    fake.add_window(0x200, "Bank", pid=4100, thread=41, rect=(100, 100, 1600, 700))
+    fake.z_order.remove(0x200)
+    fake.z_order.append(0x200)  # behind the editor
+    backend.move(300, 300)
+    fake.user_down.add(win32.VK_MENU)  # held for a second already
+
+    def alt_tab_ends() -> None:
+        fake.user_down.discard(win32.VK_MENU)
+        fake.activate(0x200)
+
+    fake.clock.after(0.015, alt_tab_ends)
+    with pytest.raises(UserKeyHeld, match="so nothing was clicked"):
+        backend.mouse_down()
+    assert [event[1] for event in fake.mouse()] == [ABSOLUTE_MOVE]
 
 
 def _user_takes_the_mouse(fake: FakeWindows) -> None:
@@ -2108,9 +2119,40 @@ def test_the_esc_that_cancels_a_drag_goes_out_once_the_user_lets_go_of_a_modifie
     ]  # fmt: skip
     fake.user_down.add(win32.VK_SHIFT)  # with no button down, Esc is input like any other
     fake.clock.after(0.3, lambda: fake.user_down.clear())
-    with pytest.raises(BackendError, match="user was holding a modifier key, so nothing was typed"):
+    with pytest.raises(UserKeyHeld, match="user was holding a modifier key, so nothing was typed"):
         backend.key_down("esc")
     assert len(fake.timeline) == 4
+
+
+@pytest.mark.parametrize("hold", [3.0, 31.0])
+def test_the_esc_that_cancels_a_drag_waits_for_a_long_hold_of_the_user(fake, backend, hold):
+    """The user talks with the summon key held (a voice input lasts up to 30 s) when the agent's drag
+    is cancelled: let go of without the Esc, the button would drop what is dragged."""
+    backend.mouse_down()
+    fake.user_down |= {win32.VK_CONTROL, win32.VK_MENU}
+    fake.clock.after(hold, lambda: fake.user_down.clear())
+    started = fake.clock.now
+    backend.key_down("esc")
+    backend.key_up("esc")
+    backend.mouse_up()
+    assert hold <= fake.clock.now - started < hold + 0.1  # never with Ctrl down: Ctrl+Esc opens Start
+    assert [event[:3] if event[0] == "key" else event[:2] for event in fake.timeline] == [
+        ("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("key", win32.VK_ESCAPE, "down"), ("key", win32.VK_ESCAPE, "up"),
+        ("mouse", win32.MOUSEEVENTF_LEFTUP),
+    ]  # fmt: skip
+
+
+def test_the_esc_that_cancels_a_drag_gives_up_on_a_key_that_stays_down(fake, backend):
+    """Refused after _CANCEL_WAIT_S, with nothing sent: the caller then lets go of the button."""
+    backend.mouse_down()
+    fake.user_down.add(win32.VK_CONTROL)
+    started = fake.clock.now
+    with pytest.raises(UserKeyHeld, match="user is holding a modifier key; nothing was typed"):
+        backend.key_down("esc")
+    assert windows._CANCEL_WAIT_S <= fake.clock.now - started < windows._CANCEL_WAIT_S + 0.1
+    backend.mouse_up()
+    assert [event[:2] for event in fake.timeline] == [("mouse", win32.MOUSEEVENTF_LEFTDOWN), ("mouse", win32.MOUSEEVENTF_LEFTUP)]
+    fake.user_down.clear()
 
 
 def test_a_modifier_the_agent_has_just_let_go_of_only_delays_the_next_input(fake, backend):
@@ -2148,7 +2190,7 @@ def test_a_modifier_the_agent_has_just_let_go_of_only_delays_the_next_input(fake
 def test_a_click_gives_up_while_the_user_keeps_a_modifier_down(fake, backend, held):
     fake.user_down.add(held)
     started = fake.clock.now
-    with pytest.raises(BackendError, match="user is holding a modifier key; nothing was clicked"):
+    with pytest.raises(UserKeyHeld, match="user is holding a modifier key; nothing was clicked"):
         backend.mouse_down("right")
     assert 1.5 <= fake.clock.now - started < 1.6
     assert fake.mouse() == []
@@ -2168,11 +2210,15 @@ def test_a_scroll_waits_until_the_user_lets_go_of_a_modifier_and_is_then_refused
         backend.scroll(0, 1)
     assert 0.3 <= fake.clock.now - started < 0.4
     fake.user_down.add(win32.VK_CONTROL)
-    fake.clock.after(0.025, lambda: fake.user_down.clear())  # up at once: only a delay
-    backend.scroll(0, 2)
+    fake.clock.after(0.025, lambda: fake.user_down.clear())  # up at once: refused all the same
+    with pytest.raises(UserKeyHeld, match="so nothing was scrolled"):
+        backend.scroll(0, 2)
     fake.user_down.add(win32.VK_SHIFT)
-    with pytest.raises(BackendError, match="user is holding a modifier key; nothing was scrolled"):
+    with pytest.raises(UserKeyHeld, match="user is holding a modifier key; nothing was scrolled"):
         backend.scroll(0, 1)
+    assert fake.mouse() == []
+    fake.user_down.clear()
+    backend.scroll(0, 2)
     assert [event[1:] for event in fake.mouse()] == [(win32.MOUSEEVENTF_WHEEL, 0, 0, (-2 * 120) & 0xFFFFFFFF)]
 
 
@@ -2315,7 +2361,10 @@ def test_typing_waits_until_the_user_lets_go_of_a_modifier_and_is_then_refused(f
         backend.type_text("abc")
     assert fake.keys() == []
     fake.user_down.add(win32.VK_CONTROL)
-    fake.clock.after(0.025, lambda: fake.user_down.clear())  # up at once: only a delay
+    fake.clock.after(0.025, lambda: fake.user_down.clear())  # up at once: refused all the same
+    with pytest.raises(UserKeyHeld, match="so nothing was typed"):
+        backend.key_down("a")
+    assert fake.keys() == []
     backend.key_down("a")
     backend.key_up("a")
     assert [event[1:3] for event in fake.keys()] == [(0x41, "down"), (0x41, "up")]
@@ -3261,6 +3310,26 @@ def test_focus_window_taps_alt_when_refused(fake, desktop):
     assert fake.batches == [4]  # one uninterrupted SendInput call
     assert _foreground_calls(fake) == [("SetForegroundWindow", 0x12)] * 2
     assert not fake.injected_down
+
+
+def test_the_alt_tapped_to_bring_a_window_forward_is_not_taken_for_the_users(fake, desktop):
+    """A slow keyboard hook can show that ALT down for a while after it (_OWN_RELEASE_LAG_S): the text
+    typed once the window is in front is only delayed, as after the agent's own key_up."""
+    fake.foreground_rule = "alt"
+    inject = fake._inject
+
+    def lagging(event: win32.INPUT) -> None:
+        inject(event)
+        if event.type == win32.INPUT_KEYBOARD and event.ki.wVk == win32.VK_MENU and event.ki.dwFlags & win32.KEYEVENTF_KEYUP:
+            fake.user_down.add(win32.VK_MENU)  # what Windows still reports
+            fake.clock.after(0.45, lambda: fake.user_down.discard(win32.VK_MENU))
+
+    fake._inject = lagging
+    tapped = fake.clock.now
+    assert desktop.focus_window(0x12) is True
+    desktop.type_text("x")
+    assert fake.typed_text() == "x"
+    assert fake.clock.now - tapped >= 0.45  # waited for it
 
 
 def test_focus_window_never_leaves_alt_down(fake, desktop):

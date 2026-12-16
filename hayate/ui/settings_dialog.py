@@ -803,7 +803,9 @@ class SettingsDialog(QWidget):
         try:
             autostart.set_enabled(bool(on))
         except (OSError, ValueError) as e:
-            self.autostart_note.setText(T.AUTOSTART_FAILED.format(message=e))
+            # Windows' own message (in the PC's language) for an OSError; ours for a folder too deep.
+            too_long = isinstance(e, autostart.CommandTooLong)
+            self.autostart_note.setText(T.AUTOSTART_PATH_TOO_LONG if too_long else T.AUTOSTART_FAILED.format(message=e))
             _set_tone(self.autostart_note, "warn")
             self.autostart_note.setVisible(True)
             self.autostart.setChecked(not on)
