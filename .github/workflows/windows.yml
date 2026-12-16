@@ -47,10 +47,21 @@ jobs:
         shell: cmd
         run: .venv\Scripts\python.exe -m hayate --selftest > selftest.txt 2>&1
 
+      - name: What this desktop can do
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\desktop_facts.py desktop.png > desktop.txt 2>&1
+
       - name: Report
         if: always()
         shell: cmd
-        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --junit report.xml --text "pytest output (tail)" pytest.txt --text "self-test" selftest.txt --text "desktop" desktop.txt
+
+      - name: Screenshot
+        if: always()
+        continue-on-error: true
+        shell: cmd
+        run: .venv\Scripts\python.exe .github\scripts\annotate.py "${{ matrix.os }}" --image desktop desktop.png
 
   install:
     name: Installer on a fresh machine
@@ -60,12 +71,6 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v5
-
-      - name: Annotation size check
-        shell: python
-        run: |
-          for n in (3000, 8000, 20000, 40000, 60000, 100000):
-              print(f"::notice title=size {n}::" + "A" * n)
 
       - name: Run the installer the way a user does
         if: hashFiles('scripts/install.bat') != ''

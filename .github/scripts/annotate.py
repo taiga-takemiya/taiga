@@ -1,19 +1,28 @@
-"""Turn a pytest JUnit report (and optional text files) into GitHub annotations.
+"""Turn a pytest JUnit report (and optional text files and screenshots) into GitHub annotations.
 
 The checks run on a Windows machine nobody is sitting at, so everything worth knowing is
 surfaced as annotations and in the job summary, where it can be read without opening logs.
-Standard library only.
+Standard library only, except for ``--image``, which needs Pillow.
+
+GitHub keeps 4096 characters of an annotation and ten notices per step, so long text is cut
+to its end and a screenshot is shrunk until it fits into ten notices (about 30 kB).
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import os
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 MAX_ERRORS = 9  # GitHub shows at most ten error annotations per step
-MAX_CHARS = 3500
+MAX_CHARS = 3500  # GitHub cuts an annotation at 4096 characters
+IMAGE_CHUNK = 4000
+IMAGE_CHUNKS = 10  # ten notices per step
+#: (scale, quality) pairs, best first; the first that fits is used
+IMAGE_ATTEMPTS = ((1.0, 75), (1.0, 60), (1.0, 45), (0.8, 60), (0.8, 45), (1.0, 30), (0.66, 50), (0.66, 35), (0.5, 40), (0.5, 25))
 
 
 def escape(text: str) -> str:
@@ -81,8 +90,36 @@ def report_text(path: Path, label: str) -> None:
     summary_line(f"### {label}\n```\n{text[-20000:]}\n```")
 
 
+def report_image(path: Path, name: str) -> None:
+    """Carry a screenshot as base64 WebP in notices titled ``IMG <name> <i>/<n>``."""
+    try:
+        from PIL import Image
+
+        image = Image.open(path).convert("RGB")
+    except Exception as e:
+        command("warning", f"image {name}", f"{path} could not be read: {e}")
+        return
+    limit = IMAGE_CHUNK * IMAGE_CHUNKS * 3 // 4
+    data = b""
+    for scale, quality in IMAGE_ATTEMPTS:
+        size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+        shrunk = image if scale == 1.0 else image.resize(size, Image.LANCZOS)
+        buffer = io.BytesIO()
+        shrunk.save(buffer, "WEBP", quality=quality, method=6)
+        data = buffer.getvalue()
+        if len(data) <= limit:
+            break
+    else:
+        command("warning", f"image {name}", f"{path} is still {len(data)} bytes at the smallest setting; not sent.")
+        return
+    text = base64.b64encode(data).decode("ascii")
+    chunks = [text[i:i + IMAGE_CHUNK] for i in range(0, len(text), IMAGE_CHUNK)]
+    for index, chunk in enumerate(chunks, 1):
+        print(f"::notice title=IMG {name} {index}/{len(chunks)}::{chunk}")
+
+
 def main(argv: list[str]) -> int:
-    """usage: annotate.py LABEL [--junit FILE] [--text TITLE FILE]..."""
+    """usage: annotate.py LABEL [--junit FILE] [--text TITLE FILE]... [--image NAME FILE]..."""
     label = argv[0]
     status = 0
     args = argv[1:]
@@ -93,6 +130,9 @@ def main(argv: list[str]) -> int:
         elif flag == "--text":
             title = args.pop(0)
             report_text(Path(args.pop(0)), f"{label}: {title}")
+        elif flag == "--image":
+            name = args.pop(0)
+            report_image(Path(args.pop(0)), name)
     return status
 
 
