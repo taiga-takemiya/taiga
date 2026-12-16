@@ -268,15 +268,15 @@ class DesktopBackend(ABC):
         ``target`` (stripped of surrounding blanks) is one item, never a command line: it is
         not split into a program and arguments. What it is decides what may be opened:
 
-        - A path: a drive letter ("C:"), a separator anywhere, a leading "~", a UNC or
-          "//host" path. Only what exists there after the OS has normalised the path opens:
-          an existing folder as that very folder, an existing file as that very file. A
-          program whose name merely extends the path (the shell runs "C:\\x\\setup.exe" for
-          "C:\\x\\setup", even when "C:\\x\\setup" is a folder) is never run. Where nothing
-          exists, ``BackendError("Nothing exists at …")`` is raised without asking the shell
-          and without trying the target as an application name. Whether "~" means the home
-          folder is the platform's convention: X11 expands it, Windows does not (there
-          "~\\x" is a folder called "~" in the current directory).
+        - A path: a separator anywhere or a leading "~"; on Windows also a drive letter ("C:")
+          and a UNC or "//host" path (on X11 only "/" separates). Only what exists there after
+          the OS has normalised the path opens: an existing folder as that very folder, an
+          existing file as that very file. A program whose name merely extends the path (the
+          shell runs "C:\\x\\setup.exe" for "C:\\x\\setup", even when "C:\\x\\setup" is a
+          folder) is never run. Where nothing exists, ``BackendError("Nothing exists at …")``
+          is raised without asking the shell and without trying the target as an application
+          name. Whether "~" means the home folder is the platform's convention: X11 expands
+          it, Windows does not (there "~\\x" is a folder called "~" in the current directory).
         - A bare name (no drive, no separator): Windows hands it to the shell and then looks
           among the applications of the Start menu; X11 looks for a program of that name on
           PATH and then for a file of that name in the current directory.

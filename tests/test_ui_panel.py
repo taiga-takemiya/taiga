@@ -2012,6 +2012,75 @@ def test_pressing_the_field_does_not_stop_when_idle_or_answering(make, qtbot):
     assert actions.calls == []
 
 
+@pytest.fixture
+def focus_owner(monkeypatch):
+    """The window that had the keyboard before the panel (4242), and where the panel gives it back."""
+    given: list[int] = []
+    monkeypatch.setattr(panel_module, "_foreground_window", lambda: 4242)
+    monkeypatch.setattr(panel_module, "_give_focus_to", lambda hwnd: given.append(hwnd) or True)
+    return given
+
+
+def test_summon_lets_the_keyboard_answer_a_waiting_question_and_then_gives_it_back(make, qtbot, focus_owner):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel)
+    card = panel._card
+    first, second = card.option_buttons
+    panel.summon()  # Ctrl+Alt+Space while the question waits
+    settle()
+    assert panel.isActiveWindow() and panel.focusWidget() is first  # the keyboard starts on the first answer
+    qtbot.keyClick(first, Qt.Key.Key_Tab)
+    assert panel.focusWidget() is second
+    qtbot.keyClick(second, Qt.Key.Key_Return)
+    assert actions.calls == [("answer_question", 9, "デスクトップ")]
+    assert focus_owner == [4242]  # back to the window the user was in
+    panel.handle_event(RequestClosed(9))
+    panel.handle_event(PhaseChanged(Phase.ACTING))
+    assert no_activate(panel)  # and no focus is taken while Claude works on
+    panel.summon()
+    assert focus_owner == [4242] and no_activate(panel)  # nothing waits: summon only shows the panel
+
+
+@pytest.mark.parametrize("keys, approved", [((Qt.Key.Key_Tab, Qt.Key.Key_Space), True), ((Qt.Key.Key_Return,), False)])
+def test_summon_lets_the_keyboard_answer_a_waiting_confirmation_starting_on_no(make, qtbot, focus_owner, keys, approved):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    confirm(panel)
+    card = panel._card
+    assert no_activate(panel) and card.approve.focusPolicy() == Qt.FocusPolicy.NoFocus  # until summoned
+    panel.summon()
+    settle()
+    assert not no_activate(panel) and panel.isActiveWindow()
+    assert panel.focusWidget() is card.deny  # the safe choice first
+    for key in keys:
+        qtbot.keyClick(panel.focusWidget(), key)
+    assert actions.calls == [("answer_confirm", 7, approved)]
+    assert focus_owner == [4242] and no_activate(panel)
+
+
+def test_a_card_that_goes_unanswered_also_gives_the_keyboard_back(make, focus_owner):
+    panel, actions, _store = make()
+    idle(panel)
+    start(panel)
+    question(panel)
+    panel.summon()
+    settle()
+    assert not no_activate(panel)
+    panel.handle_event(RequestClosed(9))  # e.g. the request was stopped from the tray
+    panel.handle_event(PhaseChanged(Phase.THINKING))
+    assert focus_owner == [4242] and no_activate(panel) and actions.calls == []
+
+
+def test_giving_the_keyboard_back_is_harmless_where_it_cannot_be_done():
+    assert panel_module._give_focus_to(0) is False
+    if sys.platform != "win32":
+        assert panel_module._give_focus_to(4242) is False
+        assert panel_module._foreground_window() == 0
+
+
 # ================================================================================== sizes
 def work(panel: Panel, title: str = "プログラムを実行します") -> None:
     """A long feed and a confirmation with a long detail: more than any screen has room for."""
@@ -3221,6 +3290,100 @@ def test_escape_cancels_listening_instead_of_hiding(make, qtbot):
     qtbot.keyClick(panel, Qt.Key.Key_Escape)
     assert voice.calls == [("start", True), ("cancel",)]
     assert panel.isVisible()
+
+
+def test_spoken_words_are_added_to_what_was_typed_and_wait_to_be_sent(make):
+    """Typed "Chromeで、", then spoke the rest: nothing is lost, and nothing half is sent."""
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    panel._edit.set_text("Chromeで、")
+    panel.start_talk()
+    voice.partial.emit("今日の天気を")
+    assert panel._edit.toPlainText() == "Chromeで、今日の天気を"
+    panel.end_talk()
+    voice.final.emit("今日の天気を調べて")
+    voice.set("ready")
+    assert actions.calls == []  # not only the spoken half
+    assert panel._edit.text() == "Chromeで、今日の天気を調べて"  # both parts, sent with Enter
+    assert panel._view == "full" and panel._send.isEnabled()
+
+
+def test_words_heard_while_the_talk_key_is_still_held_are_not_sent(make):
+    """Listening ends at its time limit while the key is still down: the words wait in the field."""
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=True)
+    idle(panel)
+    panel.start_talk()
+    voice.set("transcribing")  # cut at the time limit
+    voice.final.emit("メモ帳を開いて")
+    voice.set("ready")
+    assert actions.calls == [] and panel._edit.text() == "メモ帳を開いて"
+    panel.end_talk()
+    assert actions.calls == [] and voice.calls == [("start", False)]  # releasing the key sends nothing either
+
+    panel._edit.set_text("")
+    panel.start_talk()  # released before the end: sent as usual
+    panel.end_talk()
+    voice.final.emit("電卓を開いて")
+    voice.set("ready")
+    assert actions.calls == [("submit", "電卓を開いて")]
+
+
+def test_typing_while_speech_is_shown_says_once_why_it_does_not_go_in(make, qtbot):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, voice_auto_send=False)
+    idle(panel)
+    panel._edit.set_text("メモ帳を")
+    panel._mic.click()
+    voice.partial.emit("開いて")
+    qtbot.keyClicks(panel._edit, "abc")
+    assert panel._edit.toPlainText() == "メモ帳を開いて"  # the field shows what it hears ...
+    assert (panel._notice.level, panel._notice.message()) == ("info", S.VOICE_TYPING_WAIT)  # ... and says why
+    assert panel._notice.isVisible()
+    panel._notice.dismiss()
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Backspace)
+    qtbot.keyClick(panel._edit, Qt.Key.Key_Return)
+    assert panel._notice.isHidden() and actions.calls == []  # said once; Enter sends nothing half heard
+    voice.set("transcribing")
+    voice.final.emit("開いて")
+    voice.set("ready")
+    qtbot.keyClicks(panel._edit, "!")
+    assert panel._edit.text() == "メモ帳を開いて!"  # typing works again
+    panel._mic.click()
+    voice.partial.emit("もう一度")
+    qtbot.keyClicks(panel._edit, "x")
+    assert panel._notice.message() == S.VOICE_TYPING_WAIT and panel._notice.isVisible()  # said again next time
+
+
+def test_switching_voice_off_during_the_download_takes_the_offer_away(make):
+    voice = FakeVoice("needs_model")
+    panel, _actions, _store = make(voice=voice)
+    idle(panel)
+    panel._mic.click()
+    panel._voice_prompt.download.click()
+    assert voice.state == "downloading" and panel._voice_prompt.isVisibleTo(panel)
+    panel.set_voice(None)  # what the app does when 音声入力 is switched off
+    settle()
+    assert panel._voice_prompt.isHidden() and not panel._voice_prompt.downloading
+    assert panel._mic.isHidden()
+
+
+def test_push_to_talk_from_the_hidden_panel_shows_the_work_in_full_without_compact_mode(make):
+    voice = FakeVoice("ready")
+    panel, actions, _store = make(voice=voice, show=False, compact_while_working=False, voice_auto_send=True)
+    idle(panel)
+    panel.start_talk()
+    assert panel.isVisible() and panel._view == "bar"  # listening, without covering the screen
+    panel.end_talk()
+    voice.final.emit("メモ帳を開いて")
+    voice.set("ready")
+    assert actions.calls == [("submit", "メモ帳を開いて")]
+    start(panel)
+    assert panel._view == "full"  # 作業中は小さく表示 is off: the work shows in full ...
+    finish(panel)
+    assert panel._view == "full" and panel.isVisible()  # ... and so does the result
+    assert "終わりました。" in [row.text for row in rows(panel)]
 
 
 # ============================================================================= animations
