@@ -270,6 +270,17 @@ _WPF_LETTER_TAKING_ROLES = frozenset({"list", "listitem"})
 #: A grid and its cells (WPF's DataGridCell is a custom control), which take text typed into them in WPF and Windows
 #: Forms too: the cell opens its box for the text (a key pressed alone there is still checked in WPF, A1-2-1).
 _GRID_CELL_ROLES = frozenset({"table", "datagrid", "dataitem", "custom"})
+#: MobaXterm (its installed and portable builds) shows forms of its own besides its terminal window (TMobaXtermForm): its
+#: session settings, its configuration. They count as terminals by its name, since a tab of its terminal taken out into a
+#: window of its own may have another class, and a session's "Execute command" field takes commands (A1-3); but Alt and a
+#: letter presses their buttons, as in a dialog box, and keys on one of their buttons, lists or tabs go to that control
+#: (POL-E1, ``_terminal_form``).
+_MOBAXTERM_APP_PATTERNS = ("mobaxterm.exe", "mobaxterm[-_]*.exe")
+#: The focused controls of such a form that take its keys themselves, not a shell (``takes_commands``).
+_FORM_CONTROL_ROLES = frozenset({
+    "button", "splitbutton", "checkbox", "radiobutton", "list", "listitem", "tree", "treeitem", "tab", "tabitem",
+    "slider", "spinner", "hyperlink", "table", "datagrid", "dataitem", "header", "headeritem",
+})  # fmt: skip
 
 # Boxes that run what is typed although their window is not a terminal: the Start menu's search,
 # the address bar of Explorer and of the file dialogs, and the integrated terminal of VS Code
@@ -633,6 +644,22 @@ def _is_file_dialog(window: WindowInfo | None) -> bool:
     return window is not None and bool(_DIALOG_CLASSES & _classes(window))
 
 
+def _terminal_form(window: WindowInfo | None) -> bool:
+    """One of MobaXterm's own forms (``_MOBAXTERM_APP_PATTERNS``): a window of that program whose class is no
+    terminal's and no dialog box's (a class that is not known counts as its terminal's)."""
+    if window is None or not any(fnmatch.fnmatchcase(window.app.casefold(), p) for p in _MOBAXTERM_APP_PATTERNS):
+        return False
+    classes = _classes(window)
+    return bool(classes) and not classes & _TERMINAL_CLASSES and not classes & _DIALOG_CLASSES
+
+
+def _dialog_like(window: WindowInfo | None) -> bool:
+    """A window whose buttons take Alt and a letter, and a letter alone where the focused control does not take it,
+    although its program may be a terminal's: a dialog box (Tera Term's, PuTTY's 設定), or one of MobaXterm's own forms
+    (``_terminal_form``, POL-E1). Alt and a letter there opens no menu bar and goes to no shell."""
+    return _is_file_dialog(window) or _terminal_form(window)
+
+
 def _menu_program(window: WindowInfo | None, target: ElementInfo | None) -> str | None:
     """What to call the item a menu was opened on (``paste_into``) when its menu can start it: a program
     item (``_program_item``) in a file view or in a file dialog's list. A text box is no item, whatever it
@@ -871,7 +898,8 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
     key may choose 「貼り付け」 or 「開く」 there: the menu key and Shift+F10 (the context menu), Alt+Space
     (the window menu; Shift does not matter), Alt or F10 alone (the menu bar), Alt and a letter in a
     terminal with a menu bar (``_MENU_BAR_TERMINAL_APPS``: 編集(E); Tera Term's paste keys excepted; not in
-    a dialog box of that program, which has no menu bar: there it presses a button, PE1-6),
+    a dialog box of that program, nor in one of MobaXterm's own forms, which have no menu bar: there it presses a
+    button, PE1-6, POL-E1),
     Ctrl+Shift+P in Windows Terminal and WezTerm (the command palette), and in the integrated terminal of
     VS Code, or in VS Code where the focus cannot be told (it may be that terminal), the keys that open its
     quick input (``_code_palette_key``: Ctrl+Shift+P, F1, Ctrl+P, Ctrl+E, Ctrl+Q). The executor remembers
@@ -893,7 +921,7 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
     if len(key) == 1 and key.isascii() and key.isalpha() and "alt" in mods and mods <= {"alt", "shift"}:
         return (
             _program_in(window, _MENU_BAR_TERMINAL_APPS, _MENU_BAR_TERMINAL_CLASSES)
-            and not _is_file_dialog(window) and not is_paste_combo(combo, window)
+            and not _dialog_like(window) and not is_paste_combo(combo, window)
         )
     return False
 
@@ -986,11 +1014,12 @@ def _is_mail_body(element: ElementInfo | None) -> bool:
 def is_paste_combo(combo: KeyCombo, window: WindowInfo | None = None) -> bool:
     """Ctrl+V, Ctrl+Shift+V (terminals), Shift+Insert, and Ctrl+Shift+Insert (the terminals built
     on VTE, Konsole and PuTTY); in Tera Term (``window``) also Alt+V and Alt+R, its own keys for
-    貼り付け and 貼り付け<CR> (paste, then Enter). In an X11 terminal one of the two Insert keys pastes
+    貼り付け and 貼り付け<CR> (paste, then Enter), but in its dialog boxes, where they press the
+    button or move to the box whose access key they are (POL-E3). In an X11 terminal one of the two Insert keys pastes
     the selection, not the clipboard (``_paste_kind``); the executor reads the clipboard for the
     question when this is True."""
     mods = set(combo.modifiers)
-    if mods == {"alt"} and combo.key in ("v", "r") and _is_tera_term(window):
+    if mods == {"alt"} and combo.key in ("v", "r") and _is_tera_term(window) and not _is_file_dialog(window):
         return True
     if combo.key == "v":
         return mods in ({"ctrl"}, {"ctrl", "shift"})
@@ -1124,8 +1153,11 @@ def is_command_box(window: WindowInfo | None, element: ElementInfo | None = None
 
 
 def takes_commands(window: WindowInfo | None, element: ElementInfo | None = None) -> bool:
-    """A terminal window, or a command box (``is_command_box``) with the focus."""
-    return is_terminal(window) or is_command_box(window, element)
+    """A terminal window, or a command box (``is_command_box``) with the focus. In one of MobaXterm's own forms
+    (``_terminal_form``) a focus on a button, a list or a tab of the form takes the keys itself (POL-E1)."""
+    if is_terminal(window):
+        return not (element is not None and element.role.casefold() in _FORM_CONTROL_ROLES and _terminal_form(window))
+    return is_command_box(window, element)
 
 
 def is_access_key_press(combo: KeyCombo, element: ElementInfo | None = None) -> bool:
@@ -1167,7 +1199,8 @@ def access_keys_matter(
     press (``is_access_key_press``) that may press one, that is a letter or digit while a menu is open
     (``_in_menu``: it chooses an entry), Alt and a letter or digit outside a terminal (there it goes to
     the shell, or opens a terminal's menu bar: ``opens_menu``) and in a dialog box of a terminal program
-    (Tera Term's: its buttons take it), and a letter or digit alone where a dialog's buttons take it
+    (Tera Term's: its buttons take it) or one of MobaXterm's own forms (``_dialog_like``), and a letter or
+    digit alone where a dialog's buttons take it
     (``_buttons_take_letters``; ``typed``: a letter of text typed into the focused control, A1-2-1). In VS
     Code's quick input opened from its terminal (``in_terminal_palette``) only Alt and a letter: a letter
     alone filters its list. ``paste_into``: as for ``check_key``."""
@@ -1179,13 +1212,14 @@ def access_keys_matter(
     if _in_menu(element, paste_into):
         return True
     if alt:
-        return _is_file_dialog(window) or not (is_terminal(window) or _is_integrated_terminal(window, element))
+        return _dialog_like(window) or not (is_terminal(window) or _is_integrated_terminal(window, element))
     return _buttons_take_letters(window, element, typed=typed)
 
 
 def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None, *, typed: bool = False) -> bool:
-    """Whether a letter pressed alone may press a button through its access key: in a dialog box, in a
-    window of WPF or Windows Forms (``_WPF_CLASS``, ``_FORMS_CLASS``: they take a letter the focused control
+    """Whether a letter pressed alone may press a button through its access key: in a dialog box (and in one
+    of MobaXterm's own forms: ``_dialog_like``), in a window of WPF or Windows Forms (``_WPF_CLASS``,
+    ``_FORMS_CLASS``: they take a letter the focused control
     does not use as an access key, from a tab, a grid's cell that cannot be edited, a slider or a focus that
     cannot be read too: A1-2), or with the focus on a button, check box or radio button of a program (a web
     page takes no access key without Alt). Not where the focused control takes the letter itself: a list, a
@@ -1197,7 +1231,7 @@ def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None
     password field (the password rule asks first). Elsewhere a letter alone presses no control but in an open
     menu, whether the controls it could press are known or not."""
     role = "" if element is None else element.role.casefold()
-    if _is_file_dialog(window):
+    if _dialog_like(window):
         return role not in _LETTER_TAKING_ROLES
     if window is not None:
         classes = _classes(window)
@@ -2006,7 +2040,7 @@ class Policy:
         the key presses no control."""
         if not entry:
             if "alt" in combo.modifiers:
-                if is_terminal(window) or _is_integrated_terminal(window, element):
+                if (is_terminal(window) or _is_integrated_terminal(window, element)) and not _dialog_like(window):
                     return None  # the shell's own keys (Alt+F, Alt+B), or a terminal's menu bar (``opens_menu``)
             elif not _buttons_take_letters(window, element):
                 return None

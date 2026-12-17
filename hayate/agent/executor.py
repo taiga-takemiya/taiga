@@ -55,7 +55,7 @@ from ..events import Emit, Notice, PointerFeedback, StepFinished, StepStarted
 from ..safety.guard import RunGuard, RunStopped, StopReason
 from ..safety.policy import (
     ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _code_focus_unknown, _focus_unknown,
-    _is_file_dialog, _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette,
+    _dialog_like, _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette,
     is_access_key_press, is_double_click, is_paste_combo, opens_menu, takes_commands,
 )
 from .actions import CLICKS, PASSIVE_ACTIONS, Action, ActionError, parse_actions
@@ -142,6 +142,8 @@ MENU_ROLES = frozenset({"menuitem", "menu", "menubar"})
 TEXT_ROLES = frozenset({"edit", "document", "combobox"})
 #: the focused controls that a typed space presses, as the Space key does (``_check_letters``)
 SPACE_PRESS_ROLES = frozenset({"button", "splitbutton", "checkbox", "radiobutton"})
+#: a focus read as one of these (or as nothing) may not be the control that takes typed text yet (``_settled_focus``)
+_UNREAD_ROLES = frozenset({"", "pane", "window", "group", "text", "image"})
 #: the class of the classic pop-up menus of Windows, and of its dialog boxes (which are no menus)
 MENU_CLASS = "#32768"
 DIALOG_CLASS = "#32770"
@@ -420,11 +422,12 @@ def _ends_run(
     """A key before which a run of keyboard input ends (W§2): it switches window or desktop,
     copies, opens a menu (``opens_menu``: in ``window``, with ``focus``), or leaves a password field
     (Tab), and Alt and a letter or digit in a password field or a dialog box (a command box of a
-    terminal program's dialog: PuTTY's, ConEmu's), which presses the button whose access key it is
-    (A1-4, PE1-4: then it is checked as that button, 削除(D), not shown as typed into the field)."""
+    terminal program's dialog: PuTTY's, ConEmu's; one of MobaXterm's own forms: ``_dialog_like``), which
+    presses the button whose access key it is (A1-4, PE1-4, POL-E1: then it is checked as that button,
+    削除(D), not shown as typed into the field)."""
     if _switches_window(combo) or _is_copy_key(combo) or opens_menu(combo, window, focus):
         return True
-    if "alt" in combo.modifiers and is_access_key_press(combo, focus) and (password or _is_file_dialog(window)):
+    if "alt" in combo.modifiers and is_access_key_press(combo, focus) and (password or _dialog_like(window)):
         return True
     return password and combo.key == "tab"
 
@@ -1127,6 +1130,36 @@ class ActionExecutor:
             menu.popups |= now
             return True
         return False if menu.popups else None
+
+    def _sync_menu(self) -> None:
+        """Before a key or a press is checked: the menu followed, as the windows on the screen show it now. It is
+        let go once its pop-ups were seen and are all gone: a key or a press chose an entry and closed it, or Esc
+        closed it, and what comes next goes to the window, not to a menu (EX1-1). While some are there, each
+        classic menu window of it counts as an open level at least: a submenu that opened when the pointer rested
+        on its entry was counted by no key, and the Esc that closes it leaves the menu open (EX1-2). Never
+        raises."""
+        menu = self._menu
+        if menu is None:
+            return
+        try:
+            listed = self._all_windows()
+            if self._menu_evidence(menu, listed) is False:
+                self._menu = None
+                return
+            levels = sum(
+                1 for w in listed or () if w.class_name == MENU_CLASS and not w.minimized and self._is_popup(w, menu)
+            )
+            if levels:
+                menu.depth = max(menu.depth, min(levels, MENU_DEPTH_LIMIT))
+        except Exception:
+            log.debug("could not look at the menu's pop-ups", exc_info=True)
+
+    def _menu_now(self) -> None:
+        """Before keys of the batch: ``_sync_menu``, then, with no menu followed, one open on the screen
+        (``_pick_up_open_menu``: a press or a key of the batch may have opened one)."""
+        self._sync_menu()
+        if self._menu is None:
+            self._pick_up_open_menu()
 
     def _menu_still_open(self, menu: _Menu, foreground: WindowInfo | None) -> bool:
         """At the start of a batch: whether the menu the last batch left open still is. Not when
@@ -1942,6 +1975,7 @@ class ActionExecutor:
         ``single``: see ``_click_verdict``."""
         stale, self._stale_retry = self._stale_retry, None  # the allowance is the first press's only
         self._settle_if_dirty()  # the windows at the point are read once the screen has settled
+        self._sync_menu()  # a menu closed since (a key chose an entry) is no target of this press (EX1-1)
         point = self._point_check(x, y)
         element = self._check_unchanged(x, y, stale, point)
         if check_element:
@@ -2072,7 +2106,8 @@ class ActionExecutor:
     ) -> None:
         """After a press keys may go to the window it landed in (S2). A right click opens a menu for
         the control under it, and a press on a menu while none is open opens one for ``focus``, the
-        control that had the focus before; a press in the open menu may open a submenu of it, and one
+        control that had the focus before (a pop-up pressed in that was open already counts as its own,
+        so that its closing is seen: E2E-1); a press in the open menu may open a submenu of it, and one
         on the box of a command palette leaves it open, its Paste row and its Enter still pasting into
         the terminal (``_is_palette_box``); a press elsewhere closes the menu (W§3)."""
         self._keys_windows = set(point.handles)
@@ -2086,6 +2121,11 @@ class ActionExecutor:
             pass
         elif menu is None and _role_name(element) in MENU_ROLES:
             self._start_menu((point.front or point.window, focus), None, _handle(self._foreground()), before)
+            front = point.front
+            if self._menu is not None and front is not None and front.handle != _handle(point.window) and (
+                front.class_name == MENU_CLASS or not (front.title.strip() or front.class_name == DIALOG_CLASS)
+            ):  # pressed in a pop-up open already, which was there before: seen as the menu's, so that its closing is
+                self._menu.popups.add(front.handle)  # told (E2E-1)
         else:
             self._menu = None
 
@@ -2345,9 +2385,8 @@ class ActionExecutor:
         window = self._keyboard_window()
         handle = _handle(window)
         pieces = self._plan(number)
-        if self._menu is not None:
-            self._menu_evidence(self._menu)  # notes its pop-ups while they are on the screen
-        elif not self._covered(number, 0):
+        self._sync_menu()  # notes its pop-ups while they are on the screen; let go once they are gone
+        if self._menu is None and not self._covered(number, 0):
             self._pick_up_open_menu()  # a press of this batch may have opened one (a drop-down button)
         focus: ElementInfo | None = None
         fresh = False  # ``focus`` was read for the piece at hand
@@ -2372,9 +2411,11 @@ class ActionExecutor:
                 self._check_run_target(run, piece)
             else:
                 if not fresh:
-                    if previous is not None and self._menu is None:
-                        self._pick_up_open_menu()  # the piece before may have opened one (Space on a drop-down button)
+                    if previous is not None:
+                        self._menu_now()  # the piece before may have closed it (Enter) or opened one (Space)
                     focus, fresh = self._focus_for_keys(window), True
+                if piece.kind == "text":
+                    focus = self._settled_focus(piece.text, window, focus)
                 if self._starts_run(piece, window, focus):
                     run = self._start_run(number, k, window, focus)
                 else:
@@ -2420,6 +2461,23 @@ class ActionExecutor:
         if self._menu is not None and self._palette_left(self._menu, window, focus):
             self._menu = None
         return focus
+
+    def _settled_focus(self, text: str, window: WindowInfo | None, focus: ElementInfo | None) -> ElementInfo | None:
+        """POL-E2: the focus that typed text is checked against. One read as nothing, or as a pane, a group or the
+        window itself (a program busy right after a click, a web view that builds its controls when first looked
+        at), where a letter of the text may press a control (``access_keys_matter``), is looked at once more, and
+        the second look counts: a text field read then takes the text, which presses nothing."""
+        if _role_name(focus) not in _UNREAD_ROLES:
+            return focus
+        if not any(
+            ch.isascii() and ch.isalnum()
+            and access_keys_matter(KeyCombo((), ch), window, focus, self._menu_target, typed=True)
+            for ch in set(text.casefold())
+        ):
+            return focus
+        self.guard.sleep(self.timing.after_key)
+        self._check_same_window(_handle(window))
+        return self._focus_for_keys(window)
 
     def _starts_run(self, piece: _Piece, window: WindowInfo | None, focus: ElementInfo | None) -> bool:
         """Whether this piece starts a run (W§2): input into a terminal, a command box or a password
@@ -2830,7 +2888,8 @@ class ActionExecutor:
         be read is looked at once more, as a press may be redrawing the window; one that still cannot be read
         where it could be before, or that can be read where it could not be before, may be another control and
         counts as moved (A1-4); one that could not be read before and still cannot be tells nothing. A
-        classic menu the press opened is followed from there (``_pick_up_open_menu``, A1-2). Where the controls
+        classic menu the press opened is followed from there (``_pick_up_open_menu``, A1-2), and one it closed (an
+        entry chosen) no more (``_sync_menu``, NEW-1). Where the controls
         could be read (``known``), the rest is checked first as ``_check_letters`` checks text, against the
         controls and the focused control as they are then (a press can show other controls); where they could
         not, each character is typed apart only once, the first time it comes (later ones press what it
@@ -2847,8 +2906,7 @@ class ActionExecutor:
                 break
             self.guard.sleep(self.timing.after_key)  # what the character pressed shows before the look
             self._check_same_window(handle)
-            if self._menu is None:
-                self._pick_up_open_menu()
+            self._menu_now()  # it may have chosen an entry and closed the menu (NEW-1), or opened one (A1-2)
             now = self._focused()
             if now is None:  # the press may be redrawing the window: looked at once more
                 self.guard.sleep(self.timing.after_key)
@@ -2870,7 +2928,8 @@ class ActionExecutor:
         「貼り付け」: one question shows what the text and a paste would put in, and the caller sends the
         text (False). Elsewhere the text is typed here character by character, each letter, digit or
         space checked right before it as the key it is (an access key, or Space choosing the
-        highlighted entry), against the menu as it is then (a letter may open a submenu): True.
+        highlighted entry), against the menu as it is then (a letter may open a submenu, or choose an
+        entry and close the menu: what follows is then checked as keys of the window, EX1-1): True.
         VS Code's quick input opened from its terminal, with one of its rows read as the focus
         (``in_terminal_palette``), is no such menu: the text goes to its box and filters the list, and
         a line break runs the highlighted entry; it is checked as typed there (``check_type``), and the
@@ -2910,6 +2969,7 @@ class ActionExecutor:
         for piece in pieces:
             if not first:
                 self._check_same_window(handle)
+                self._menu_now()
                 focus = self._focused()
             first = False
             if piece.kind != "text":
@@ -2919,6 +2979,7 @@ class ActionExecutor:
             for n, ch in enumerate(piece.text):
                 if n:
                     self._check_same_window(handle)
+                    self._menu_now()  # the character before may have chosen an entry and closed the menu
                     focus = self._focused()
                 combo = _key_for_character(ch)
                 if combo is not None:
@@ -2937,10 +2998,7 @@ class ActionExecutor:
         assert action.combo is not None
         combo = action.combo
         window = self._keyboard_window()
-        if self._menu is not None:
-            self._menu_evidence(self._menu)
-        else:
-            self._pick_up_open_menu()  # a press of this batch may have opened one (a drop-down button)
+        self._menu_now()
         focus = self._focused()
         verdict, names, clip = self._key_check(combo, window, focus)  # never part of a run
         if self._enforce(verdict, covered_by_batch=self._on_card(names) and self._card_shows_message(verdict, focus)):

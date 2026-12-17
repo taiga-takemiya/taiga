@@ -1796,6 +1796,53 @@ def test_alt_and_a_letter_in_a_dialog_box_of_a_terminal_with_a_menu_bar_opens_no
     assert opens_menu("alt+e", TERATERM)
 
 
+def test_mobaxterms_own_forms_take_alt_and_a_letter_as_a_dialog_box_does():
+    """POL-E1: MobaXterm's session settings and its configuration are forms of its own, whose class is no terminal's:
+    they still count as terminals by the program's name (a tab of its terminal taken out into a window of its own may
+    have another class), so text typed into their fields is asked about as a command; but Alt and a letter presses their
+    buttons, as in a dialog box: it is checked as the button it presses (or as a key whose button is not known), it opens
+    no menu bar, and a button, a list or a tab focused there takes its keys itself (Enter on 削除(D) presses it); a letter
+    alone presses a button where the focused control takes no letters, as in a dialog box."""
+    p = Policy()
+    delete, ok = ElementInfo("削除(D)", "Button"), ElementInfo("OK", "Button")
+    field = ElementInfo("Execute command", "Edit", value="")
+    risky = S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+    for app in ("MobaXterm.exe", "MobaXterm_Personal_24.2.exe", "MobaXterm_Professional_v24.2.exe"):
+        for form in (term(app, "Session settings", "TSessionSettingsForm"), term(app, "MobaXterm Configuration", "TConfigForm")):
+            assert is_terminal(form) and takes_commands(form, field), (app, form.class_name)
+            assert p.check_type("rm -rf ~/projects", form, field).kind == "confirm", (app, form.class_name)
+            for control in (ok, ElementInfo("SSH", "TabItem"), ElementInfo("セッション", "TreeItem"), ElementInfo("", "List")):
+                assert not takes_commands(form, control), (app, control.role)
+            assert access_keys_matter(key("alt+d"), form, field) and access_keys_matter(key("alt+d"), form, ok), app
+            assert not opens_menu("alt+d", form, field) and not opens_menu("alt+e", form), app
+            for focus in (ok, field):
+                assert p.check_key(key("alt+d"), form, focus, controls=[delete, ok]).title == risky, (app, focus.role)
+            assert p.check_key(key("enter"), form, delete, controls=[delete, ok]).title == risky, app
+            # a letter alone presses a button too where the focused control takes no letters (its font size slider)
+            assert p.check_key(key("d"), form, ElementInfo("Font size", "Slider"), controls=[delete, ok]).title == risky, app
+            unknown = p.check_key(key("alt+d"), form, ok, controls=None)
+            assert unknown.title == S.CONFIRM_KEY_UNKNOWN.format(key="Alt+D"), (app, unknown.title)
+    # its terminal window, and a window of it whose class is not known (a tab taken out), stay as they were
+    for window in (term("MobaXterm.exe", "MobaXterm", "TMobaXtermForm"), term("MobaXterm.exe", "user@host: ~", "")):
+        assert opens_menu("alt+e", window) and takes_commands(window, ok), window.class_name
+        assert not access_keys_matter(key("alt+d"), window, None), window.class_name
+
+
+def test_alt_v_and_alt_r_are_tera_terms_paste_keys_in_its_terminal_window_only():
+    """POL-E3: in Tera Term's dialog boxes Alt+V and Alt+R press the control whose access key they are
+    (SSHバージョン(V), a 削除(R)), as Alt and any other letter does there: no paste, and checked as what they press."""
+    dialog = term("ttermpro.exe", "Tera Term: 新しい接続", "#32770")
+    host = ElementInfo(name="ホスト(T):", role="ComboBox", value="192.168.0.10")
+    assert is_paste_combo(key("alt+v"), TERATERM) and is_paste_combo(key("alt+r"), TERATERM)
+    assert not is_paste_combo(key("alt+v"), dialog) and not is_paste_combo(key("alt+r"), dialog)
+    p = Policy()
+    delete = p.check_key(key("alt+r"), dialog, host, clipboard="rm -rf ~/work",
+                         controls=[ElementInfo("削除(R)", "Button"), ElementInfo("OK", "Button")])
+    assert delete.title == S.CONFIRM_RISKY_CLICK.format(name="削除(R)") and "rm -rf" not in delete.detail, (delete.title, delete.detail)
+    moved = p.check_key(key("alt+v"), dialog, host, clipboard="rm -rf ~/work", controls=[ElementInfo("SSHバージョン(V):", "ComboBox")])
+    assert moved.allowed, (moved.title, moved.detail)
+
+
 def test_paste_and_enter_chosen_in_tera_terms_menu():
     p = Policy()
     target = (TERATERM, None)
