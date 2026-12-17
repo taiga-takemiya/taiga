@@ -366,6 +366,8 @@ def test_the_plan_serving_another_model_narrows_the_hold_to_the_model_whose_limi
     rig.idle()
     switch(rig, model="opus")
     rig.wait(lambda: rig.hub.clients[2].models == ["opus"], what="the model switched")
+    # The session takes the model first and shows the hold right after it.
+    rig.wait(lambda: rig.log.of(UsageChanged)[-1].status == "rejected", what="the hold shown again")
     shown = rig.log.of(UsageChanged)[-1]
     assert (shown.status, shown.limit_type, shown.resets_at) == ("rejected", "seven_day_opus", reset)
     rig.controller.submit("三つ目")

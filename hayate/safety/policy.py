@@ -274,7 +274,7 @@ _GRID_CELL_ROLES = frozenset({"table", "datagrid", "dataitem", "custom"})
 #: session settings, its configuration. They count as terminals by its name, since a tab of its terminal taken out into a
 #: window of its own may have another class, and a session's "Execute command" field takes commands (A1-3); but Alt and a
 #: letter presses their buttons, as in a dialog box, and keys on one of their buttons, lists or tabs go to that control
-#: (POL-E1, ``_terminal_form``).
+#: (POL-E1, ``_terminal_form``). Which it is, the class alone does not tell: the focus does (POL-R2).
 _MOBAXTERM_APP_PATTERNS = ("mobaxterm.exe", "mobaxterm[-_]*.exe")
 #: The focused controls of such a form that take its keys themselves, not a shell (``takes_commands``).
 _FORM_CONTROL_ROLES = frozenset({
@@ -644,20 +644,32 @@ def _is_file_dialog(window: WindowInfo | None) -> bool:
     return window is not None and bool(_DIALOG_CLASSES & _classes(window))
 
 
-def _terminal_form(window: WindowInfo | None) -> bool:
-    """One of MobaXterm's own forms (``_MOBAXTERM_APP_PATTERNS``): a window of that program whose class is no
-    terminal's and no dialog box's (a class that is not known counts as its terminal's)."""
+def _form_class(window: WindowInfo | None) -> bool:
+    """A window of MobaXterm (``_MOBAXTERM_APP_PATTERNS``) whose class is read, and is no terminal's and no dialog box's:
+    one of its own forms, or a tab of its terminal taken out into a window of its own, which may have such a class too
+    (``_terminal_form`` tells them apart). A class that cannot be read counts as its terminal's."""
     if window is None or not any(fnmatch.fnmatchcase(window.app.casefold(), p) for p in _MOBAXTERM_APP_PATTERNS):
         return False
     classes = _classes(window)
     return bool(classes) and not classes & _TERMINAL_CLASSES and not classes & _DIALOG_CLASSES
 
 
-def _dialog_like(window: WindowInfo | None) -> bool:
+def _terminal_form(window: WindowInfo | None, element: ElementInfo | None) -> bool:
+    """One of MobaXterm's own forms: a window of ``_form_class`` with the focus (``element``) on a control of a form, a
+    button, a list or a tab (``_FORM_CONTROL_ROLES``), a text box or a password field. The terminal of a tab taken out
+    into a window of its own reads as a pane, or cannot be read: it keeps the terminal's rules, its Alt and a letter
+    going to the shell (POL-E1, POL-R2)."""
+    if element is None or not _form_class(window):
+        return False
+    return element.is_password or element.role.casefold() in _FORM_CONTROL_ROLES | {"edit", "combobox"}
+
+
+def _dialog_like(window: WindowInfo | None, element: ElementInfo | None) -> bool:
     """A window whose buttons take Alt and a letter, and a letter alone where the focused control does not take it,
     although its program may be a terminal's: a dialog box (Tera Term's, PuTTY's 設定), or one of MobaXterm's own forms
-    (``_terminal_form``, POL-E1). Alt and a letter there opens no menu bar and goes to no shell."""
-    return _is_file_dialog(window) or _terminal_form(window)
+    (``_terminal_form``, with ``element`` its focused control: POL-E1, POL-R2). Alt and a letter there opens no menu bar
+    and goes to no shell."""
+    return _is_file_dialog(window) or _terminal_form(window, element)
 
 
 def _menu_program(window: WindowInfo | None, target: ElementInfo | None) -> str | None:
@@ -733,6 +745,18 @@ def _is_open_entry(element: ElementInfo) -> bool:
     「開く Enter」 (``_OPEN_ENTRIES``), not 「プログラムから開く」 or "Open with…". Whatever its role: under
     the pointer the text inside an entry may stand for it (menus drawn with XAML)."""
     return "".join(_entry_text(element).split()) in _OPEN_ENTRIES
+
+
+#: Windows 11's entry that closes its menu and opens the classic menu of the same item (compared as ``_is_open_entry``).
+_MORE_OPTIONS_ENTRIES = frozenset({"その他のオプションを確認", "その他のオプションを表示", "showmoreoptions"})
+
+
+def replaces_menu(element: ElementInfo | None) -> bool:
+    """Whether a press on ``element`` closes the menu it is in and opens another one for the same item: Windows 11's
+    「その他のオプションを確認」 ("Show more options"), whose classic menu shows a moment later (Explorer loads the
+    shell's extensions first), so that a key sent at once waits for it and goes to it (EX-R1). Whatever its role: that
+    menu's entries are read as text."""
+    return element is not None and "".join(_entry_text(element).split()) in _MORE_OPTIONS_ENTRIES
 
 
 def _is_harmless_entry(element: ElementInfo) -> bool:
@@ -921,7 +945,7 @@ def opens_menu(combo: KeyCombo, window: WindowInfo | None = None, element: Eleme
     if len(key) == 1 and key.isascii() and key.isalpha() and "alt" in mods and mods <= {"alt", "shift"}:
         return (
             _program_in(window, _MENU_BAR_TERMINAL_APPS, _MENU_BAR_TERMINAL_CLASSES)
-            and not _dialog_like(window) and not is_paste_combo(combo, window)
+            and not _dialog_like(window, element) and not is_paste_combo(combo, window)
         )
     return False
 
@@ -1156,7 +1180,7 @@ def takes_commands(window: WindowInfo | None, element: ElementInfo | None = None
     """A terminal window, or a command box (``is_command_box``) with the focus. In one of MobaXterm's own forms
     (``_terminal_form``) a focus on a button, a list or a tab of the form takes the keys itself (POL-E1)."""
     if is_terminal(window):
-        return not (element is not None and element.role.casefold() in _FORM_CONTROL_ROLES and _terminal_form(window))
+        return not (element is not None and element.role.casefold() in _FORM_CONTROL_ROLES and _terminal_form(window, element))
     return is_command_box(window, element)
 
 
@@ -1212,7 +1236,7 @@ def access_keys_matter(
     if _in_menu(element, paste_into):
         return True
     if alt:
-        return _dialog_like(window) or not (is_terminal(window) or _is_integrated_terminal(window, element))
+        return _dialog_like(window, element) or not (is_terminal(window) or _is_integrated_terminal(window, element))
     return _buttons_take_letters(window, element, typed=typed)
 
 
@@ -1231,7 +1255,7 @@ def _buttons_take_letters(window: WindowInfo | None, element: ElementInfo | None
     password field (the password rule asks first). Elsewhere a letter alone presses no control but in an open
     menu, whether the controls it could press are known or not."""
     role = "" if element is None else element.role.casefold()
-    if _dialog_like(window):
+    if _dialog_like(window, element):
         return role not in _LETTER_TAKING_ROLES
     if window is not None:
         classes = _classes(window)
@@ -2040,7 +2064,7 @@ class Policy:
         the key presses no control."""
         if not entry:
             if "alt" in combo.modifiers:
-                if (is_terminal(window) or _is_integrated_terminal(window, element)) and not _dialog_like(window):
+                if (is_terminal(window) or _is_integrated_terminal(window, element)) and not _dialog_like(window, element):
                     return None  # the shell's own keys (Alt+F, Alt+B), or a terminal's menu bar (``opens_menu``)
             elif not _buttons_take_letters(window, element):
                 return None

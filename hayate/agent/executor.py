@@ -55,8 +55,8 @@ from ..events import Emit, Notice, PointerFeedback, StepFinished, StepStarted
 from ..safety.guard import RunGuard, RunStopped, StopReason
 from ..safety.policy import (
     ALLOW, FOR_MODEL_INPUT_TOO_LONG, PREVIEW_LIMIT, PROTECTED_POINT, Policy, Verdict, _code_focus_unknown, _focus_unknown,
-    _dialog_like, _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette,
-    is_access_key_press, is_double_click, is_paste_combo, opens_menu, takes_commands,
+    _dialog_like, _form_class, _is_paste_item, _palette_in_window, access_key_targets, access_keys_matter, in_terminal_palette,
+    is_access_key_press, is_double_click, is_paste_combo, opens_menu, replaces_menu, takes_commands,
 )
 from .actions import CLICKS, PASSIVE_ACTIONS, Action, ActionError, parse_actions
 from .observe import (
@@ -275,7 +275,12 @@ class _Menu:
     VS Code's quick input opened from its terminal (``in_terminal_palette``) took an Enter, which ran
     its highlighted entry; ``ran_on``: the control that had the focus then (see ``_palette_left``).
     ``left``: its pop-ups (handle: place) as the last request ended, while it is carried into the
-    next one (``_menu_left_open``, ``_menu_carried``)."""
+    next one (``_menu_left_open``, ``_menu_carried``). ``awaiting``: it is open with no pop-up to tell it,
+    until one shows: a press (or Enter or Space on it) chose an entry that closes it and opens another menu of the
+    same item a moment later (``replaces_menu``: Windows 11's 「その他のオプションを確認」), and a key sent meanwhile goes to
+    that one (EX-R1); or its window's menu bar is active with no drop-down open (EX-R3). ``bar``: the keys
+    opened it on the window's menu bar (``_menu_bar_key``), a level of its own: Esc that closes a drop-down
+    leaves the bar active, and its letters open its menus (EX-R3)."""
 
     target: tuple[WindowInfo | None, ElementInfo | None]
     opener: KeyCombo | None
@@ -287,6 +292,8 @@ class _Menu:
     ran: bool = False
     ran_on: ElementInfo | None = None
     left: dict = field(default_factory=dict)
+    awaiting: bool = False
+    bar: bool = False
 
 
 @dataclass(frozen=True)
@@ -325,6 +332,15 @@ class _Run:
 
     def covers(self, number: int, k: int) -> bool:
         return self.start <= (number, k) < self.end
+
+
+def _shows_popup(opener: KeyCombo | None) -> bool:
+    """Whether a menu opened with a press (``opener`` None) or with this key shows a pop-up of its own once it is open:
+    a context menu, the window menu, a drop-down of a menu bar (one made active with Alt or F10 shows one as soon as a
+    drop-down opens); not a command palette, which its window draws (E2E-K7-1)."""
+    if opener is None:
+        return True
+    return opener.key in ("menu", "space", "f10", "alt") or _menu_bar_key(opener) == "drop-down"
 
 
 def _handle(window: WindowInfo | None) -> int | None:
@@ -391,6 +407,19 @@ def _is_palette_key(combo: KeyCombo) -> bool:
     return (combo.key == "p" and mods == {"ctrl", "shift"}) or (combo.key == "f1" and not mods)
 
 
+def _menu_bar_key(combo: KeyCombo) -> str | None:
+    """For a key that ``opens_menu``: "bar" for Alt or F10 alone (the window's menu bar becomes active, with no
+    drop-down yet), "drop-down" for Alt and a letter (the drop-down of the bar's menu with that access key opens),
+    None for any other (a context menu, the window menu, a command palette) (EX-R3)."""
+    mods = set(combo.modifiers)
+    if (combo.key == "alt" and not mods) or (combo.key == "f10" and not mods):
+        return "bar"
+    key = combo.key
+    if len(key) == 1 and key.isascii() and key.isalpha() and "alt" in mods and mods <= {"alt", "shift"}:
+        return "drop-down"
+    return None
+
+
 def _key_menu_target(
     combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None,
     current: tuple[WindowInfo | None, ElementInfo | None] | None,
@@ -421,15 +450,16 @@ def _ends_run(
 ) -> bool:
     """A key before which a run of keyboard input ends (W§2): it switches window or desktop,
     copies, opens a menu (``opens_menu``: in ``window``, with ``focus``), or leaves a password field
-    (Tab), and Alt and a letter or digit in a password field or a dialog box (a command box of a
-    terminal program's dialog: PuTTY's, ConEmu's; one of MobaXterm's own forms: ``_dialog_like``), which
-    presses the button whose access key it is (A1-4, PE1-4, POL-E1: then it is checked as that button,
-    削除(D), not shown as typed into the field)."""
+    or a field of a dialog box (Tab: what follows it goes to the next control, a password field or a
+    button, checked as such: POL-V1), and Alt and a letter or digit in a password field or a dialog box (a
+    command box of a terminal program's dialog: PuTTY's, ConEmu's; one of MobaXterm's own forms:
+    ``_dialog_like``), which presses the button whose access key it is (A1-4, PE1-4, POL-E1: then it is
+    checked as that button, 削除(D), not shown as typed into the field)."""
     if _switches_window(combo) or _is_copy_key(combo) or opens_menu(combo, window, focus):
         return True
-    if "alt" in combo.modifiers and is_access_key_press(combo, focus) and (password or _dialog_like(window)):
+    if "alt" in combo.modifiers and is_access_key_press(combo, focus) and (password or _dialog_like(window, focus)):
         return True
-    return password and combo.key == "tab"
+    return combo.key == "tab" and (password or _dialog_like(window, focus))
 
 
 def _plan_action(action: Action) -> list[_Piece]:
@@ -1126,8 +1156,25 @@ class ActionExecutor:
         if listed is None:
             return None
         now = {w.handle for w in listed if self._is_popup(w, menu)}
+        if menu.popups and not now & menu.popups:
+            # every pop-up seen is gone, so the menu closed: a pop-up new since then is no level of it (the tooltip
+            # a program shows once it closed: EX-R2), and a classic menu that took its place is followed afresh
+            # (``_pick_up_open_menu``: a menu of another window clicked); but on the menu bar the menu was opened
+            # on, a classic menu of the same program that took its place is its next drop-down (Right or Left in a
+            # drop-down: EX-R3), and the levels open are the bar and the drop-downs now (not one more for the Right)
+            target_window = menu.target[0]
+            if not menu.bar or target_window is None:
+                return False
+            now = {
+                w.handle for w in listed if w.handle in now and w.class_name == MENU_CLASS
+                and ((bool(w.app) and w.app.casefold() == target_window.app.casefold()) or (bool(w.pid) and w.pid == target_window.pid))
+            }
+            if not now:
+                return False
+            menu.depth = min(1 + len(now), MENU_DEPTH_LIMIT)
         if now:
             menu.popups |= now
+            menu.awaiting = False
             return True
         return False if menu.popups else None
 
@@ -1136,8 +1183,11 @@ class ActionExecutor:
         let go once its pop-ups were seen and are all gone: a key or a press chose an entry and closed it, or Esc
         closed it, and what comes next goes to the window, not to a menu (EX1-1). While some are there, each
         classic menu window of it counts as an open level at least: a submenu that opened when the pointer rested
-        on its entry was counted by no key, and the Esc that closes it leaves the menu open (EX1-2). Never
-        raises."""
+        on its entry was counted by no key, and the Esc that closes it leaves the menu open (EX1-2). Nor is it
+        followed once another window than its own and its pop-ups is in front: a menu closes when its window loses
+        the keyboard (as ``_menu_still_open`` tells at the start of a batch), and a press on the menu bar of another
+        window closed it and opened a menu of that window, which keys follow afresh, for it (``_menu_now``), even
+        while the pop-up of the one that closed is still listed (EX-R4). Never raises."""
         menu = self._menu
         if menu is None:
             return
@@ -1145,6 +1195,10 @@ class ActionExecutor:
             listed = self._all_windows()
             if self._menu_evidence(menu, listed) is False:
                 self._menu = None
+                return
+            front = _handle(self._foreground())
+            if front is not None and front != menu.handle and front not in menu.popups:
+                self._menu = None  # another window has the keys (EX-R4)
                 return
             levels = sum(
                 1 for w in listed or () if w.class_name == MENU_CLASS and not w.minimized and self._is_popup(w, menu)
@@ -1176,6 +1230,8 @@ class ActionExecutor:
             return False
         if evidence is not None:
             return evidence
+        if menu.awaiting:
+            return True  # the classic menu of 「その他のオプションを確認」 has not shown yet (EX-R1)
         focus = self._focused()
         if self._palette_left(menu, foreground, focus):
             return False
@@ -1202,14 +1258,25 @@ class ActionExecutor:
         """After a key was pressed: a key that opens a menu (``opens_menu``) opens one, for the
         control that had the focus (with the focus on an entry of a menu already open: for that
         menu's target; a terminal's command palette, whose own box takes the focus: for the
-        terminal); a key that takes the keyboard to another window closes it; Esc closes one level
-        of it; Enter in VS Code's quick input opened from its terminal runs its highlighted entry (it
-        is followed only while it keeps the focus: ``_palette_left``); a key that may choose an entry
-        may open a submenu. Other keys (Shift, Ctrl, the arrows, Tab ...) leave it as it is."""
+        terminal), but Alt or F10 again leaves the menu bar they made active (EX-R3); a key that
+        takes the keyboard to another window closes it; Esc closes one level of it (that of a
+        drop-down of a menu bar leaves the bar active: EX-R3); Enter in VS Code's quick input opened
+        from its terminal runs its highlighted entry (it is followed only while it keeps the focus:
+        ``_palette_left``); Enter or Space on 「その他のオプションを確認」 waits for the classic menu that takes
+        its place (EX-R1); a key that may choose an entry may open a submenu. Other keys (Shift,
+        Ctrl, the arrows, Tab ...) leave it as it is."""
         menu = self._menu
         if opens_menu(combo, window, focus):
+            if menu is not None and menu.bar and _menu_bar_key(combo) == "bar" and menu.handle == _handle(window):
+                self._menu = None  # Alt or F10 again leaves the menu bar, its drop-down closing with it (EX-R3)
+                return
             target = _key_menu_target(combo, window, focus, menu.target if menu is not None else None)
             self._start_menu(target, combo, _handle(window), before, focus)
+            bar = _menu_bar_key(combo)
+            if bar and self._menu is not None:
+                # the menu bar is a level of its own, open with no pop-up while no drop-down is (EX-R3)
+                self._menu.bar, self._menu.awaiting = True, bar == "bar"
+                self._menu.depth = 2 if bar == "drop-down" else 1
             return
         if menu is None:
             return
@@ -1219,8 +1286,14 @@ class ActionExecutor:
             menu.depth -= 1
             if menu.depth <= 0:
                 self._menu = None
+            elif menu.bar:
+                # a drop-down closed, and the menu bar is still active: its letters open its menus, and a pop-up new
+                # from here on is one of its drop-downs (EX-R3)
+                menu.popups, menu.before, menu.awaiting = set(), self._windows_now(), True
         elif combo.key == "enter" and "win" not in combo.modifiers and in_terminal_palette(window, focus, menu.target):
             menu.ran, menu.ran_on = True, focus
+        elif before is not None and self._chooses_replacement(combo, focus):
+            self._await_replacement(menu, before)  # Enter or Space on 「その他のオプションを確認」 (EX-R1)
         elif _may_choose(combo):
             menu.depth = min(menu.depth + 1, MENU_DEPTH_LIMIT)
 
@@ -2067,6 +2140,27 @@ class ActionExecutor:
             return True
         return point.front is not None and point.front.handle in menu.popups
 
+    def _await_replacement(self, menu: _Menu, before: frozenset) -> None:
+        """EX-R1: an entry that closes ``menu`` and opens another menu of the same item a moment later
+        (``replaces_menu``) was chosen, with a press or a key: its pop-ups close, and the classic menu
+        that takes their place, one level, is the next pop-up new since then (``before``: the windows
+        on the screen right before the choice, ``_is_popup``); none has closed it yet. The keys go to
+        the window it was opened for meanwhile, not to the pop-up that had them (EX-R4)."""
+        menu.before, menu.popups, menu.depth, menu.awaiting = before, set(), 1, True
+        menu.handle = _handle(menu.target[0]) or menu.handle
+
+    def _chooses_replacement(self, combo: KeyCombo, focus: ElementInfo | None) -> bool:
+        """EX-R1 with keys: Enter or Space while the focus is on such an entry of the menu followed (Windows 11's
+        menu tells UI Automation which entry is highlighted), which chooses it."""
+        return self._menu is not None and combo.key in ("enter", "space") and not combo.modifiers and replaces_menu(focus)
+
+    def _windows_before_key(self, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None) -> frozenset | None:
+        """The windows on the screen right before ``combo`` is pressed, where what it does next needs them
+        (``_menu_after_key``): it opens a menu, or chooses an entry that another menu replaces. Else None."""
+        if opens_menu(combo, window, focus) or self._chooses_replacement(combo, focus):
+            return self._windows_now()
+        return None
+
     def _palette_box_press(self, button: str, point: _Point, element: ElementInfo | None) -> bool:
         """A left or middle press that may be on the box of the command palette the agent opened with a key in
         its terminal's own window (``_palette_in_window``: VS Code's quick input from its integrated terminal,
@@ -2116,7 +2210,10 @@ class ActionExecutor:
         if button == "right":
             self._start_menu((point.window, element), None, _handle(self._foreground()), before)
         elif menu is not None and self._press_in_menu(point, element, menu):
-            menu.depth = min(menu.depth + 1, MENU_DEPTH_LIMIT)
+            if replaces_menu(element) and before is not None:
+                self._await_replacement(menu, before)
+            else:
+                menu.depth = min(menu.depth + 1, MENU_DEPTH_LIMIT)
         elif menu is not None and self._palette_box_press(button, point, element) and self._is_palette_box(element, menu, focus):
             pass
         elif menu is None and _role_name(element) in MENU_ROLES:
@@ -2517,8 +2614,8 @@ class ActionExecutor:
     ) -> tuple[list[str | KeyCombo], tuple[int, int], int]:
         """The steps of a run that starts at piece ``k`` of action ``number``: that action from there
         and the following ``type`` and ``key`` actions, up to a key that ends runs (and, in a password
-        field, a Tab). Returns the steps for ``check_keyboard``, where the run ends, and how many
-        actions it takes in."""
+        field or a dialog box, a Tab: ``_ends_run``). Returns the steps for ``check_keyboard``, where
+        the run ends, and how many actions it takes in."""
         steps: list[str | KeyCombo] = []
         count = 0
         n, first = number, k
@@ -2532,7 +2629,7 @@ class ActionExecutor:
                 piece = pieces[j]
                 opening = n == number and j == k
                 if not opening and (
-                    (piece.kind == "tab" and password)
+                    (piece.kind == "tab" and (password or _dialog_like(window, focus)))
                     or (
                         piece.kind == "key" and piece.combo is not None
                         and _ends_run(piece.combo, password=password, window=window, focus=focus)
@@ -2573,7 +2670,9 @@ class ActionExecutor:
     def _check_run_target(self, run: _Run, piece: _Piece | None, *, asked: bool = False) -> None:
         """S3 for a run: after its question and before each of its pieces, the same window has the
         focus, the focus is still a command box or a password field as it was, and a paste still
-        pastes what the question showed."""
+        pastes what the question showed. A terminal takes commands whatever has the focus, so the focus is
+        read only elsewhere, and in a window of MobaXterm that may be one of its forms (``_form_class``): a Tab of
+        the run may take it from a text field to a button, which then takes the run's keys itself (POL-R1)."""
         message, note = (
             (_CHANGED_WHILE_ASKED_KEYS, S.STEP_CHANGED_WHILE_ASKED) if asked
             else (_INPUT_TARGET_CHANGED, S.STEP_INPUT_TARGET_CHANGED)
@@ -2582,7 +2681,7 @@ class ActionExecutor:
         window = self.backend.foreground_window()
         if _handle(window) != run.handle:
             raise _Stop(message, note=note, partly_note=partly_note)
-        if not run.loose and not takes_commands(window, None):
+        if not run.loose and (not takes_commands(window, None) or _form_class(window)):
             focus = self._focused()
             if takes_commands(window, focus) != run.commands or bool(focus is not None and focus.is_password) != run.password:
                 raise _Stop(message, note=note, partly_note=partly_note)
@@ -2739,6 +2838,15 @@ class ActionExecutor:
             log.debug("could not look for the menu's pop-ups", exc_info=True)
             return False
 
+    def _paste_maybe_highlighted(self, focus: ElementInfo | None) -> bool:
+        """Enter or Space in a classic menu open over the text field that has the focus (``_menu_over_field``):
+        the focus does not show which entry is highlighted (the arrows may have moved to 「貼り付け」), so it
+        may paste where one of the menu's entries does, or where they cannot be read. Never raises."""
+        if not self._menu_over_field(focus):
+            return False
+        controls = self._access_controls()
+        return controls is None or any(_is_paste_item(c) for c in controls)
+
     def _key_check(
         self, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None, *, typed: str = "",
         searched: tuple[list[ElementInfo] | None] | None = None,
@@ -2767,36 +2875,65 @@ class ActionExecutor:
         if both and not typed:
             verdict, clip = self._keyboard_verdict([combo], window, focus)
         else:
-            menu = self._menu_target
-            verdict = self.policy.check_key(combo, window, focus, controls=controls, paste_into=menu, typed=typed)
-            clip = None
-            if verdict.kind == "confirm" and S.CLIPBOARD_PLACEHOLDER in verdict.detail:
-                clip = self._clip_for_question()
-                if clip is not None:
-                    verdict = self.policy.check_key(
-                        combo, window, focus, clipboard=clip, controls=controls, paste_into=menu, typed=typed
-                    )
+            verdict, clip = self._key_verdict(combo, window, focus, controls, self._menu_target, typed)
         verdict = self._private_key_paste(verdict, combo, window, focus, controls)
+        menu = self._menu_target
+        if verdict.kind == "allow" and self._menu_unseen():
+            # E2E-K7-1: nothing told that the menu opened (a right click where there is none, Alt in a dialog box), so
+            # the key may go to the window, where it may press a control (the button whose access key it is, the
+            # focused button): it is checked there too, and asks as what it does there
+            alone_matter = access_keys_matter(combo, window, focus, None)
+            if alone_matter or (combo.key in ("enter", "space") and _role_name(focus) in SPACE_PRESS_ROLES):
+                if alone_matter and not matter:
+                    controls = self._access_controls()
+                alone, alone_clip = self._key_verdict(combo, window, focus, controls if alone_matter else [], None, typed)
+                if alone.kind != "allow":
+                    verdict, clip, menu = alone, alone_clip, None
         if combo.key in ("enter", "space"):
             names = _names(focus)
         elif controls:
-            names = frozenset(name for c in access_key_targets(combo, controls, focus, self._menu_target) for name in _names(c))
+            names = frozenset(name for c in access_key_targets(combo, controls, focus, menu) for name in _names(c))
         else:
             names = frozenset()
         return verdict, names, clip
+
+    def _key_verdict(
+        self, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None,
+        controls: list[ElementInfo] | None, menu: tuple[WindowInfo | None, ElementInfo | None] | None, typed: str,
+    ) -> tuple[Verdict, str | None]:
+        """``check_key`` (``menu``: the target of the menu the key may go to); a question about a paste shows the
+        clipboard when it may be shown."""
+        verdict = self.policy.check_key(combo, window, focus, controls=controls, paste_into=menu, typed=typed)
+        clip = None
+        if verdict.kind == "confirm" and S.CLIPBOARD_PLACEHOLDER in verdict.detail:
+            clip = self._clip_for_question()
+            if clip is not None:
+                verdict = self.policy.check_key(
+                    combo, window, focus, clipboard=clip, controls=controls, paste_into=menu, typed=typed
+                )
+        return verdict, clip
+
+    def _menu_unseen(self) -> bool:
+        """E2E-K7-1: whether the menu followed is one that shows a pop-up of its own (``_shows_popup``) and none was
+        ever seen, the windows on the screen being listed: nothing tells that it opened. A right click where the
+        window has no menu, or Alt or F10 in a window with no menu bar (a dialog box), opens none, and the keys after
+        it go to the window."""
+        menu = self._menu
+        return menu is not None and not menu.popups and menu.before is not None and _shows_popup(menu.opener)
 
     def _private_key_paste(
         self, verdict: Verdict, combo: KeyCombo, window: WindowInfo | None, focus: ElementInfo | None,
         controls: list[ElementInfo] | None,
     ) -> Verdict:
-        """``_private_paste`` for a key that pastes: a paste key, Enter or Space on a 「貼り付け」 entry,
-        the access key of one; a key that may choose 「貼り付け」 in an open menu adds the note to its
-        question. Not into a password field."""
+        """``_private_paste`` for a key that pastes: a paste key, Enter or Space on a 「貼り付け」 entry
+        (or in a classic menu over the text field that has the focus, whose highlighted entry the focus does
+        not show: ``_paste_maybe_highlighted``), the access key of one; a key that may choose 「貼り付け」 in
+        an open menu adds the note to its question. Not into a password field."""
         menu = self._menu_target
         asks = True
         if is_paste_combo(combo, window):
             into = (window, focus)
-        elif combo.key in ("enter", "space") and _is_paste_item(focus):
+        elif combo.key in ("enter", "space") and (_is_paste_item(focus) or self._paste_maybe_highlighted(focus)):
             into = menu or (window, None)
         elif controls and is_access_key_press(combo, focus) and any(
             _is_paste_item(c) for c in access_key_targets(combo, controls, focus, menu)
@@ -2846,9 +2983,10 @@ class ActionExecutor:
             self._sent += len(piece.text)
         elif piece.kind == "enter":
             self.guard.sleep(self.timing.after_type)
+            before = self._windows_before_key(ENTER, window, focus)
             self._press_combo(ENTER)
             self._sent += 1
-            self._menu_after_key(ENTER, window, focus, None)
+            self._menu_after_key(ENTER, window, focus, before)
         else:
             combo = piece.combo
             assert combo is not None
@@ -2856,7 +2994,7 @@ class ActionExecutor:
                 self._return_clipboard(self.guard.sleep)  # the model means what was copied, not our last paste
             elif _is_copy_key(combo):
                 self._note_copy()
-            before = self._windows_now() if opens_menu(combo, window, focus) else None
+            before = self._windows_before_key(combo, window, focus)
             self._press_combo(combo)
             self._sent += 1
             self._menu_after_key(combo, window, focus, before)
@@ -3007,7 +3145,7 @@ class ActionExecutor:
             self._return_clipboard(self.guard.sleep)
         elif _is_copy_key(combo):
             self._note_copy()
-        before = self._windows_now() if opens_menu(combo, window, focus) else None
+        before = self._windows_before_key(combo, window, focus)
         with self._holding(combo.modifiers):
             self._key_down(combo.key)
             try:

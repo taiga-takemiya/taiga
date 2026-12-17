@@ -984,8 +984,9 @@ def test_model_change_applies_without_reconnecting(rig):
     rig.store.update(model="haiku")
     rig.controller.apply_settings()
     rig.wait(lambda: rig.hub.clients[0].models == ["haiku"], what="set_model")
+    # The session takes the model first and says so right after it.
+    rig.wait(lambda: rig.log.of(SessionReady)[-1].model == "haiku", what="the session ready on the new model")
     assert len(rig.hub.clients) == 1
-    assert rig.log.of(SessionReady)[-1].model == "haiku"
 
 
 def test_settings_changed_during_a_task_apply_afterwards(rig):

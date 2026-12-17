@@ -2270,6 +2270,142 @@ def test_a_press_on_an_entry_read_as_text_stays_in_the_menu():
     assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and fb.ran == []
 
 
+class SlowClassicMenu(ExplorerMenus):
+    """Windows 11's menu, where 「その他のオプションを確認」 closes it and the classic menu shows only a moment later
+    (Explorer loads the shell's extensions first): from the ``late``-th listing of the windows after the press, or once
+    a key or text comes (it waits for the menu and goes to it). With ``front``, Windows 11's menu has the keyboard
+    while it is open (its window is in front), and Explorer's window has it back once it closed."""
+
+    def __init__(self, *args, late=3, front=False, **kwargs):
+        super().__init__(*args, xaml=True, **kwargs)
+        self.late, self.front, self.pending = late, front, None
+
+    def open_menu(self, classic=False):
+        if classic:
+            self.close_menu()
+            if self.front:
+                self.user_activates_window(self.win.handle)
+            self.pending = 0
+            return
+        super().open_menu(classic)
+        if self.front:
+            self.user_activates_window(self.popup.handle)
+
+    def _due(self):
+        if self.pending is not None:
+            self.pending = None
+            ExplorerMenus.open_menu(self, classic=True)
+
+    def all_windows(self):
+        if self.pending is not None:
+            self.pending += 1
+            if self.pending >= self.late:
+                self._due()
+        return super().all_windows()
+
+    def key_down(self, key):
+        self._due()
+        super().key_down(key)
+
+    def type_text(self, text):
+        self._due()
+        super().type_text(text)
+
+
+@pytest.mark.parametrize("late", [1, 3, 99])
+@pytest.mark.parametrize("action", [{"action": "key", "text": "o"}, {"action": "key", "text": "Return"},
+                                    {"action": "type", "text": "o"}], ids=["o", "enter", "typed-o"])
+@pytest.mark.parametrize("batches", [1, 2])
+@pytest.mark.parametrize("front", [False, True], ids=["window-in-front", "menu-in-front"])
+def test_a_key_after_more_options_was_chosen_goes_to_the_classic_menu_that_shows_a_moment_later(late, action, batches, front):
+    """EX-R1: 「その他のオプションを確認」 closes Windows 11's menu, and the classic menu of the same file shows a moment
+    later; a key sent before it showed waits for it and goes to it: O or Enter starts setup.exe there. The first
+    menu's pop-up closing does not close the menu followed: until a pop-up of the classic one shows, nothing tells
+    that it closed, in the same batch and in the next one, so the key asks before it starts the program. Also where
+    Windows 11's menu had the keyboard: the classic one has the keys of Explorer's window, which is in front again,
+    not of the menu's window that closed, so that window coming to the front does not close it (EX-R4)."""
+    fb, ex, log, asker, guard = make(SlowClassicMenu(1000, 800, late=late, front=front), answer=False)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    more = next(e for e in fb.elements if e.name == "その他のオプションを確認")
+    click = {"action": "left_click", "coordinate": at(ex, more.rect)}
+    if batches == 1:
+        ex.run([click, action])
+    else:
+        ex.run([click])
+        ex.run([action])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM] and "setup.exe" in asker.calls[0][1], asker.calls
+    assert fb.ran == [], fb.ran
+
+
+class KeyedMoreOptions(SlowClassicMenu):
+    """The same menus, where Down moves the highlight in Windows 11's menu, which UI Automation reads as the focus,
+    and Enter or Space chooses the entry highlighted: 開く starts setup.exe, 「その他のオプションを確認」 asks for the
+    classic menu, which shows a moment later. Explorer's file has the focus again once that menu closed."""
+
+    def open_menu(self, classic=False):
+        super().open_menu(classic)
+        if not classic and self.popup is not None:
+            self.rows = [e for e in self.elements if e.name in ("開く", "その他のオプションを確認")]
+            self.focused = self.rows[0]
+
+    def close_menu(self):
+        super().close_menu()
+        self.focused = self.item
+
+    def key_down(self, key):
+        modern = self.popup is not None and self.popup.class_name != "#32768"
+        if modern and not self.held_keys and key in ("down", "enter", "space"):
+            FakeBackend.key_down(self, key)
+            if key == "down":
+                self.focused = self.rows[(self.rows.index(self.focused) + 1) % len(self.rows)]
+            elif self.focused.name == "開く":
+                self.start()
+            else:
+                self.open_menu(classic=True)
+            return
+        super().key_down(key)
+
+
+@pytest.mark.parametrize("late", [1, 3, 99])
+@pytest.mark.parametrize("choose", ["Return", "space"])
+@pytest.mark.parametrize("then", [
+    {"action": "key", "text": "o"}, {"action": "key", "text": "Return"}, {"action": "type", "text": "o"},
+    {"action": "hold_key", "text": "o", "duration": 0.01},
+], ids=["o", "enter", "typed-o", "held-o"])
+@pytest.mark.parametrize("batches", [1, 2])
+def test_a_key_after_enter_chose_more_options_goes_to_the_classic_menu_that_shows_a_moment_later(late, choose, then, batches):
+    """EX-R1 with keys: Down took the highlight of Windows 11's menu to 「その他のオプションを確認」, and Enter or Space
+    chose it. Which entry Enter chooses is not taken from the focus, so that asks whether to start setup.exe, and the
+    user lets it go on; the classic menu shows a moment later, and the key sent before it showed goes to it, where O
+    or Enter starts setup.exe: that key asks again, in the same batch and in the next, and nothing starts unasked."""
+    fb, ex, log, asker, guard = make(KeyedMoreOptions(1000, 800, late=late), answer=True)
+    asker.hook = lambda title, detail, source: setattr(asker, "answer", len(asker.calls) == 1)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    keys = [{"action": "key", "text": "Down"}, {"action": "key", "text": choose}]
+    if batches == 1:
+        ex.run([*keys, then])
+    else:
+        ex.run(keys)
+        ex.run([then])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_OPEN_PROGRAM, S.CONFIRM_OPEN_PROGRAM], asker.calls
+    assert all("setup.exe" in c[1] for c in asker.calls) and fb.ran == [], (asker.calls, fb.ran)
+
+
+def test_once_the_classic_menu_of_more_options_showed_and_an_entry_closed_it_the_next_key_goes_to_the_window():
+    """EX-R1 with EX1-1: once the classic menu showed, it is followed as any menu: an entry of it that closes it lets
+    it go, and a letter after that goes to Explorer's list (it selects a file by its name), with no question."""
+    fb, ex, log, asker, guard = make(SlowClassicMenu(1000, 800, late=1), answer=False)
+    ex.run([{"action": "right_click", "coordinate": at(ex, fb.item.rect)}])
+    more = next(e for e in fb.elements if e.name == "その他のオプションを確認")
+    ex.run([{"action": "left_click", "coordinate": at(ex, more.rect)}])
+    assert fb.popup is not None and fb.popup.class_name == "#32768"
+    entry = next(e for e in fb.elements if e.name == CLASSIC_MENU[-1].name)
+    ex.run([{"action": "left_click", "coordinate": at(ex, entry.rect)}])
+    assert fb.popup is None and asker.calls == []
+    ex.run([{"action": "key", "text": "o"}])
+    assert asker.calls == [] and fb.ran == [] and ex._menu is None, (asker.calls, fb.ran)
+
+
 def test_a_menu_opened_with_keys_lasts_while_its_pop_up_does_and_no_longer():
     """V1-01 / A5: [Alt+Space] [E] [P] in three batches paste into the console; once the user closed the
     menu (its pop-up is gone), the next batch's input is no choice in it."""
@@ -2788,6 +2924,123 @@ def test_a_key_after_a_click_chose_an_entry_of_a_drop_down_the_user_opened_is_ch
     assert fb.chosen == ["名前の変更(M)"] and fb.pressed == [], (fb.chosen, fb.pressed)
 
 
+class TooltipDropDown(DropDownWindow):
+    """EX-R2: the same window, whose split button shows its tooltip once the drop-down closed, the pointer still
+    resting on it: an untitled window of the program, new since the drop-down opened, as a dialog box
+    (tooltips_class32) and WPF (an HwndWrapper pop-up) draw tooltips."""
+
+    def __init__(self, *args, tip_class="tooltips_class32", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tip_class = tip_class
+
+    def choose(self, entry):
+        super().choose(entry)
+        self.add_window("", Rect(110, 135, 160, 22), owner=self.win, activate=False, color=(255, 255, 225),
+                        class_name=self.tip_class)
+
+
+@pytest.mark.parametrize("batches", [
+    "click | m, alt+d", "click, m | alt+d", "click | m | alt+d", "click | entry, alt+d", "click | entry | alt+d",
+])
+@pytest.mark.parametrize("cls, popup_class, tip_class", [
+    ("#32770", "#32768", "tooltips_class32"),
+    ("HwndWrapper[Crm.exe;;1]", "#32768", "HwndWrapper[Crm.exe;;3]"),
+    ("HwndWrapper[Crm.exe;;1]", "HwndWrapper[Crm.exe;;2]", "HwndWrapper[Crm.exe;;3]"),
+], ids=["dialog", "wpf-classic-menu", "wpf"])
+def test_a_key_after_an_entry_of_a_drop_down_was_chosen_is_checked_in_the_window_though_a_tooltip_showed(
+    cls, popup_class, tip_class, batches,
+):
+    """EX-R2: the entry chosen closed the drop-down, and the program showed a tooltip right after, a window that would
+    pass for a pop-up of the menu: every pop-up the menu had is gone all the same, so the menu closed and is let go,
+    and the Alt+D after the choice, which presses 削除(D), asks."""
+    fb = TooltipDropDown(1000, 800, cls=cls, popup_class=popup_class, tip_class=tip_class)
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    steps = {
+        "click": {"action": "left_click", "coordinate": at(ex, fb.split.rect)}, "m": {"action": "key", "text": "m"},
+        "entry": {"action": "left_click", "coordinate": at(ex, DROP_ENTRY)}, "alt+d": {"action": "key", "text": "alt+d"},
+    }
+    for batch in batches.split(" | "):
+        ex.run([steps[name] for name in batch.split(", ")])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.chosen == ["名前の変更(M)"] and fb.pressed == [], (fb.chosen, fb.pressed)
+
+
+@pytest.mark.parametrize("then", ["alt+d", "d"])
+def test_a_key_after_a_click_chose_an_entry_of_a_wpf_drop_down_the_user_opened_asks_though_a_tooltip_showed(then):
+    """EX-R2 with E2E-1's case: the user opened the WPF drop-down, the click chose its entry, and WPF showed the split
+    button's tooltip after it: the d or Alt+D after it, which presses 削除(D), asks."""
+    fb = TooltipDropDown(1000, 800, cls="HwndWrapper[Crm.exe;;1]", popup_class="HwndWrapper[Crm.exe;;2]",
+                         tip_class="HwndWrapper[Crm.exe;;3]")
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    fb.open_menu()
+    ex.look()
+    ex.run([{"action": "left_click", "coordinate": at(ex, DROP_ENTRY)}, {"action": "key", "text": then}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.chosen == ["名前の変更(M)"] and fb.pressed == [], (fb.chosen, fb.pressed)
+
+
+@pytest.mark.parametrize("then", [
+    [{"action": "key", "text": "d"}], [{"action": "type", "text": "d"}], [{"action": "key", "text": "alt+d"}],
+    [{"action": "hold_key", "text": "d", "duration": 0.01}], "next batch",
+], ids=["key", "type", "alt-key", "hold_key", "next-batch"])
+@pytest.mark.parametrize("opener", [
+    {"action": "right_click", "coordinate": [500, 400]}, {"action": "key", "text": "shift+F10"},
+    {"action": "key", "text": "Menu"}, {"action": "key", "text": "alt"}, {"action": "key", "text": "F10"},
+], ids=["right-click", "shift-f10", "menu-key", "alt", "f10"])
+@pytest.mark.parametrize("items", ["system", "none"])
+@pytest.mark.parametrize("cls", LETTER_WINDOWS)
+def test_a_letter_after_a_right_click_or_a_key_that_opened_no_menu_is_checked_as_the_button_it_presses(cls, items, opener, then):
+    """E2E-K7-1: the right click landed where the window has no menu, Shift+F10 or the menu key were pressed on a
+    button that has none, and Alt or F10 in a window with no menu bar: no menu opened, and no pop-up ever told that
+    one did. So the letter after it, which may go to the window, where it presses 削除(D), is checked there too and
+    asks, also where the window's controls hold a menu item (the title bar's システム), which a letter checked only as
+    in a menu would match none of, and in the next batch."""
+    fb, ex, log, asker, guard = make(DropDownWindow(1000, 800, cls=cls, items=items), answer=False)
+    if then == "next batch":
+        ex.run([opener])
+        ex.run([{"action": "key", "text": "d"}])
+    else:
+        ex.run([opener, *then])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.chosen == [] and fb.pressed == [], (fb.chosen, fb.pressed)
+
+
+@pytest.mark.parametrize("opener", [
+    {"action": "right_click", "coordinate": [500, 400]}, {"action": "key", "text": "shift+F10"}, {"action": "key", "text": "alt"},
+], ids=["right-click", "shift-f10", "alt"])
+def test_alt_and_a_letter_after_a_right_click_or_a_key_that_opened_no_menu_in_a_window_is_checked_as_the_button(opener):
+    """E2E-K7-1 in a window that is no dialog box, where a letter alone presses nothing: Alt+D, which presses 削除(D)
+    there, asks after a right click, Shift+F10 or Alt that opened no menu."""
+    fb, ex, log, asker, guard = make(DropDownWindow(1000, 800, cls="CrmMainWindow", items="system"), answer=False)
+    ex.run([opener, {"action": "key", "text": "alt+d"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.pressed == [], fb.pressed
+
+
+@pytest.mark.parametrize("how", ["tab", "focus-unread"])
+@pytest.mark.parametrize("opener", ["shift+F10", "Menu"])
+@pytest.mark.parametrize("cls", LETTER_WINDOWS)
+def test_a_letter_in_a_later_batch_after_a_key_that_opened_no_menu_is_checked_as_the_button_it_presses(cls, opener, how):
+    """E2E-K7-V1: Shift+F10 or the menu key opened no menu, and nothing tells that it closed: Tab took the focus on
+    to 削除(D), or the focus could not be read as the key was pressed. The menu may still be taken for open in a
+    later batch, but the letter there, which presses 削除(D), is checked as the window's key too, and asks."""
+    fb = DropDownWindow(1000, 800, cls=cls, items="system")
+    delete = fb.add_button(Rect(300, 100, 100, 30), "削除(D)", role="Button")
+    fb.focus_order = [fb.split, delete]
+    fb, ex, log, asker, guard = make(fb, answer=False)
+    if how == "tab":
+        ex.run([{"action": "key", "text": opener}, {"action": "key", "text": "Tab"}])
+        assert fb.focused is delete
+    else:
+        focus, fb.focused = fb.focused, None
+        ex.run([{"action": "key", "text": opener}])
+        fb.focused = focus
+        ex.run([{"action": "wait", "duration": 0.01}])
+    ex.run([{"action": "key", "text": "d"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_RISKY_CLICK.format(name="削除(D)")], asker.calls
+    assert fb.pressed == [], fb.pressed
+
+
 class MailDropDown(DropDownWindow):
     """The same window with a メール送信(M) button besides: M chooses 名前の変更(M) while the drop-down is open, and
     presses that button once it is closed."""
@@ -2987,6 +3240,106 @@ def test_paste_chosen_in_a_menu_bar_menu_of_a_terminal_clicked_after_an_entry_of
     assert fb.chosen == ["コピー(C)"] and fb.pasted == [], (fb.chosen, fb.pasted)
 
 
+class ClickThrough(NotepadAndTeraTerm):
+    """EX-R2, EX-R4: the same desktop, where a click on Tera Term's 編集(E) while Notepad's menu is open closes that
+    menu and goes through: Tera Term comes to the front with its drop-down open. With ``linger``, Notepad's pop-up is
+    still listed once more along with it."""
+
+    def __init__(self, *args, linger=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.linger, self.lingering = linger, None
+
+    def open_terminal_menu(self):
+        if self.popup is not None:
+            if self.linger:
+                self.lingering = self.popup
+            else:
+                self.remove_window(self.popup.handle)
+            self.popup = None
+        self.user_activates_window(self.term.handle)
+        super().open_terminal_menu()
+
+    def all_windows(self):
+        listed = super().all_windows()
+        if self.lingering is not None:
+            self.remove_window(self.lingering.handle)
+            self.lingering = None
+        return listed
+
+
+@pytest.mark.parametrize("linger", [False, True], ids=["closed", "still-listed"])
+@pytest.mark.parametrize("batches", ["menu | click, p", "menu | click | p", "menu, click, p"])
+def test_paste_chosen_in_a_terminal_menu_clicked_while_a_menu_of_another_window_was_open_asks(batches, linger):
+    """EX-R2, EX-R4: Notepad's menu was open when the click on 編集(E) of Tera Term's menu bar closed it and opened Tera
+    Term's drop-down: that is no level of Notepad's menu, whose pop-up is gone, nor while that is still listed, as
+    another window is in front, but a menu of the terminal; so the P chosen there, which pastes the clipboard into the
+    terminal, asks with what it pastes."""
+    fb, ex, log, asker, guard = make(ClickThrough(1000, 800, linger=linger), answer=False)
+    fb.set_clipboard_text("rm -rf ~/work")
+    steps = {"menu": {"action": "right_click", "coordinate": [250, 400]},
+             "click": {"action": "left_click", "coordinate": at(ex, fb.edit_menu.rect)}, "p": {"action": "key", "text": "p"}}
+    for batch in batches.split(" | "):
+        ex.run([steps[name] for name in batch.split(", ")])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rm -rf ~/work" in asker.calls[0][1], asker.calls
+    assert fb.pasted == [], fb.pasted
+
+
+class LateFront(NotepadAndTeraTerm):
+    """MENU-3: the same desktop, where the click on Tera Term's 編集(E) while Notepad's menu is open opens Tera Term's
+    drop-down, but Notepad keeps the keys and the focus, and its pop-up stays listed, until a key comes (Windows
+    handles the click that went through a moment later): only then does Tera Term come to the front."""
+
+    def open_terminal_menu(self):
+        self.stale = self.popup
+        super().open_terminal_menu()
+        self.pane, self.focused = self.focused, self.text
+
+    def key_down(self, key):
+        if getattr(self, "stale", None) is not None:
+            self.remove_window(self.stale.handle)
+            self.stale = None
+            self.user_activates_window(self.term.handle)
+            self.focused = self.pane
+        super().key_down(key)
+
+
+@pytest.mark.parametrize("batches", ["menu | click, p", "menu, click, p"])
+def test_paste_chosen_in_a_terminal_menu_clicked_while_a_menu_of_another_window_was_open_asks_before_it_comes_to_the_front(batches):
+    """MENU-3: Notepad's menu still looks open and Notepad still has the keys after the press on 編集(E) of Tera Term's
+    menu bar, but the keys after a press go to the window it landed in (S2): the P chosen in the terminal's drop-down,
+    which pastes the clipboard into the terminal, asks with what it pastes."""
+    fb, ex, log, asker, guard = make(LateFront(1000, 800), answer=False)
+    fb.set_clipboard_text("rm -rf ~/work")
+    steps = {"menu": {"action": "right_click", "coordinate": [250, 400]},
+             "click": {"action": "left_click", "coordinate": at(ex, fb.edit_menu.rect)}, "p": {"action": "key", "text": "p"}}
+    for batch in batches.split(" | "):
+        ex.run([steps[name] for name in batch.split(", ")])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rm -rf ~/work" in asker.calls[0][1], asker.calls
+    assert fb.pasted == [], fb.pasted
+
+
+class MenuBarThenTerminal(NotepadAndTeraTerm):
+    """EX-R4: the same desktop, where a click on Tera Term's 編集(E) brings Tera Term to the front with its drop-down."""
+
+    def open_terminal_menu(self):
+        self.user_activates_window(self.term.handle)
+        super().open_terminal_menu()
+
+
+@pytest.mark.parametrize("opener", ["alt", "F10"])
+def test_paste_chosen_in_a_terminal_menu_clicked_while_the_menu_bar_of_another_window_was_active_asks(opener):
+    """EX-R4: Alt or F10 made Notepad's menu bar active, a menu with no pop-up to tell when it closed, and the click on
+    編集(E) of Tera Term's menu bar brought the terminal to the front with its drop-down: the menu followed is let go, as
+    another window is in front, and the terminal's is followed for it, so the P chosen there, which pastes the
+    clipboard into the terminal, asks with what it pastes."""
+    fb, ex, log, asker, guard = make(MenuBarThenTerminal(1000, 800), answer=False)
+    fb.set_clipboard_text("rm -rf ~/work")
+    ex.run([{"action": "left_click", "coordinate": [250, 400]}, {"action": "key", "text": opener},
+            {"action": "left_click", "coordinate": at(ex, fb.edit_menu.rect)}, {"action": "key", "text": "p"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rm -rf ~/work" in asker.calls[0][1], asker.calls
+    assert fb.pasted == [], fb.pasted
+
+
 # ---- EX1-2: an Esc that closes only a submenu the pointer opened leaves the menu open ----
 class SendToSubmenu(ExplorerMenus):
     """setup.exe's classic menu with 送る(N) as its last row, whose submenu (another #32768) opens when the pointer
@@ -3135,6 +3488,57 @@ def test_paste_chosen_after_esc_closed_only_a_submenu_of_a_password_fields_menu_
     ex.run([{"action": "key", "text": "Escape"}, {"action": "key", "text": "p"}])
     assert [c[0] for c in asker.calls] == [S.CONFIRM_PASSWORD_PASTE], asker.calls
     assert fb.pasted == []
+
+
+class NotepadMenuKeys(NotepadMenu):
+    """Notepad's classic text menu (``NotepadMenu``), where Down and Up move the highlight over its entries and Enter
+    chooses the highlighted one; UI Automation keeps reporting the text as the focus (``focus_on_entry``: the
+    highlighted entry). 貼り付け(P) pastes the clipboard into the text (``pasted``)."""
+
+    def __init__(self, *args, focus_on_entry=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.highlight, self.focus_on_entry, self.pasted = -1, focus_on_entry, []
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        if self.popup is None or held or key not in ("down", "up", "enter"):
+            super().key_down(key)
+            return
+        FakeBackend.key_down(self, key)
+        names = list(self.ENTRIES.values())
+        if key == "enter":
+            if self.highlight >= 0:
+                self.chosen.append(names[self.highlight])
+                if names[self.highlight] == "貼り付け(P)":
+                    self.pasted.append(self.get_clipboard_text())
+                self.remove_window(self.popup.handle)
+                self.popup, self.highlight, self.access_controls, self.focused = None, -1, [], self.edit
+            return
+        self.highlight = (self.highlight + (1 if key == "down" else -1)) % len(names)
+        if self.focus_on_entry:
+            self.focused = ElementInfo(names[self.highlight], "MenuItem")
+
+
+@pytest.mark.parametrize("focus_on_entry", [False, True])
+@pytest.mark.parametrize("batches", [1, 2])
+def test_enter_on_the_paste_entry_highlighted_with_the_arrows_in_the_menu_of_a_text_field_asks(batches, focus_on_entry):
+    """Enter chooses the entry the arrows highlighted in Notepad's text menu, though the focus may still read as the
+    text: with protected content on the clipboard, Enter on 貼り付け(P) asks with the note before it pastes; with
+    ordinary content it pastes with no question."""
+    for private in (True, False):
+        fb, ex, log, asker, guard = make(NotepadMenuKeys(1000, 800, focus_on_entry=focus_on_entry), answer=False)
+        fb.user_copies("Xk9!vault", private=private)
+        click = {"action": "right_click", "coordinate": [500, 400]}
+        keys = [{"action": "key", "text": "Down", "repeat": 4}, {"action": "key", "text": "Return"}]
+        if batches == 1:
+            ex.run([click, *keys])
+        else:
+            ex.run([click])
+            ex.run(keys)
+        if private:
+            assert [c[0] for c in asker.calls] == [S.CONFIRM_PRIVATE_PASTE] and fb.pasted == [], (asker.calls, fb.chosen)
+        else:
+            assert asker.calls == [] and fb.pasted == ["Xk9!vault"], (asker.calls, fb.chosen)
 
 
 # ---- V1-02: what does not close a menu keeps its target ----
@@ -3473,6 +3877,147 @@ def test_alt_and_a_letter_in_a_form_of_mobaxterm_is_checked_as_the_button_it_pre
     assert fb.pressed == ["削除(D)"], fb.pressed
 
 
+@pytest.mark.parametrize("cls", ["TDetachedTabForm", ""])
+def test_a_line_edited_with_alt_and_a_letter_in_a_tab_of_mobaxterm_taken_out_into_its_own_window_is_one_command(cls):
+    """POL-R2: a tab of MobaXterm's terminal taken out into a window of its own may have a class of its own; its
+    terminal reads as a pane, so it keeps the terminal's rules: Alt+B (back one word in the shell's line editor) is part
+    of the line, and the one question shows the whole of it, up to the Enter that runs it. Alt+F asks nothing with the
+    controls unknown: it goes to the shell, it presses no button."""
+    fb = TypingBox(1000, 800)
+    fb.add_window("1. user@web01", Rect(0, 0, 1000, 800), "MobaXterm_Personal_24.2.exe", class_name=cls)
+    fb.focused = ElementInfo("", "Pane")
+    fb.access_controls = []
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    ex.run([
+        {"action": "type", "text": "rm -rf build"}, {"action": "key", "text": "alt+b"},
+        {"action": "type", "text": "../"}, {"action": "key", "text": "Return"},
+    ])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_ENTER], asker.calls
+    assert "rm -rf build【Alt+B】../⏎" in asker.calls[0][1], asker.calls[0][1]
+    fb.access_controls = None
+    asker.calls.clear()
+    ex.run([{"action": "key", "text": "alt+f"}])
+    assert asker.calls == [] and fb.events_of("key_down")[-1] == ("key_down", "f"), asker.calls
+
+
+class TabbingForm(TypingBox):
+    """A form of a terminal program (MobaXterm's session settings, PuTTY's 設定 box): Tab moves the focus along
+    ``focus_order``; a letter, alone or typed, while the focused control takes no characters (a button) presses the
+    control whose access key it is, as Alt and the letter does anywhere in the form; Enter and Space press a focused
+    button (``pressed``)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pressed = []
+
+    def _next(self):
+        order = self.focus_order
+        here = next((n for n, c in enumerate(order) if self.focused is not None and c.name == self.focused.name), -1)
+        self.focused = order[(here + 1) % len(order)]
+
+    def _letter(self, letter):
+        hit = next((c for c in self.access_controls or [] if f"({letter.upper()})" in c.name), None)
+        if hit is not None:
+            self.pressed.append(hit.name)
+
+    def _button(self):
+        return self.focused is not None and self.focused.role == "Button"
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        if key == "tab" and not held:
+            self._next()
+        elif len(key) == 1 and key.isalnum() and ("alt" in held or (not held and self._button())):
+            self._letter(key)
+        elif key in ("enter", "space") and not held and self._button():
+            self.pressed.append(self.focused.name)
+
+    def type_text(self, text):
+        for n, part in enumerate(text.split("\t")):
+            if n:
+                super().type_text("\t")
+                self._next()
+            if part and self._button():
+                for ch in part:
+                    if ch.isalnum():
+                        self._letter(ch.lower())
+            elif part:
+                super().type_text(part)
+
+
+@pytest.mark.parametrize("app, title, cls", [
+    ("MobaXterm.exe", "Session settings", "TSessionSettingsForm"),
+    ("MobaXterm_Personal_24.2.exe", "Session settings", "TSessionSettingsForm"),
+    ("putty.exe", "PuTTY 設定", "PuTTYConfigBox"),
+])
+@pytest.mark.parametrize("actions", [
+    [{"action": "type", "text": "web01"}, {"action": "key", "text": "Tab"}, {"action": "type", "text": "d"}],
+    [{"action": "type", "text": "web01\td"}],
+    [{"action": "type", "text": "web01"}, {"action": "key", "text": "Tab"}, {"action": "key", "text": "Return"}],
+    [{"action": "type", "text": "web01"}, {"action": "key", "text": "Tab"}, {"action": "key", "text": "space"}],
+    [{"action": "type", "text": "web01"}, {"action": "key", "text": "Tab"}, {"action": "key", "text": "d"}],
+], ids=["type-tab-type", "one-type", "tab-enter", "tab-space", "tab-key"])
+def test_a_key_after_a_tab_took_the_focus_from_a_field_of_a_terminal_programs_form_to_a_button_is_checked_as_that_button(
+    app, title, cls, actions,
+):
+    """POL-R1, POL-V1: in a form of a terminal program the text typed into a field is asked about as a command; the Tab
+    after it takes the focus to 削除(D), where a letter, Enter or Space presses that button instead. So the run ends at
+    the Tab, as in a dialog box, and what follows it is checked where the focus is then: as that button, which asks
+    (declined here: nothing is pressed). Each field of the form is asked about on its own."""
+    delete, ok = ElementInfo("削除(D)", "Button"), ElementInfo("OK", "Button")
+    fb = TabbingForm(1000, 800)
+    fb.add_window(title, Rect(100, 100, 700, 500), app, class_name=cls)
+    fb.access_controls = [delete, ok]
+    fb.focus_order = [ElementInfo("Remote host", "Edit", value=""), delete, ok]
+    fb.focused = fb.focus_order[0]
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    press = S.CONFIRM_RISKY_CLICK.format(name="削除(D)")
+    asker.hook = lambda title, detail, source: setattr(asker, "answer", title != press)
+    result = ex.run(actions)
+    assert fb.pressed == [], (app, actions, asker.calls, result.lines)
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL, press], asker.calls
+    assert "web01" in asker.calls[0][1] and "【Tab】" not in asker.calls[0][1], asker.calls
+    # moving from a text field to another one of the form: each field's text is asked about as it goes there
+    fb = TabbingForm(1000, 800)
+    fb.add_window(title, Rect(100, 100, 700, 500), app, class_name=cls)
+    fb.access_controls = [delete, ok]
+    fb.focus_order = [ElementInfo("Remote host", "Edit", value=""), ElementInfo("Port", "Edit", value=""), delete]
+    fb.focused = fb.focus_order[0]
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    result = ex.run([{"action": "type", "text": "web01\t22"}])
+    assert fb.pressed == [] and [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL] * 2, (asker.calls, result.lines)
+    assert "web01" in asker.calls[0][1] and "22" not in asker.calls[0][1] and "22" in asker.calls[1][1], asker.calls
+    assert "NOT DONE" not in "".join(result.lines), result.lines
+
+
+@pytest.mark.parametrize("app, title, cls", [
+    ("MobaXterm.exe", "Session settings", "TSessionSettingsForm"),
+    ("MobaXterm_Personal_24.2.exe", "Session settings", "TSessionSettingsForm"),
+    ("putty.exe", "PuTTY 設定", "PuTTYConfigBox"),
+])
+@pytest.mark.parametrize("actions", [
+    [{"action": "type", "text": "web01\tS3cret-pw"}],
+    [{"action": "type", "text": "web01"}, {"action": "key", "text": "Tab"}, {"action": "type", "text": "S3cret-pw"}],
+], ids=["one-type", "type-tab-type"])
+def test_a_password_typed_after_a_tab_took_the_focus_from_a_field_of_a_terminal_programs_form_is_asked_about_hidden(
+    app, title, cls, actions,
+):
+    """POL-V1: in a form of a terminal program, the Tab after the text typed into a field takes the focus to its
+    password field: the run of the text ends at the Tab, so the question about it as a command does not show what
+    follows in clear; that goes into the password field, and is asked about as a password, hidden."""
+    fb = TabbingForm(1000, 800)
+    fb.add_window(title, Rect(100, 100, 700, 500), app, class_name=cls)
+    fb.access_controls = [ElementInfo("OK", "Button")]
+    fb.focus_order = [ElementInfo("Remote host", "Edit", value=""), ElementInfo("Password", "Edit", value="", is_password=True)]
+    fb.focused = fb.focus_order[0]
+    fb, ex, log, asker, guard = make(fb, answer=True)
+    result = ex.run(actions)
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL, S.CONFIRM_PASSWORD_FIELD], asker.calls
+    assert all("S3cret-pw" not in c[1] for c in asker.calls) and "●" in asker.calls[1][1], asker.calls
+    assert "".join(fb.typed).endswith("S3cret-pw") and "NOT DONE" not in "".join(result.lines), (fb.typed, result.lines)
+
+
 # ---- POL-E3: Tera Term's paste keys in its dialog boxes ----
 def test_alt_v_and_alt_r_in_a_dialog_box_of_tera_term_are_its_access_keys_and_no_paste():
     """POL-E3: in Tera Term's dialog boxes Alt+V and Alt+R, its paste keys in the terminal window, press the control
@@ -3546,6 +4091,130 @@ def test_enter_in_the_open_menu_of_a_console_asks_one_question_that_shows_what_e
     ex.run([{"action": "type", "text": "rd /s /q C:\\data"}, {"action": "key", "text": "alt+space"},
             {"action": "key", "text": "Return"}])
     assert len(asker.calls) == 2 and asker.calls[1][0] == S.CONFIRM_TERMINAL_ENTER and "hello" in asker.calls[1][1]
+
+
+# ---- EX-R3: Esc in a drop-down of a classic menu bar leaves the bar active ----
+TERM_EDIT = [ElementInfo(n, "MenuItem") for n in ("コピー(C)", "貼り付け(P)", "貼り付け<CR>(R)")]
+TERM_SETUP = [ElementInfo(n, "MenuItem") for n in ("端末(T)...", "ウィンドウ(W)...")]
+TERM_BAR = [ElementInfo(n, "MenuItem", access_key=f"Alt+{k}") for n, k in (("ファイル(F)", "F"), ("編集(E)", "E"), ("設定(S)", "S"))]
+
+
+class TeraTermMenuBar(FakeBackend):
+    """EX-R3: Tera Term with its classic menu bar. F10, or Alt pressed and let go alone, makes the bar active with no
+    drop-down (menu mode); Alt+E, or E there, opens the drop-down of 編集(E) (a classic menu, #32768), and Right or Left
+    the next one; Esc in a drop-down closes it and leaves the bar active, Esc there leaves it. In the drop-down of
+    編集(E) P pastes the clipboard into the shell, and R pastes it and presses Enter (``pasted``); keys that reach no
+    menu go to the shell (``shell``). UI Automation reports ``focus`` as the focus throughout."""
+
+    def __init__(self, *args, focus=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.win = self.add_window("192.168.0.10 - Tera Term VT", Rect(0, 0, 1000, 800), "ttermpro.exe", class_name="VTWin32")
+        self.focused = focus
+        self.mode, self.drop, self.alt_alone = None, None, False  # mode: None, "bar", "edit" or "setup"
+        self.pasted, self.shell = [], []
+        self.access_controls = list(TERM_BAR)
+
+    def show(self, mode):
+        if self.drop is not None:
+            self.remove_window(self.drop.handle)
+            self.drop = None
+        self.mode = mode
+        if mode in ("edit", "setup"):
+            self.drop = self.add_window("", Rect(60, 24, 200, 90), owner=self.win, activate=False, color=None,
+                                        class_name="#32768")
+        self.access_controls = list({"edit": TERM_EDIT, "setup": TERM_SETUP}.get(mode, TERM_BAR))
+
+    def press(self, key, held):
+        """Whether the menu took ``key``."""
+        if key == "f10" and not held:
+            self.show("bar" if self.mode is None else None)
+            return True
+        if key == "e" and held == {"alt"}:
+            self.show("edit")
+            return True
+        if held or self.mode is None:
+            return False
+        if key == "esc":
+            self.show("bar" if self.mode in ("edit", "setup") else None)
+        elif self.mode == "bar" and key in ("e", "s"):
+            self.show({"e": "edit", "s": "setup"}[key])
+        elif self.mode in ("edit", "setup") and key in ("right", "left"):
+            self.show("setup" if self.mode == "edit" else "edit")
+        elif self.mode == "edit" and key in ("p", "r"):
+            self.pasted.append(self.get_clipboard_text())
+            self.show(None)
+        return True
+
+    def key_down(self, key):
+        held = set(self.held_keys)
+        super().key_down(key)
+        self.alt_alone = key == "alt" and not held
+        if key not in ("alt", "shift", "ctrl") and not self.press(key, held) and not held:
+            self.shell.append(key)
+
+    def key_up(self, key):
+        alone = key == "alt" and self.alt_alone
+        super().key_up(key)
+        if alone:
+            self.alt_alone = False
+            self.show("bar" if self.mode is None else None)
+
+    def type_text(self, text):
+        super().type_text(text)
+        for ch in text:
+            if not self.press(ch.lower(), set()):
+                self.shell.append(ch)
+
+
+TERM_PANE = ElementInfo("192.168.0.10 - Tera Term VT", "Pane")
+
+
+@pytest.mark.parametrize("focus", [None, TERM_PANE], ids=["no-focus", "pane"])
+@pytest.mark.parametrize("keys", ["F10, e, Escape", "alt, e, Escape", "alt+e, Escape", "alt+e, Right, Escape"])
+@pytest.mark.parametrize("batches", [1, 2])
+def test_text_typed_after_esc_closed_a_drop_down_of_tera_terms_menu_bar_asks_with_the_clipboard(keys, batches, focus):
+    """EX-R3: Esc closed the drop-down that the keys opened on Tera Term's menu bar (also after Right moved to the next
+    one), which leaves the bar active: a letter typed there opens the menu whose access key it is, E 編集(E), and the
+    next chooses an entry of it, R 貼り付け<CR>(R), which pastes the clipboard into the shell and runs it. So the text
+    typed after it asks, with the clipboard, in the batch of the keys and in the next one, and nothing reaches the
+    terminal."""
+    fb, ex, log, asker, guard = make(TeraTermMenuBar(1000, 800, focus=focus), answer=False)
+    fb.set_clipboard_text("rm -rf ~/work\n")
+    steps = [{"action": "key", "text": k} for k in keys.split(", ")]
+    typed = {"action": "type", "text": "erase old.log"}
+    if batches == 1:
+        ex.run([*steps, typed])
+    else:
+        ex.run(steps)
+        ex.run([typed])
+    assert len(asker.calls) == 1 and "rm -rf ~/work" in asker.calls[0][1], asker.calls
+    assert fb.pasted == [] and fb.shell == [], (fb.pasted, fb.shell)
+
+
+@pytest.mark.parametrize("keys", ["F10, Escape", "alt, alt", "alt+e, Escape, Escape", "alt+e, Right, Left, Escape, Escape"])
+def test_text_typed_once_esc_left_tera_terms_menu_bar_is_checked_as_a_command(keys):
+    """EX-R3: the last Esc (or Alt again) left the menu bar, so the text typed after it goes to the shell: it is asked
+    about as a command, with no clipboard in the question."""
+    fb, ex, log, asker, guard = make(TeraTermMenuBar(1000, 800, focus=TERM_PANE), answer=True)
+    fb.set_clipboard_text("rm -rf ~/work\n")
+    ex.run([{"action": "key", "text": k} for k in keys.split(", ")])
+    assert fb.mode is None
+    ex.run([{"action": "type", "text": "ls -l"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL] and "rm -rf" not in asker.calls[0][1], asker.calls
+    assert "".join(fb.shell) == "ls -l" and fb.pasted == [], (fb.shell, fb.pasted)
+
+
+@pytest.mark.parametrize("move", ["Right, Left", "Left, Right"])
+def test_paste_chosen_after_right_and_left_moved_between_drop_downs_of_tera_terms_menu_bar_asks(move):
+    """EX-R3: Right and Left closed the drop-down of 編集(E) and opened the next one, then that of 編集(E) again, each a
+    classic menu of the same program that took the place of the one before: they are levels of the same menu, so P
+    chosen there, which pastes the clipboard into the shell, asks with what it pastes."""
+    fb, ex, log, asker, guard = make(TeraTermMenuBar(1000, 800, focus=TERM_PANE), answer=False)
+    fb.set_clipboard_text("rm -rf ~/work\n")
+    ex.run([{"action": "key", "text": "alt+e"}, *({"action": "key", "text": k} for k in move.split(", ")),
+            {"action": "key", "text": "p"}])
+    assert [c[0] for c in asker.calls] == [S.CONFIRM_TERMINAL_PASTE] and "rm -rf ~/work" in asker.calls[0][1], asker.calls
+    assert fb.pasted == [], fb.pasted
 
 
 # ---- V1-08: S23 with the batch card ----

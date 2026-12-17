@@ -1814,7 +1814,7 @@ def test_mobaxterms_own_forms_take_alt_and_a_letter_as_a_dialog_box_does():
             for control in (ok, ElementInfo("SSH", "TabItem"), ElementInfo("セッション", "TreeItem"), ElementInfo("", "List")):
                 assert not takes_commands(form, control), (app, control.role)
             assert access_keys_matter(key("alt+d"), form, field) and access_keys_matter(key("alt+d"), form, ok), app
-            assert not opens_menu("alt+d", form, field) and not opens_menu("alt+e", form), app
+            assert not opens_menu("alt+d", form, field) and not opens_menu("alt+e", form, ok), app
             for focus in (ok, field):
                 assert p.check_key(key("alt+d"), form, focus, controls=[delete, ok]).title == risky, (app, focus.role)
             assert p.check_key(key("enter"), form, delete, controls=[delete, ok]).title == risky, app
@@ -1826,6 +1826,33 @@ def test_mobaxterms_own_forms_take_alt_and_a_letter_as_a_dialog_box_does():
     for window in (term("MobaXterm.exe", "MobaXterm", "TMobaXtermForm"), term("MobaXterm.exe", "user@host: ~", "")):
         assert opens_menu("alt+e", window) and takes_commands(window, ok), window.class_name
         assert not access_keys_matter(key("alt+d"), window, None), window.class_name
+
+
+def test_a_window_of_mobaxterm_of_another_class_is_one_of_its_forms_only_while_the_focus_is_on_a_control_of_one():
+    """POL-R2: the class does not tell one of MobaXterm's forms from a tab of its terminal taken out into a window of
+    its own, which may have a class of its own: the focus does. On a button, a list, a tab, a text box or a password
+    field the window is one of its forms (Alt and a letter presses its buttons); on a pane, which is what its terminal
+    reads as, or a focus that cannot be read, it keeps the rules of its terminal (as a window of it whose class cannot
+    be read): Alt and a letter goes to the shell (Alt+B, Alt+F of the line editor) or opens its menu bar, and is no key
+    that presses a button."""
+    p = Policy()
+    delete, ok = ElementInfo("削除(D)", "Button"), ElementInfo("OK", "Button")
+    for app in ("MobaXterm.exe", "MobaXterm_Personal_24.2.exe"):
+        tab, plain = term(app, "user@web01: ~", "TDetachedTabForm"), term(app, "user@web01: ~", "")
+        for focus in (ElementInfo("user@web01: ~", "Pane"), None):
+            assert is_terminal(tab) and takes_commands(tab, focus), (app, focus)
+            assert opens_menu("alt+e", tab, focus) == opens_menu("alt+e", plain, focus), (app, focus)
+            # no key that may press a button: its controls are not searched, and with none known it asks nothing
+            assert not access_keys_matter(key("alt+b"), tab, focus) and not access_keys_matter(key("alt+d"), tab, focus)
+            verdict = p.check_key(key("alt+d"), tab, focus, controls=None)
+            assert verdict.allowed, (app, focus, verdict.title)
+            typed = p.check_type("rm -rf build", tab, focus)
+            assert typed.kind == "confirm", (app, focus)
+        assert opens_menu("alt+e", term("MobaXterm.exe", "user@web01: ~", "TDetachedTabForm"), None)
+        for focus in (ok, ElementInfo("Remote host", "Edit", value=""), ElementInfo("Password", "Edit", is_password=True)):
+            assert not opens_menu("alt+e", tab, focus) and access_keys_matter(key("alt+d"), tab, focus), (app, focus.role)
+            verdict = p.check_key(key("alt+d"), tab, focus, controls=[delete, ok])
+            assert verdict.title == S.CONFIRM_RISKY_CLICK.format(name="削除(D)"), (app, focus.role, verdict.title)
 
 
 def test_alt_v_and_alt_r_are_tera_terms_paste_keys_in_its_terminal_window_only():
