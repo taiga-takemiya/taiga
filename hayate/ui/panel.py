@@ -13,8 +13,8 @@ import sys
 import time
 from typing import TYPE_CHECKING, Callable, Protocol
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QContextMenuEvent, QGuiApplication, QKeyEvent, QPainter, QScreen
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QContextMenuEvent, QGuiApplication, QKeyEvent, QPainter, QPainterPath, QPen, QRegion, QScreen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
 
 from ..config import SettingsStore
@@ -167,7 +167,7 @@ class _Bar(DragArea):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(theme.PAD, 0, 5, 0)
+        layout.setContentsMargins(theme.PAD + 4, 0, (theme.BAR_HEIGHT - theme.ICON_BUTTON) // 2, 0)  # the ends are round
         layout.setSpacing(theme.GAP)
         self.dot = StatusDot()
         self.mark = IconView("warning", "warn", 14)
@@ -177,6 +177,7 @@ class _Bar(DragArea):
         self._stop_icon_colour = ""
         self._paint_stop_icon()
         self.stop.setFixedHeight(theme.ICON_BUTTON)
+        self.stop.setProperty("shape", "pill")
         self.expand = IconButton("expand", S.TIP_EXPAND)
         layout.addWidget(self.dot)
         layout.addWidget(self.mark)
@@ -1101,6 +1102,7 @@ class Panel(QWidget):
         new.setVisible(True)
         self._sync_status()  # what the bar shows depends on the view (a notice seen in the full view)
         self._relayout()
+        self._cut_shape()
         self.setUpdatesEnabled(True)
 
     def _show_passive(self) -> None:
@@ -1411,12 +1413,33 @@ class Panel(QWidget):
             self.setWindowState(Qt.WindowState.WindowNoState)  # the panel never covers the screen
             self._relayout_timer.start()
 
+    def _corner_radius(self) -> float:
+        """The bar is a capsule; the full view has well rounded corners."""
+        return self.height() / 2 if self._view == "bar" else min(theme.WINDOW_RADIUS, self.height() / 2)
+
+    def _outline(self, inset: float) -> QPainterPath:
+        path = QPainterPath()
+        radius = max(self._corner_radius() - inset, 0.0)
+        path.addRoundedRect(QRectF(self.rect()).adjusted(inset, inset, -inset, -inset), radius, radius)
+        return path
+
+    def _cut_shape(self) -> None:
+        # The window stays opaque (capture exclusion needs that), so its shape is cut out as a
+        # region; the border painted just inside softens the region's hard edge.
+        self.setMask(QRegion(self._outline(0.0).toFillPolygon().toPolygon()))
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)
+        self._cut_shape()
+
     def paintEvent(self, _event: object) -> None:
         p = theme.palette()
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(p.bg))
-        painter.setPen(QColor(p.border))
-        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        painter.fillRect(self.rect(), QColor(p.border))  # under the region's edge: the border's colour
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(p.border), 1.0))
+        painter.setBrush(QColor(p.bg))
+        painter.drawPath(self._outline(0.5))
 
 
 _HANDLERS = {

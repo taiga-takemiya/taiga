@@ -3946,10 +3946,10 @@ def test_panel_repaints_in_the_other_scheme(make, qapp):
     panel, _actions, _store = make()
     idle(panel)
     settle()
-    dark = panel.grab().toImage().pixelColor(5, 5).name().upper()
+    dark = panel.grab().toImage().pixelColor(30, 5).name().upper()
     theme.apply_theme(qapp, dark=False)
     settle()
-    light = panel.grab().toImage().pixelColor(5, 5).name().upper()
+    light = panel.grab().toImage().pixelColor(30, 5).name().upper()
     theme.apply_theme(qapp, dark=True)
     assert (dark, light) == (theme.DARK.bg, theme.LIGHT.bg)
 
@@ -4557,3 +4557,21 @@ def test_the_voice_tab_says_plainly_when_installed_voice_input_cannot_be_loaded(
     host.voice = _DeviceVoice("ready")  # it loads
     window.refresh_voice()
     assert window.voice_problem.isHidden() and window.voice_state.text() != S.VOICE_NOT_LOADED
+
+
+def test_the_bar_is_a_capsule_and_the_full_view_has_round_corners(make):
+    """The opaque window is cut to its shape: the corners are outside it, the middle of each edge inside."""
+    panel, _actions, _store = make()
+    idle(panel)
+    settle()
+    for view in ("full", "bar"):
+        if view == "bar":
+            start(panel)
+            settle()
+        assert panel._view == view
+        width, height, shape = panel.width(), panel.height(), panel.mask()
+        for corner in (QPoint(0, 0), QPoint(width - 1, 0), QPoint(0, height - 1), QPoint(width - 1, height - 1)):
+            assert not shape.contains(corner), (view, corner)
+        for inside_point in (QPoint(width // 2, 1), QPoint(width // 2, height - 2), QPoint(2, height // 2), QPoint(width - 3, height // 2)):
+            assert shape.contains(inside_point), (view, inside_point)
+    assert not panel.mask().contains(QPoint(3, 3))  # the bar's ends are half circles
