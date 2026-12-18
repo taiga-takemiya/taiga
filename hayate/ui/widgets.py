@@ -135,18 +135,20 @@ class RoundBox(QWidget):
         super().__init__(parent)
         self._fill = fill
         self._border = border
+        self.radius = theme.RADIUS  # never more than half the box's height when painted
 
     def paintEvent(self, _event: object) -> None:
         p = theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(QColor(self._fill(p)))
+        radius = min(self.radius, self.height() / 2)
         if self._border is not None:
             painter.setPen(QPen(QColor(self._border(p)), 1.0))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS, theme.RADIUS)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         else:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS, theme.RADIUS)
+            painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
 
 
 class IconView(QWidget):
@@ -336,15 +338,16 @@ class IconButton(QAbstractButton):
 
     def _paint_frame(self, painter: QPainter, background: QColor | None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        radius = min(self.width(), self.height()) / 2  # round
         if background is not None:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(background)
-            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS, theme.RADIUS)
+            painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
         if (self._keyboard_focus and self.hasFocus()) or self._outlined():
             ring = theme.palette().fill_ring if self._fill else theme.palette().accent
             painter.setPen(QPen(QColor(ring), 1.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0), theme.RADIUS - 1, theme.RADIUS - 1)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0), radius - 1, radius - 1)
 
     def _icon_rect(self) -> QRectF:
         s = self._icon_size
@@ -1118,8 +1121,9 @@ class RequestBox(RoundBox):
         super().__init__(lambda _p: self.edit.background(), self._border_color, parent)
         self.edit = RequestEdit()
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 6, 4, 6)
+        layout.setContentsMargins(12, 6, 8, 6)
         layout.addWidget(self.edit)
+        self.radius = theme.PILL
         self.edit.installEventFilter(self)
         self.setCursor(Qt.CursorShape.IBeamCursor)
 

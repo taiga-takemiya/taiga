@@ -24,12 +24,13 @@ PANEL_MIN_WIDTH = 240  # below this the layout cannot work; only reached on scre
 PANEL_MAX_HEIGHT = 560
 PANEL_MAX_WIDTH_RATIO = 0.40  # of the screen width
 PANEL_MAX_HEIGHT_RATIO = 0.62  # of the available screen height
-BAR_WIDTH = 340
-BAR_HEIGHT = 40
-HEADER_HEIGHT = 40
+BAR_WIDTH = 300
+BAR_HEIGHT = 36
+HEADER_HEIGHT = 36
 PAD = 12
 GAP = 8
-RADIUS = 6
+RADIUS = 10
+PILL = 18  # corner radius of the request field and the round buttons beside it
 ICON_BUTTON = 28
 FEED_MAX_HEIGHT = 260
 CARD_MAX_HEIGHT = 220
@@ -92,7 +93,7 @@ class Palette:
     warn: str
     danger: str
     field: str  # background of text inputs
-    accent_fill: str = "#2F6FEB"  # primary button fill; white text reaches AA on it
+    accent_fill: str = "#2F6FEB"  # primary button fill; ``on_fill`` reaches AA on it
     danger_fill: str = "#CD2B31"  # stop button fill; white text reaches AA on it
     on_fill: str = "#FFFFFF"
     gray: str = ""  # text of disabled controls when the system names it (high contrast: GrayText)
@@ -172,12 +173,12 @@ class Palette:
 
 
 DARK = Palette(
-    dark=True, bg="#1F2126", surface="#2A2D34", border="#3A3E47", text="#ECEDEE", muted="#9BA1A6",
-    accent="#5B8DEF", ok="#3DD68C", warn="#F5A524", danger="#F2555A", field="#17191D",
+    dark=True, bg="#1C1C1F", surface="#27272B", border="#34343A", text="#ECECEE", muted="#9C9CA5",
+    accent="#7AA2F7", ok="#3DD68C", warn="#F5A524", danger="#F2555A", field="#141416", accent_fill="#62626E",
 )
 LIGHT = Palette(
-    dark=False, bg="#FFFFFF", surface="#F4F5F7", border="#D9DCE1", text="#1B1D21", muted="#687076",
-    accent="#2F6FEB", ok="#18794E", warn="#AD5700", danger="#CD2B31", field="#FFFFFF",
+    dark=False, bg="#FFFFFF", surface="#F4F4F5", border="#E4E4E7", text="#18181B", muted="#686870",
+    accent="#2F6FEB", ok="#18794E", warn="#AD5700", danger="#CD2B31", field="#FFFFFF", accent_fill="#18181B",
 )
 
 _current: Palette = LIGHT

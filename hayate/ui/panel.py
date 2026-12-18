@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Callable, Protocol
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QContextMenuEvent, QGuiApplication, QKeyEvent, QPainter, QScreen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLayout, QMenu, QScrollArea, QVBoxLayout, QWidget
 
 from ..config import SettingsStore
 from ..events import (
@@ -26,7 +26,7 @@ from . import coords, icons, native, strings as S, theme
 from .feed import FeedModel, FeedView, first_line
 from .hotkeys import HotkeyError, parse_hotkey
 from .widgets import (
-    Card, ConfirmCard, DragArea, ElidedLabel, ErrorCard, IconButton, IconView, Line, MicButton, NoticeBanner,
+    Card, ConfirmCard, DragArea, ElidedLabel, ErrorCard, IconButton, IconView, MicButton, NoticeBanner,
     QuestionCard, RequestBox, RequestEdit, SignInCard, StatusDot, StatusLine, VoicePrompt, WelcomeCard, button,
     join_text, refresh_layout,
 )
@@ -138,14 +138,11 @@ class _Header(DragArea):
         layout.setContentsMargins(theme.PAD, 0, 6, 0)
         layout.setSpacing(theme.GAP)
         self.dot = StatusDot()
-        title = QLabel(S.APP_TITLE)
-        title.setFont(theme.ui_font(bold=True))
         self.status = ElidedLabel(tone="muted", point_size=theme.SMALL_PT)
         self.new = IconButton("new", S.TIP_NEW)
         self.settings = IconButton("settings", S.TIP_SETTINGS)
         self.collapse = IconButton("collapse", S.TIP_COLLAPSE)
         layout.addWidget(self.dot)
-        layout.addWidget(title)
         layout.addWidget(self.status, 1)
         buttons = QHBoxLayout()
         buttons.setSpacing(2)
@@ -335,7 +332,6 @@ class Panel(QWidget):
         full.setSpacing(0)
         self._header = _Header()
         full.addWidget(self._header)
-        full.addWidget(Line())
 
         self._body = QWidget()
         body = QVBoxLayout(self._body)
@@ -354,8 +350,6 @@ class Panel(QWidget):
         self._card_slot = self._card_area.slot
         body.addWidget(self._card_area)
         full.addWidget(self._body)
-        self._body_line = Line()
-        full.addWidget(self._body_line)
 
         footer = QVBoxLayout()
         footer.setContentsMargins(theme.PAD, theme.GAP + 2, theme.PAD, theme.GAP)
@@ -1214,7 +1208,6 @@ class Panel(QWidget):
         self._feed.setFixedHeight(feed_height)
         has_body = feed_height > 0 or card is not None or notice_height > 0
         self._body.setVisible(has_body)
-        self._body_line.setVisible(has_body)
 
         over = self._full_height() - max_height
         lines = self._edit.shown_lines()
@@ -1231,7 +1224,6 @@ class Panel(QWidget):
                 self._feed.hide()
                 has_body = card is not None or notice_height > 0
                 self._body.setVisible(has_body)
-                self._body_line.setVisible(has_body)
             over = self._full_height() - max_height
         if over > 0 and notice_height > 0:
             self._notice.fit(inner, notice_height - over)

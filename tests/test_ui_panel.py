@@ -1965,7 +1965,7 @@ def test_compact_mode_switches_between_bar_and_full(make):
 
     start(panel)  # a request starts: slim bar
     assert panel._view == "bar"
-    assert (panel.width(), panel.height()) == (340, 40)
+    assert (panel.width(), panel.height()) == (300, 36)
     assert panel._bar.isVisible() and not panel._full.isVisible()
 
     confirm(panel)  # a card needs the user: full view
@@ -2495,7 +2495,7 @@ def test_panel_never_exceeds_its_caps(make, screens, box):
     assert not panel._feed.isVisibleTo(panel) or panel._feed.height() < theme.FEED_MAX_HEIGHT  # the limit was felt
     panel._header.collapse.click()
     check()
-    assert (panel.width(), panel.height()) == (340, 40)
+    assert (panel.width(), panel.height()) == (300, 36)
     finish(panel, 1, "error", "エラーで中断しました: " + "x" * 400)
     check()
     assert panel._view == "full"
@@ -3062,7 +3062,7 @@ def test_drag_by_the_bar(make):
     assert panel._view == "bar"  # a drag is not a click
     assert (panel.x(), panel.y()) == (before.x() - 300, before.y() - 200)
     assert store.get().panel_anchor == "br"
-    assert store.get().panel_pos == [panel.x() + 340, panel.y() + 40]
+    assert store.get().panel_pos == [panel.x() + 300, panel.y() + 36]
 
 
 @pytest.mark.parametrize(
@@ -3390,7 +3390,7 @@ def test_avoid_works_in_the_bar_view(make):
     home = panel.geometry()
     point = (home.center().x(), home.center().y())
     assert panel.avoid([point]) is True
-    assert panel._view == "bar" and (panel.width(), panel.height()) == (340, 40)
+    assert panel._view == "bar" and (panel.width(), panel.height()) == (300, 36)
     assert not grown_rect(panel).contains(*point)
     finish(panel)
     assert corner(panel, "br") == (1904, 1024)
