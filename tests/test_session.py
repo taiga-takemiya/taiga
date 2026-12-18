@@ -656,7 +656,9 @@ def test_a_new_request_replaces_the_running_one(rig):
     rig.idle()
 
 
-def test_mouse_takeover_stops_the_task(rig):
+def test_mouse_takeover_stops_the_task(make_rig):
+    rig = make_rig(stop_on_mouse=True).start()
+
     @rig.script
     async def working(client):
         yield tool_use()
@@ -671,6 +673,30 @@ def test_mouse_takeover_stops_the_task(rig):
     done = rig.finished()
     assert (done.outcome, done.summary) == ("takeover", S.OUTCOME_TAKEOVER)
     assert rig.hub.clients[0].interrupts == 1
+
+
+def test_moving_the_mouse_does_not_stop_the_task_unless_the_setting_says_so(rig):
+    """By default only the Stop button and Esc stop a request: the user may move the mouse while it runs. The
+    setting takes effect for the next request without a restart."""
+    assert rig.store.get().stop_on_mouse is False
+
+    @rig.script
+    async def working(client):
+        yield tool_use()
+        out = await rig.hub.runtime.computer({"actions": [{"action": "left_click", "coordinate": [100, 100]}, {"action": "wait", "duration": 0.3}]})
+        assert "Stopped" not in out["content"][0]["text"]
+        yield assistant("終わりました")
+        yield result()
+
+    rig.controller.submit("やって")
+    rig.wait(lambda: rig.fb.clicks() and rig.controller._guard.armed, what="the click, with the pointer watched")
+    rig.fb.user_moves_mouse(700, 600)
+    done = rig.finished()
+    assert done.outcome == "done"
+    rig.idle()
+    rig.store.update(stop_on_mouse=True)
+    rig.controller.apply_settings()
+    rig.wait(lambda: rig.controller._guard.stop_on_mouse, what="the setting to reach the guard")
 
 
 def test_escape_stops_the_task(rig):

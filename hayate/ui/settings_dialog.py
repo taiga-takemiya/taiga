@@ -612,7 +612,11 @@ class SettingsDialog(QWidget):
         self.border_note = _note(T.SHOW_BORDER_UNAVAILABLE)
         self.border_note.setContentsMargins(24, 0, 0, 0)  # under the box's text, not under the box
         self.compact = self._check(T.COMPACT, settings.compact_while_working, "compact_while_working")
-        for widget in (self.show_pointer, self.show_border, self.border_note, self.compact):
+        self.stop_on_mouse = self._check(T.STOP_ON_MOUSE, settings.stop_on_mouse, "stop_on_mouse")
+        self.stop_on_mouse_note = _note(T.STOP_ON_MOUSE_NOTE)
+        self.stop_on_mouse_note.setContentsMargins(24, 0, 0, 0)
+        for widget in (self.show_pointer, self.show_border, self.border_note, self.compact, self.stop_on_mouse,
+                       self.stop_on_mouse_note):
             layout.addWidget(widget)
         layout.addSpacing(6)
 

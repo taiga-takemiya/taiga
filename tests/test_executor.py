@@ -631,6 +631,50 @@ def test_human_grabbing_the_mouse_stops_the_batch_and_releases_everything():
     assert fb.held_keys == [] and fb.held_buttons == []
 
 
+def test_with_the_mouse_stop_off_the_batch_goes_on_and_a_click_lands_where_it_was_checked():
+    """The user may move the mouse while the agent works: nothing stops, and a pointer the user moved between the
+    agent's move and its press is put back first, so the click lands on the button that was checked."""
+    fb = FakeBackend(1000, 800)
+    pressed = []
+    fb.add_button(Rect(100, 100, 100, 40), "A", lambda b: (pressed.append("A"), b.user_moves_mouse(900, 700)))
+    fb.add_button(Rect(300, 100, 100, 40), "B", lambda b: pressed.append("B"))
+    fb, ex, log, asker, guard = make(fb, watch=True, timing=Timing(idle_needed=0, settle_max=0.2))
+    guard.stop_on_mouse = False
+    move = fb.move
+
+    def moved(x, y):  # the user jerks the mouse away right after each move of the agent's
+        move(x, y)
+        if fb.yank:
+            fb.yank -= 1
+            fb.user_moves_mouse(900, 700)
+    fb.yank, fb.move = 1, moved
+    try:
+        result = ex.run([
+            {"action": "left_click", "coordinate": [150, 120]}, {"action": "wait", "duration": 0.2},
+            {"action": "left_click", "coordinate": [350, 120]}, {"action": "type", "text": "done"},
+        ])
+    finally:
+        guard.close()
+    assert result.stopped is None and pressed == ["A", "B"] and fb.typed == ["done"], (result.lines, pressed)
+    assert [c[:2] for c in fb.clicks()] == [(150, 120), (350, 120)], fb.clicks()
+
+
+def test_with_the_mouse_stop_off_a_click_is_not_made_while_the_user_keeps_the_pointer_away(monkeypatch):
+    """Nothing is pressed elsewhere than was checked: while the user keeps moving the pointer away, the step is
+    not done, and the model is told to look again."""
+    monkeypatch.setattr("hayate.agent.executor.POINTER_HOLD_TIMEOUT", 0.1)
+    fb = FakeBackend(1000, 800)
+    pressed = []
+    fb.add_button(Rect(100, 100, 100, 40), "A", lambda b: pressed.append("A"))
+    fb, ex, log, asker, guard = make(fb, timing=Timing(idle_needed=0, settle_max=0.2))
+    guard.stop_on_mouse = False
+    move = fb.move
+    fb.move = lambda x, y: (move(x, y), fb.user_moves_mouse(900, 700))
+    result = ex.run([{"action": "left_click", "coordinate": [150, 120]}])
+    assert pressed == [] and fb.held_buttons == [] and "NOT DONE" in result.lines[0], result.lines
+    assert log.of(StepFinished)[-1].note == S.STEP_POINTER_BUSY
+
+
 def test_stop_in_the_middle_of_a_drag_releases_the_button():
     fb = FakeBackend(1000, 800)
     fb, ex, log, asker, guard = make(fb, timing=Timing(idle_needed=0))

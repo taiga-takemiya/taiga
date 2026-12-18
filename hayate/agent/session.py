@@ -893,6 +893,7 @@ class AgentController:
             backend, policy, quality=settings.image_quality, target_monitor=settings.target_monitor, own_rects=self._own_rects,
         )
         guard = RunGuard(backend, on_stop=self._guard_stopped)
+        guard.stop_on_mouse = settings.stop_on_mouse
         executor = ActionExecutor(
             backend, observer, policy, guard, self._emit,
             confirm=self._confirm, bridge=self._bridge, timing=self._timing,
@@ -918,6 +919,8 @@ class AgentController:
         """The confirm mode and the block list (on the worker, so between two batches)."""
         assert self._executor is not None
         self._executor.configure(policy=Policy(settings.blocked_windows), confirm_every_step=settings.confirm_mode == "every_step")
+        if self._guard is not None:
+            self._guard.stop_on_mouse = settings.stop_on_mouse
 
     # ============================================================== session
     async def _ensure_session(self) -> bool:

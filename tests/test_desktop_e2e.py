@@ -291,7 +291,8 @@ def test_the_stop_button_ends_a_run_at_once(rig, target):
 
 
 def test_moving_the_mouse_takes_control_back(rig, target):
-    """Someone moving the pointer while the agent works ends the run."""
+    """Someone moving the pointer while the agent works ends the run, where the setting says so."""
+    rig.controller._guard.stop_on_mouse = True
 
     def grab_the_mouse():
         wait_for(lambda: rig.controller.phase == Phase.ACTING, timeout=30, what="the agent to act")

@@ -66,6 +66,7 @@ class Settings:
     voice_auto_send: bool = True
     voice_device: str = ""  # "" = system default microphone
     # --- window
+    stop_on_mouse: bool = False  # moving the mouse while the agent operates stops it (else: Stop button and Esc only)
     compact_while_working: bool = True  # shrink the panel to a slim bar while the agent operates
     panel_anchor: str = "br"  # the corner of the panel that stays put when it changes size
     panel_pos: list[int] | None = None  # physical px [x, y] of that corner; None = near the screen corner
@@ -111,7 +112,7 @@ class Settings:
             check(name, isinstance(getattr(out, name), str))
         for name in (
             "plan_only", "show_pointer_effects", "show_screen_border", "voice_enabled", "voice_auto_send",
-            "compact_while_working", "first_run_done",
+            "compact_while_working", "first_run_done", "stop_on_mouse",
         ):
             check(name, isinstance(getattr(out, name), bool))
         if replaced:

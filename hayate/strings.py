@@ -309,6 +309,7 @@ STEP_PARTLY_BECAUSE = "{why}、{partly}"
 # Steps that did not run for reasons of the executor's own.
 STEP_OWN_PANEL = "ハヤテのパネルが重なっている位置のため、実行しませんでした"
 STEP_OUTSIDE = "指定された位置が画面の外だったため、実行しませんでした"
+STEP_POINTER_BUSY = "マウスが動かされ続けていたため、実行しませんでした"
 STEP_BUTTON_NOT_HELD = "マウスのボタンが押されていないため、実行しませんでした"
 STEP_KEYS_ON_PANEL = "入力先がハヤテのパネルだったため、入力しませんでした"
 STEP_NO_SUCH_WINDOW = "該当するウィンドウが見つかりませんでした"

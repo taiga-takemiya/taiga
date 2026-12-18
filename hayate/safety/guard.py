@@ -10,7 +10,7 @@
 Esc is watched for the whole task. The pointer is watched while the agent is acting
 (``arm`` .. ``disarm``): the guard knows where the agent last put the pointer, so any
 position farther than ``tolerance`` from that spot can only be the human, and the run
-stops. The agent's own pointer moves are bracketed by ``own_motion()`` so they are never
+stops (unless ``stop_on_mouse`` is off: then only the Stop button and Esc stop it). The agent's own pointer moves are bracketed by ``own_motion()`` so they are never
 mistaken for the user, and its own Esc presses by ``own_escape()``.
 
 Between ``end_task()`` and the next ``begin_task()`` the guard is *ended*: ``check()``
@@ -75,6 +75,9 @@ class RunGuard:
         #: the agent holds a key or a button, or is between the presses of a double click.
         #: The talk-key hold lets it finish that before it waits.
         self.pressing: Callable[[], bool] | None = None
+        #: Whether the human moving the pointer while the agent acts stops the run. When off, only the
+        #: Stop button and Esc stop it, and whoever injects the input puts the pointer back before a press.
+        self.stop_on_mouse = True
 
         self._lock = threading.Lock()
         self._wake = threading.Event()  # set when a stop was requested (wakes sleepers)
@@ -328,7 +331,7 @@ class RunGuard:
         try:
             if armed and expected is not None:
                 now = self._backend.cursor_pos()
-                if self._far(now, expected):
+                if self.stop_on_mouse and self._far(now, expected):
                     self.cancel("mouse")
                     raise RunStopped("mouse")
             yield
@@ -398,7 +401,7 @@ class RunGuard:
                     agents_escape = bool(escaping or self._own_escapes) or now < self._ignore_escape_until
                     if snap.escape_down and not agents_escape:
                         reason = "escape"
-                    elif self._armed and not ours and self._expected is not None and self._far(snap.cursor, self._expected):
+                    elif self.stop_on_mouse and self._armed and not ours and self._expected is not None and self._far(snap.cursor, self._expected):
                         reason = "mouse"
             if reason is not None:
                 self.cancel(reason)

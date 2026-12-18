@@ -130,6 +130,11 @@ PRESS_LIMIT = 3
 LIMITED_KEYS = frozenset({"enter", "space", "esc"})
 #: a left_click_drag shorter than this (logical px) is a click, and is checked like one (S6)
 DRAG_CLICK_DISTANCE = 6
+#: ``_hold_pointer``: how far (physical px) the pointer may be from where the agent put it, how long the agent
+#: keeps putting it back while the user moves it, and the pause after each try.
+POINTER_HOLD_SLACK = 2
+POINTER_HOLD_TIMEOUT = 1.5
+POINTER_HOLD_PAUSE = 0.03
 #: logical px: a press this close to an earlier press of the batch, on the very same control, needs
 #: no pixel check: the control lights up under the pointer or shows it was pressed (C7)
 VISIT_RADIUS = 12
@@ -663,6 +668,7 @@ class ActionExecutor:
         self._dirty = False  # the screen may have changed since the last look
         self._held_keys: list[str] = []
         self._held_buttons: list[str] = []
+        self._pointer_at: tuple[int, int] | None = None  # where the agent last put the pointer (``_hold_pointer``)
         self._retry_point: tuple[int, int] | None = None  # allowed to skip one stale check
         self._stale_retry: tuple[int, int] | None = None  # that allowance, for the first press of this batch
         self._batch_approved = False
@@ -844,7 +850,8 @@ class ActionExecutor:
             if any(a.kind not in PASSIVE_ACTIONS for a in actions):
                 # Do not yank the pointer out of the user's hand: wait for it to rest (counted
                 # from the answer to the batch card at the earliest, see ``_ask``).
-                self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout, since=self._answered)
+                if getattr(self.guard, "stop_on_mouse", True):
+                    self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout, since=self._answered)
             self.guard.arm(self.backend.cursor_pos())
             for index, action in enumerate(actions, start=1):
                 if stopped_early:
@@ -1071,6 +1078,7 @@ class ActionExecutor:
                 self._menu_evidence(self._menu)  # its pop-ups, for the next batch to tell whether they are gone
             except Exception:
                 log.debug("could not look for the menu's pop-ups", exc_info=True)
+        self._pointer_at = None
         self._run = None
         self._plans = {}
         self._visits = []
@@ -1337,7 +1345,8 @@ class ActionExecutor:
             self._answered = time.monotonic()
             self.guard.check()
             if was_armed and approved:
-                self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout, since=self._answered)
+                if getattr(self.guard, "stop_on_mouse", True):
+                    self.guard.wait_idle(self.timing.idle_needed, self.timing.idle_timeout, since=self._answered)
                 self.guard.arm(self.backend.cursor_pos())
         return approved
 
@@ -1634,9 +1643,34 @@ class ActionExecutor:
         self.guard.check()
         with self.guard.own_motion():
             self.backend.move(x, y)
+        self._pointer_at = (x, y)
+
+    def _hold_pointer(self) -> None:
+        """Where the user's mouse movement does not stop the run (``guard.stop_on_mouse`` off): right before a
+        press, a release of a drag or a turn of the wheel, the pointer is put back where the agent moved it, if the
+        user moved it since, so that nothing lands elsewhere than was checked. While the user keeps moving it for
+        ``POINTER_HOLD_TIMEOUT`` the step is not done."""
+        target = self._pointer_at
+        if target is None or getattr(self.guard, "stop_on_mouse", True):
+            return
+        deadline = time.monotonic() + POINTER_HOLD_TIMEOUT
+        while True:
+            x, y = self.backend.cursor_pos()
+            if abs(x - target[0]) <= POINTER_HOLD_SLACK and abs(y - target[1]) <= POINTER_HOLD_SLACK:
+                return
+            if time.monotonic() >= deadline:
+                raise _Stop(
+                    "the user keeps moving the mouse, so the pointer could not be kept on the target; nothing was "
+                    "pressed there. Look again and retry.", note=S.STEP_POINTER_BUSY,
+                )
+            self.guard.check()
+            with self.guard.own_motion():
+                self.backend.move(*target)
+            self.guard.sleep(POINTER_HOLD_PAUSE)
 
     def _press_button(self, button: str) -> None:
         self.guard.check()
+        self._hold_pointer()
         self.backend.mouse_down(button)  # type: ignore[arg-type]
         self._held_buttons.append(button)
 
@@ -2287,6 +2321,7 @@ class ActionExecutor:
                     self.guard.sleep(self.timing.drag_duration / DRAG_STEPS)
                 self.guard.sleep(self.timing.drag_hold)
                 released = self._check_release_again(x1, y1, end)
+                self._hold_pointer()
                 self._release_button("left")
             except BaseException:
                 self._escape_drag()  # Esc first: nothing is dropped where the pointer happens to be (or run says so)
@@ -2369,6 +2404,7 @@ class ActionExecutor:
         x, y = self.backend.cursor_pos()
         clicks = self._clicks_for_left(x, y, 1)
         point, element = self._guard_press(x, y, check_element=True, clicks=clicks, single=1)
+        self._pointer_at = (x, y)
         self._release = ((x, y), (point, element))  # let go where it went down: part of this press
         planned = self._plan_release(x, y)
         if planned is not None:
@@ -2405,12 +2441,14 @@ class ActionExecutor:
         else:
             x, y = self.backend.cursor_pos()
             self._check_point(x, y)
+            self._pointer_at = None  # wherever the pointer is
         self.emit(PointerFeedback(x, y, "scroll"))
         dx = {"left": -1, "right": 1}.get(action.direction or "", 0)
         dy = {"up": -1, "down": 1}.get(action.direction or "", 0)
         with self._holding(action.modifiers):
             for _ in range(action.amount):
                 self.guard.check()
+                self._hold_pointer()
                 self.backend.scroll(dx, dy)
                 self._sent += 1
                 self.guard.sleep(self.timing.scroll_gap)

@@ -116,6 +116,21 @@ def test_own_motion_notices_the_user_fighting_for_the_mouse(setup):
     assert guard.reason == "mouse"
 
 
+def test_with_the_mouse_stop_off_the_user_moving_the_pointer_stops_nothing_but_esc_still_does(setup):
+    fb, guard, reasons = setup
+    guard.stop_on_mouse = False
+    guard.begin_task()
+    guard.arm(fb.cursor_pos())
+    fb.user_moves_mouse(600, 600)
+    time.sleep(0.08)
+    with guard.own_motion():
+        fb.move(210, 210)
+    assert not guard.stopped
+    fb.user_holds_escape()
+    assert wait_until(lambda: guard.stopped)
+    assert guard.reason == "escape"
+
+
 def test_escape_stops_during_the_whole_task_even_when_not_armed(setup):
     fb, guard, reasons = setup
     guard.begin_task()

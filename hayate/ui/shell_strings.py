@@ -139,6 +139,8 @@ SHOW_POINTER = "クリックした位置を画面に表示する"
 SHOW_BORDER = "操作中の画面に枠を表示する"
 SHOW_BORDER_UNAVAILABLE = "このPCでは、枠が Claude に送る画像に写ってしまうため使えません。"
 COMPACT = "操作中はパネルを小さくする"
+STOP_ON_MOUSE = "操作中にマウスを動かしたら止める"
+STOP_ON_MOUSE_NOTE = "オフのときは、「停止」ボタンか Esc キーで止めます。Claude がクリックする瞬間は、ポインターが操作先に戻ります。"
 BLOCKED_WINDOWS = "操作させないウィンドウ"
 BLOCKED_WINDOWS_NOTE = "タイトルの一部を1行に1つ書きます。該当するウィンドウは見えず、操作もされません。"
 
@@ -168,7 +170,7 @@ AUTOSTART_PATH_TOO_LONG = (
     "短い場所（例: C:\\Users\\名前\\Hayate）に移し、移した先の scripts の中にある install.bat を"
     "ダブルクリックしてから、もう一度オンにしてください。"
 )
-STOP_HINT = "操作を止めるには、Esc キーを押すか、マウスを動かします。"
+STOP_HINT = "操作を止めるには、「停止」ボタンか Esc キーを押します。"
 
 # voice
 VOICE_ENABLED = "音声入力を使う"
